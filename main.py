@@ -187,9 +187,32 @@ def callback_ok(data):
 
 # ------------------------------------------------------------------ config
 
+def load_dotenv(path=None):
+    """Fallback for hosts without an environment-variables panel (e.g. some
+    free panels): read KEY=VALUE lines from a .env file next to main.py.
+    Real environment variables always win; the .env file is never in git."""
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
 class Config:
     def __init__(self, env=None):
-        env = env if env is not None else os.environ
+        if env is None:
+            load_dotenv()
+            env = os.environ
         self.bot_token = (env.get("BOT_TOKEN") or "").strip()
         self.owner_id = int(env.get("OWNER_ID") or 0)
         self.cf_api_token = (env.get("CF_API_TOKEN") or "").strip()
