@@ -1,0 +1,2 @@
+# این پروژه فقط از کتابخانه استاندارد پایتون استفاده می‌کند؛ هیچ وابستگی خارجی ندارد.
+# This project uses only the Python standard library; no external dependencies.

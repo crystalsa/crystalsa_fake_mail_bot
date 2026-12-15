@@ -1,0 +1,24 @@
+# crystalsa-mail-bridge — Cloudflare Worker configuration
+# Replace every REPLACE_ME placeholder before deploying. Do NOT put tokens here.
+
+name = "crystalsa-mail-bridge"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Your Cloudflare Account ID (dashboard -> Workers & Pages -> Account ID).
+# REPLACE_ME
+account_id = "REPLACE_ME_ACCOUNT_ID"
+
+[vars]
+# Verified destination address in Email Routing (your Gmail).
+# Leave empty ("") to disable forwarding; mail is still stored in D1.
+# REPLACE_ME
+FORWARD_TO = "REPLACE_ME_YOUR_VERIFIED_GMAIL@example.com"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "crystalsa-mail"
+# Output of: wrangler d1 create crystalsa-mail
+# REPLACE_ME
+database_id = "REPLACE_ME_DATABASE_ID"
