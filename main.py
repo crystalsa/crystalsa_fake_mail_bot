@@ -8,6 +8,10 @@ crystalsa-email-telegram-bot
 - همه رازها فقط از متغیرهای محیطی خوانده می‌شوند؛ هیچ توکنی در کد نیست.
 - دریافت ایمیل: Cloudflare Email Worker -> D1 -> این ربات (poll) -> تلگرام.
 - ساخت/حذف آدرس: Cloudflare Email Routing Rules API.
+- پشتیبان خودکار: اگر این سرور (اصلی) از دسترس خارج شود، Worker پشتیبان
+  (backup-worker/) با webhook تلگرام را می‌گیرد؛ با برگشت سرور اصلی،
+  webhook حذف و کنترل به همین ربات برمی‌گردد. وضعیت مشترک در جدول
+  bot_state دیتابیس D1 نگه داشته می‌شود.
 """
 import html
 import json
@@ -185,6 +189,76 @@ def decode_callback(data):
 def callback_ok(data):
     return len(str(data).encode("utf-8")) <= 64
 
+
+# ------------------------------------------------- failover (pure logic)
+# Shared state lives in D1 table bot_state(key, value):
+#   heartbeat_at     unix seconds of the primary's last heartbeat
+#   active_mode      'primary' | 'worker'
+#   last_notified_id last email id already notified to the owner
+
+def heartbeat_age(heartbeat_at, now):
+    """Seconds since heartbeat; None/invalid heartbeat -> infinity (stale)."""
+    try:
+        return max(0.0, float(now) - float(heartbeat_at))
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def is_heartbeat_stale(heartbeat_at, now, threshold):
+    return heartbeat_age(heartbeat_at, now) > float(threshold)
+
+
+def heartbeat_action(mode, heartbeat_at, now, threshold):
+    """What the primary's heartbeat thread should do this tick.
+
+    - 'write'   : we are the active primary -> refresh heartbeat.
+    - 'reclaim' : backup is active but heartbeat is stale, meaning the
+                  backup took over while we were unreachable and we are
+                  back now -> delete webhook, take control again.
+    - 'wait'    : backup is active and heartbeat is still fresh (it may
+                  have just taken over, or our last write is recent);
+                  do not fight it — if we stay alive, the heartbeat ages
+                  out and a later tick reclaims. This prevents flapping
+                  during a brief network blip.
+    """
+    if mode != "worker":
+        return "write"
+    if is_heartbeat_stale(heartbeat_at, now, threshold):
+        return "reclaim"
+    return "wait"
+
+
+def should_notify(mode):
+    """Only the active instance sends inbox notifications."""
+    return mode != "worker"
+
+
+def merge_last_notified(shared, local, max_email_id=None):
+    """Merge shared (D1) and local (state.json) last-notified ids.
+
+    First ever run (no shared key): start at MAX(emails.id) so old mail
+    is skipped, but never go below a higher local value (migration from
+    the pre-failover version, which only had state.json).
+    Later runs: take the max of both so neither side re-notifies mail
+    the other already sent.
+    """
+    values = []
+    shared_valid = False
+    for v in (shared, local):
+        try:
+            if v is not None:
+                values.append(int(v))
+                if v is shared:
+                    shared_valid = True
+        except (TypeError, ValueError):
+            pass
+    if not shared_valid and max_email_id is not None:
+        try:
+            values.append(int(max_email_id))
+        except (TypeError, ValueError):
+            pass
+    return max(values) if values else 0
+
 # ------------------------------------------------------------------ config
 
 def load_dotenv(path=None):
@@ -220,6 +294,11 @@ class Config:
         self.cf_d1_database_id = (env.get("CF_D1_DATABASE_ID") or "").strip()
         self.worker_name = (env.get("WORKER_NAME") or "crystalsa-mail-bridge").strip()
         self.poll_seconds = max(10, int(env.get("POLL_SECONDS") or 30))
+        # Failover (primary side). INSTANCE_NAME only labels logs/messages.
+        self.instance_name = (env.get("INSTANCE_NAME") or "wispbyte").strip()
+        self.heartbeat_seconds = max(5, int(env.get("HEARTBEAT_SECONDS") or 20))
+        self.failover_after_seconds = max(
+            30, int(env.get("FAILOVER_AFTER_SECONDS") or 90))
         raw_domains = (env.get("DOMAINS_JSON") or "{}").strip()
         try:
             parsed = json.loads(raw_domains)
@@ -416,6 +495,72 @@ class Bot:
         except Exception:
             pass  # tolerate read-only filesystems (Wispbyte resets anyway)
 
+    # ----- shared failover state (D1 bot_state) -----
+    def ensure_bot_state_table(self):
+        self.cf.d1_query(
+            "CREATE TABLE IF NOT EXISTS bot_state "
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+    def get_bot_state(self):
+        rows = self.cf.d1_query("SELECT key, value FROM bot_state")
+        return {str(r.get("key")): r.get("value") for r in rows}
+
+    def set_bot_state(self, key, value):
+        self.cf.d1_query(
+            "INSERT INTO bot_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [str(key), str(value)])
+
+    def write_heartbeat(self):
+        self.set_bot_state("heartbeat_at", int(time.time()))
+
+    def reclaim_primary(self, reason=""):
+        """Take control back from the backup Worker.
+
+        Order matters: delete the webhook first (so getUpdates polling
+        works again), then mark ourselves active and heartbeat. Pending
+        updates are kept (drop_pending_updates=false) so commands sent
+        during the outage are not lost.
+        """
+        previous_mode = None
+        try:
+            previous_mode = self.get_bot_state().get("active_mode")
+        except Exception:
+            pass
+        self.tg.call("deleteWebhook", {"drop_pending_updates": False}, timeout=20)
+        self.set_bot_state("active_mode", "primary")
+        self.write_heartbeat()
+        print("failover: primary (%s) reclaimed control (%s)"
+              % (self.cfg.instance_name, reason or "startup"))
+        if previous_mode == "worker":
+            try:
+                self.tg.send(self.cfg.owner_id,
+                             "✅ سرور اصلی برگشت؛ ربات دوباره روی سرور اصلی "
+                             "(%s) فعال شد و ربات پشتیبان کنار رفت."
+                             % html_escape(self.cfg.instance_name),
+                             main_keyboard())
+            except Exception as e:
+                print("handback message failed: %s" % e)
+
+    def heartbeat_loop(self):
+        while True:
+            try:
+                self.ensure_bot_state_table()
+                state = self.get_bot_state()
+                action = heartbeat_action(
+                    state.get("active_mode"), state.get("heartbeat_at"),
+                    time.time(), self.cfg.failover_after_seconds)
+                if action == "write":
+                    if state.get("active_mode") != "primary":
+                        self.set_bot_state("active_mode", "primary")
+                    self.write_heartbeat()
+                elif action == "reclaim":
+                    self.reclaim_primary("heartbeat stale while backup active")
+                # 'wait': backup legitimately active; do not fight it.
+            except Exception as e:
+                print("heartbeat error: %s" % e)
+            time.sleep(self.cfg.heartbeat_seconds)
+
     # ----- screens -----
     def show_home(self, chat_id, message_id=None):
         text = ("سلام 👋\nبه ربات ایمیل دامنه‌هایت خوش آمدی.\n"
@@ -594,12 +739,30 @@ class Bot:
         self.tg.send(self.cfg.owner_id, text, keyboard)
 
     def poll_inbox_once(self):
-        if self.last_seen_id is None:
+        self.ensure_bot_state_table()
+        state = self.get_bot_state()
+        shared = state.get("last_notified_id")
+        if shared is None:
+            # First ever run with shared state: skip old mail, but respect
+            # a higher local state.json value from before failover existed.
             rows_db = self.cf.d1_query("SELECT COALESCE(MAX(id), 0) AS m FROM emails")
-            self.last_seen_id = int(rows_db[0]["m"]) if rows_db else 0
+            max_id = int(rows_db[0]["m"]) if rows_db else 0
+            self.last_seen_id = merge_last_notified(None, self.last_seen_id, max_id)
+            self.set_bot_state("last_notified_id", self.last_seen_id)
             self._save_state()
-            print("inbox: first run, last_seen_id=%d (old mail skipped)" % self.last_seen_id)
+            print("inbox: shared last_notified_id initialized to %d "
+                  "(old mail skipped)" % self.last_seen_id)
             return
+        merged = merge_last_notified(shared, self.last_seen_id)
+        if merged != self.last_seen_id:
+            self.last_seen_id = merged
+            self._save_state()
+        if merged > int(shared):
+            # Local cache was ahead (pre-failover notifications); publish
+            # it so the backup does not re-notify the same mail.
+            self.set_bot_state("last_notified_id", merged)
+        if not should_notify(state.get("active_mode")):
+            return  # backup Worker is active and responsible for notifying
         rows_db = self.cf.d1_query(
             "SELECT id, received_at, sender, recipient, subject, raw_text "
             "FROM emails WHERE id > ? ORDER BY id ASC LIMIT 20", [self.last_seen_id])
@@ -607,10 +770,13 @@ class Bot:
             try:
                 self.notify_new_email(row)
             except Exception as e:
+                # Do not advance past a failed notification; retry next poll.
                 print("notify failed for id=%s: %s" % (row.get("id"), e))
+                break
             with self.state_lock:
                 self.last_seen_id = max(self.last_seen_id, int(row["id"]))
                 self._save_state()
+            self.set_bot_state("last_notified_id", self.last_seen_id)
 
     def inbox_loop(self):
         while True:
@@ -675,9 +841,20 @@ class Bot:
                 pass
 
     def run(self):
-        print("bot starting; domains=%s worker=%s poll=%ss"
-              % ([d for d, _ in self.cfg.domains], self.cfg.worker_name,
-                 self.cfg.poll_seconds))
+        print("bot starting; instance=%s domains=%s worker=%s poll=%ss "
+              "heartbeat=%ss failover_after=%ss"
+              % (self.cfg.instance_name, [d for d, _ in self.cfg.domains],
+                 self.cfg.worker_name, self.cfg.poll_seconds,
+                 self.cfg.heartbeat_seconds, self.cfg.failover_after_seconds))
+        # Upgrade path: create shared-state table if missing, then reclaim
+        # control (the backup may have set a webhook while we were down).
+        # Failures here must not stop the bot: heartbeat/inbox loops retry.
+        try:
+            self.ensure_bot_state_table()
+            self.reclaim_primary("startup")
+        except Exception as e:
+            print("failover startup setup failed (will retry in loops): %s" % e)
+        threading.Thread(target=self.heartbeat_loop, daemon=True).start()
         threading.Thread(target=self.inbox_loop, daemon=True).start()
         backoff = 2
         while True:
@@ -695,7 +872,21 @@ class Bot:
                 print("stopped")
                 return
             except Exception as e:
-                # 409 = same bot polled elsewhere (another copy running).
+                if getattr(e, "status", None) == 409 or "409" in str(e):
+                    # Webhook is set (backup took over) or another poller
+                    # exists. We are alive, so reclaim after a short wait.
+                    print("polling conflict 409: webhook/another poller active; "
+                          "reclaiming primary in 10s (%s)" % e)
+                    time.sleep(10)
+                    try:
+                        self.ensure_bot_state_table()
+                        self.reclaim_primary("409 conflict")
+                        backoff = 2
+                    except Exception as reclaim_error:
+                        print("reclaim after 409 failed: %s" % reclaim_error)
+                        time.sleep(backoff)
+                        backoff = min(backoff * 2, 60)
+                    continue
                 print("polling error: %s (retry in %ss)" % (e, backoff))
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)

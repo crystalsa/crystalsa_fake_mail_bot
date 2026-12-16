@@ -161,5 +161,51 @@ class TestConfigAndRules(unittest.TestCase):
         self.assertFalse(main.is_bot_rule(other, "crystalsa-mail-bridge"))
 
 
+class TestFailover(unittest.TestCase):
+    def test_heartbeat_staleness(self):
+        self.assertFalse(main.is_heartbeat_stale(950, 1000, 90))
+        self.assertTrue(main.is_heartbeat_stale(900, 1000, 90))
+        self.assertTrue(main.is_heartbeat_stale(None, 1000, 90))
+        self.assertTrue(main.is_heartbeat_stale("garbage", 1000, 90))
+        self.assertEqual(main.heartbeat_age(1200, 1000), 0.0)  # clock skew
+
+    def test_heartbeat_action_state_machine(self):
+        # Active primary keeps writing.
+        self.assertEqual(main.heartbeat_action("primary", 990, 1000, 90), "write")
+        self.assertEqual(main.heartbeat_action(None, None, 1000, 90), "write")
+        # Backup active, heartbeat fresh: do not fight it (anti-flap).
+        self.assertEqual(main.heartbeat_action("worker", 990, 1000, 90), "wait")
+        # Backup active, heartbeat stale: we are back, reclaim.
+        self.assertEqual(main.heartbeat_action("worker", 900, 1000, 90), "reclaim")
+        self.assertEqual(main.heartbeat_action("worker", None, 1000, 90), "reclaim")
+
+    def test_should_notify_only_when_not_worker(self):
+        self.assertTrue(main.should_notify("primary"))
+        self.assertTrue(main.should_notify(None))
+        self.assertFalse(main.should_notify("worker"))
+
+    def test_merge_last_notified_migration(self):
+        # First ever run: skip old mail up to MAX(id)...
+        self.assertEqual(main.merge_last_notified(None, None, 100), 100)
+        # ...but never below a higher local state.json value.
+        self.assertEqual(main.merge_last_notified(None, 150, 100), 150)
+        self.assertEqual(main.merge_last_notified(None, 50, 100), 100)
+        # Later runs: max of shared and local, MAX(id) ignored.
+        self.assertEqual(main.merge_last_notified("7", 5, 100), 7)
+        self.assertEqual(main.merge_last_notified("7", 9, 100), 9)
+        self.assertEqual(main.merge_last_notified("garbage", None, 3), 3)
+
+    def test_failover_config_defaults_and_overrides(self):
+        cfg = main.Config({})
+        self.assertEqual(cfg.instance_name, "wispbyte")
+        self.assertEqual(cfg.heartbeat_seconds, 20)
+        self.assertEqual(cfg.failover_after_seconds, 90)
+        cfg = main.Config({"INSTANCE_NAME": "srv2", "HEARTBEAT_SECONDS": "10",
+                           "FAILOVER_AFTER_SECONDS": "120"})
+        self.assertEqual(cfg.instance_name, "srv2")
+        self.assertEqual(cfg.heartbeat_seconds, 10)
+        self.assertEqual(cfg.failover_after_seconds, 120)
+
+
 if __name__ == "__main__":
     unittest.main()

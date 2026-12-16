@@ -14,3 +14,11 @@ CREATE TABLE IF NOT EXISTS emails (
 
 CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails (received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_recipient   ON emails (recipient);
+
+-- Shared failover state between primary bot (Wispbyte) and backup Worker.
+-- Both sides also CREATE TABLE IF NOT EXISTS at runtime, so existing
+-- deployments upgrade without running this file again.
+CREATE TABLE IF NOT EXISTS bot_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

@@ -1,0 +1,46 @@
+# crystalsa-mail-backup-bot — backup Telegram bot on Cloudflare Workers.
+# Replace every REPLACE_ME placeholder before deploying.
+# Secrets are NOT set here; add them with:
+#   wrangler secret put BOT_TOKEN
+#   wrangler secret put CF_API_TOKEN
+#   wrangler secret put WEBHOOK_SECRET
+
+name = "crystalsa-mail-backup-bot"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Your Cloudflare Account ID (dashboard -> Workers & Pages -> Account ID).
+# REPLACE_ME
+account_id = "REPLACE_ME_ACCOUNT_ID"
+
+# Check the primary heartbeat every minute (cron minimum is 1 minute).
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Telegram numeric id of the owner (only this user can use the bot).
+# REPLACE_ME
+OWNER_ID = "REPLACE_ME_OWNER_TELEGRAM_ID"
+# Cloudflare Account ID (same value as account_id above).
+# REPLACE_ME
+CF_ACCOUNT_ID = "REPLACE_ME_ACCOUNT_ID"
+# Domain -> Zone ID mapping, same JSON as the primary bot.
+# REPLACE_ME
+DOMAINS_JSON = "{\"crystalsa.ir\":\"REPLACE_ME_ZONE_ID_1\",\"crystalsa.indevs.in\":\"REPLACE_ME_ZONE_ID_2\"}"
+# Name of the Email Worker that routing rules point to.
+WORKER_NAME = "crystalsa-mail-bridge"
+# Public URL of THIS backup Worker (from the first deploy output),
+# without a trailing slash. The cron needs it to set the Telegram webhook.
+# REPLACE_ME
+BACKUP_WORKER_URL = "https://crystalsa-mail-backup-bot.REPLACE_ME_SUBDOMAIN.workers.dev"
+# Take over when the primary heartbeat is older than this many seconds.
+FAILOVER_AFTER_SECONDS = "90"
+
+# Same D1 database as the Email Worker / primary bot.
+[[d1_databases]]
+binding = "DB"
+database_name = "crystalsa-mail"
+# Output of: wrangler d1 create crystalsa-mail
+# REPLACE_ME
+database_id = "REPLACE_ME_DATABASE_ID"

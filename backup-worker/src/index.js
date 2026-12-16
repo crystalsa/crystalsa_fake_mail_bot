@@ -1,0 +1,779 @@
+// crystalsa-mail-backup-bot — Cloudflare Worker backup for the email bot.
+//
+// Primary bot: main.py on Wispbyte (Telegram long polling).
+// This backup stays idle while the primary heartbeat (D1 bot_state) is
+// fresh. If the heartbeat goes stale, the cron trigger takes over:
+// it sets a Telegram webhook to this Worker and serves the same UI
+// (create/list/delete addresses, inbox, view) plus new-mail alerts.
+// When the primary returns it deletes the webhook and reclaims control.
+//
+// No dependencies. Secrets (BOT_TOKEN, CF_API_TOKEN, WEBHOOK_SECRET)
+// are Worker secrets — never put them in code or wrangler.toml.
+
+const TELEGRAM_API = "https://api.telegram.org/bot";
+const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
+const MAX_TG_LEN = 3900;
+
+// ------------------------------------------------------------ pure helpers
+
+const ADJECTIVES = ["swift", "calm", "bright", "happy", "quiet", "brave", "clever",
+  "gentle", "golden", "silver", "crystal", "solar", "lunar",
+  "rapid", "mellow", "vivid", "amber", "coral", "ivory", "jade"];
+const NOUNS = ["falcon", "river", "meadow", "harbor", "willow", "comet", "orbit",
+  "garden", "bridge", "lantern", "breeze", "canyon", "harvest",
+  "island", "jungle", "kitten", "lagoon", "mountain", "nectar", "ocean"];
+
+export function randomLocalPart(rand = Math.random) {
+  const pick = (arr) => arr[Math.floor(rand() * arr.length) % arr.length];
+  const num = String(Math.floor(rand() * 1000)).padStart(3, "0");
+  return `${pick(ADJECTIVES)}-${pick(NOUNS)}-${num}`;
+}
+
+export function htmlEscape(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export function chunkText(text, limit = MAX_TG_LEN) {
+  text = String(text ?? "");
+  if (text.length <= limit) return [text];
+  const chunks = [];
+  let rest = text;
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < limit / 3) cut = limit;
+    chunks.push(rest.slice(0, cut));
+    rest = cut === limit ? rest.slice(cut) : rest.slice(cut).replace(/^\n+/, "");
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+export function stripHtml(htmlText) {
+  let text = String(htmlText ?? "");
+  text = text.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  text = text.replace(/<br\s*\/?>/gi, "\n");
+  text = text.replace(/<\/(p|div|tr|li|h[1-6])>/gi, "\n");
+  text = text.replace(/<[^>]+>/g, " ");
+  text = text
+    .replace(/&nbsp;/gi, " ").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&amp;/gi, "&");
+  return text.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function humanSize(n) {
+  n = Number(n) || 0;
+  for (const unit of ["B", "KB", "MB", "GB"]) {
+    if (n < 1024 || unit === "GB") {
+      return unit === "B" ? `${Math.round(n)} B` : `${n.toFixed(1)} ${unit}`;
+    }
+    n /= 1024;
+  }
+  return `${n} B`;
+}
+
+// Callback data format is identical to main.py so buttons sent by either
+// instance keep working on the other.
+export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox", CANCEL: "cancel" };
+export const cbDomain = (i) => `d:${Number(i)}`;
+export const cbView = (id) => `v:${Number(id)}`;
+export const cbDeleteAsk = (zi, rid) => `x:${Number(zi)}:${rid}`;
+export const cbDeleteYes = (zi, rid) => `y:${Number(zi)}:${rid}`;
+
+export function decodeCallback(data) {
+  try {
+    const parts = String(data ?? "").split(":");
+    const head = parts[0];
+    if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL].includes(head) && parts.length === 1) {
+      return { action: head, args: [] };
+    }
+    if (head === "d" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "domain", args: [Number(parts[1])] };
+    }
+    if (head === "v" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "view", args: [Number(parts[1])] };
+    }
+    if ((head === "x" || head === "y") && parts.length === 3 && parts[2] && /^\d+$/.test(parts[1])) {
+      return { action: head === "x" ? "delete_ask" : "delete_yes", args: [Number(parts[1]), parts[2]] };
+    }
+  } catch (_) { /* fall through */ }
+  return { action: "unknown", args: [] };
+}
+
+export function callbackOk(data) {
+  return new TextEncoder().encode(String(data)).length <= 64;
+}
+
+/**
+ * Failover decision for the cron tick.
+ * - 'takeover'      primary heartbeat stale, backup not active yet
+ * - 'notify'        backup active, heartbeat still stale (expected)
+ * - 'handback_state' backup active but heartbeat fresh again: primary is
+ *                   back (it deletes the webhook itself); just fix mode
+ * - 'idle'          primary active and healthy
+ */
+export function failoverDecision({ now, heartbeatAt, mode, threshold }) {
+  const hb = Number(heartbeatAt);
+  const age = Number.isFinite(hb) && hb > 0 ? Math.max(0, now - hb) : Infinity;
+  const stale = age > Number(threshold || 90);
+  if (mode === "worker") return stale ? "notify" : "handback_state";
+  return stale ? "takeover" : "idle";
+}
+
+export function mergeLastNotified(shared, maxEmailId) {
+  if (shared !== null && shared !== undefined && shared !== "") {
+    const v = Number(shared);
+    if (Number.isFinite(v)) return v;
+  }
+  const m = Number(maxEmailId);
+  return Number.isFinite(m) ? m : 0;
+}
+
+// ------------------------------------------------------- MIME extraction
+// Pragmatic, dependency-free extractor: headers, RFC2047 encoded-words,
+// multipart splitting, base64 / quoted-printable bodies, HTML fallback,
+// attachment name+size. Not a full MIME library (nested message/rfc822
+// and exotic charsets may degrade; the Gmail forward keeps the original).
+
+function base64ToBytes(b64) {
+  const clean = String(b64).replace(/[^A-Za-z0-9+/=]/g, "");
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function decodeBytes(bytes, charset) {
+  try {
+    return new TextDecoder(charset || "utf-8", { fatal: false }).decode(bytes);
+  } catch (_) {
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  }
+}
+
+function decodeQuotedPrintable(text, charset) {
+  const bytes = [];
+  const s = String(text).replace(/=\r?\n/g, ""); // soft line breaks
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      bytes.push(s.charCodeAt(i) & 0xff);
+    }
+  }
+  return decodeBytes(new Uint8Array(bytes), charset);
+}
+
+export function decodeEncodedWords(text) {
+  return String(text ?? "").replace(
+    /=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g,
+    (_, charset, encoding, payload) => {
+      try {
+        if (encoding.toLowerCase() === "b") {
+          return decodeBytes(base64ToBytes(payload), charset);
+        }
+        return decodeQuotedPrintable(payload.replace(/_/g, " "), charset);
+      } catch (_) {
+        return payload;
+      }
+    });
+}
+
+function splitHeadersBody(raw) {
+  const text = String(raw ?? "");
+  const match = text.match(/\r?\n\r?\n/);
+  if (!match) return { headers: {}, body: text };
+  const headText = text.slice(0, match.index).replace(/\r?\n[ \t]+/g, " ");
+  const body = text.slice(match.index + match[0].length);
+  const headers = {};
+  for (const line of headText.split(/\r?\n/)) {
+    const idx = line.indexOf(":");
+    if (idx > 0) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+  }
+  return { headers, body };
+}
+
+function headerParams(value) {
+  const params = {};
+  const parts = String(value ?? "").split(";");
+  const main = (parts.shift() || "").trim().toLowerCase();
+  for (const part of parts) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    const key = part.slice(0, idx).trim().toLowerCase();
+    let val = part.slice(idx + 1).trim().replace(/^"|"$/g, "");
+    if (key.endsWith("*")) { // RFC 5987: charset''percent-encoded
+      const pieces = val.split("'");
+      if (pieces.length >= 3) {
+        try { val = decodeURIComponent(pieces.slice(2).join("'")); } catch (_) { /* keep raw */ }
+      }
+      params[key.slice(0, -1)] = val;
+    } else {
+      params[key] = val;
+    }
+  }
+  return { main, params };
+}
+
+function decodePartBody(body, encoding, charset) {
+  const enc = String(encoding || "").toLowerCase();
+  try {
+    if (enc === "base64") return decodeBytes(base64ToBytes(body), charset);
+    if (enc === "quoted-printable") return decodeQuotedPrintable(body, charset);
+  } catch (_) { /* fall through to raw */ }
+  return String(body ?? "");
+}
+
+function partByteSize(body, encoding) {
+  const enc = String(encoding || "").toLowerCase();
+  try {
+    if (enc === "base64") return base64ToBytes(body).length;
+    if (enc === "quoted-printable") {
+      return new TextEncoder().encode(decodeQuotedPrintable(body, "utf-8")).length;
+    }
+  } catch (_) { /* ignore */ }
+  return new TextEncoder().encode(String(body ?? "")).length;
+}
+
+function walkParts(headers, body, out) {
+  const { main: ctype, params } = headerParams(headers["content-type"] || "text/plain");
+  const disposition = headerParams(headers["content-disposition"] || "");
+  const filename = disposition.params.filename || params.name || "";
+  if (ctype.startsWith("multipart/") && params.boundary) {
+    const boundary = params.boundary;
+    const segments = String(body).split("--" + boundary);
+    for (const segment of segments.slice(1)) {
+      if (segment.startsWith("--")) break; // closing boundary
+      const cleaned = segment.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+      const sub = splitHeadersBody(cleaned);
+      walkParts(sub.headers, sub.body, out);
+    }
+    return;
+  }
+  const encoding = headers["content-transfer-encoding"] || "";
+  if (filename || disposition.main === "attachment") {
+    out.attachments.push({
+      name: decodeEncodedWords(filename || "attachment"),
+      size: partByteSize(body, encoding),
+      contentType: ctype || "application/octet-stream",
+    });
+  } else if (ctype === "text/plain") {
+    out.plain.push(decodePartBody(body, encoding, params.charset));
+  } else if (ctype === "text/html") {
+    out.html.push(decodePartBody(body, encoding, params.charset));
+  }
+}
+
+export function parseEmail(rawText) {
+  const result = { subject: "", sender: "", recipient: "", date: "", text: "", attachments: [], preview: "" };
+  if (!rawText) return result;
+  try {
+    const { headers, body } = splitHeadersBody(rawText);
+    result.subject = decodeEncodedWords(headers.subject || "");
+    result.sender = decodeEncodedWords(headers.from || "");
+    result.recipient = decodeEncodedWords(headers.to || "");
+    result.date = headers.date || "";
+    const out = { plain: [], html: [], attachments: [] };
+    walkParts(headers, body, out);
+    result.attachments = out.attachments;
+    let text = out.plain.filter(Boolean).join("\n").trim();
+    if (!text && out.html.length) text = stripHtml(out.html.join("\n"));
+    result.text = text;
+  } catch (_) {
+    result.text = String(rawText).slice(0, 20000);
+  }
+  result.preview = result.text.replace(/\s+/g, " ").trim().slice(0, 200);
+  return result;
+}
+
+// ------------------------------------------------------------------ config
+
+function getConfig(env) {
+  let domains = [];
+  try {
+    const parsed = typeof env.DOMAINS_JSON === "string"
+      ? JSON.parse(env.DOMAINS_JSON || "{}") : (env.DOMAINS_JSON || {});
+    domains = Object.entries(parsed)
+      .filter(([d, z]) => String(d).trim() && String(z).trim())
+      .map(([d, z]) => [String(d).trim().toLowerCase(), String(z).trim()]);
+  } catch (_) { domains = []; }
+  return {
+    botToken: env.BOT_TOKEN || "",
+    ownerId: Number(env.OWNER_ID || 0),
+    cfApiToken: env.CF_API_TOKEN || "",
+    cfAccountId: env.CF_ACCOUNT_ID || "",
+    domains,
+    workerName: env.WORKER_NAME || "crystalsa-mail-bridge",
+    webhookSecret: env.WEBHOOK_SECRET || "",
+    backupWorkerUrl: String(env.BACKUP_WORKER_URL || "").replace(/\/+$/, ""),
+    failoverAfterSeconds: Math.max(30, Number(env.FAILOVER_AFTER_SECONDS || 90)),
+  };
+}
+
+// ----------------------------------------------------------------- clients
+
+async function telegramCall(cfg, method, payload = {}) {
+  const resp = await fetch(`${TELEGRAM_API}${cfg.botToken}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!data.ok) {
+    const err = new Error(data.description || `Telegram HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+  return data.result;
+}
+
+function tgSend(cfg, chatId, text, keyboard) {
+  const payload = { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true };
+  if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
+  return telegramCall(cfg, "sendMessage", payload);
+}
+
+async function tgEdit(cfg, chatId, messageId, text, keyboard) {
+  const payload = { chat_id: chatId, message_id: messageId, text, parse_mode: "HTML", disable_web_page_preview: true };
+  if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
+  try {
+    return await telegramCall(cfg, "editMessageText", payload);
+  } catch (_) {
+    return tgSend(cfg, chatId, text, keyboard);
+  }
+}
+
+async function cfCall(cfg, path, method = "GET", body) {
+  const resp = await fetch(CLOUDFLARE_API + path, {
+    method,
+    headers: {
+      Authorization: `Bearer ${cfg.cfApiToken}`,
+      "content-type": "application/json",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    const detail = (data.errors || []).map((e) => e.message || String(e)).join("; ");
+    const err = new Error(detail || `Cloudflare HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+async function listRules(cfg, zoneId) {
+  const rules = [];
+  let page = 1;
+  while (true) {
+    const data = await cfCall(cfg, `/zones/${zoneId}/email/routing/rules?page=${page}&per_page=50`);
+    const batch = data.result || [];
+    rules.push(...batch);
+    const totalPages = Number(data.result_info?.total_pages || 1);
+    if (page >= totalPages || !batch.length) return rules;
+    page += 1;
+  }
+}
+
+function createRule(cfg, zoneId, address) {
+  return cfCall(cfg, `/zones/${zoneId}/email/routing/rules`, "POST", {
+    name: "tg-bot:" + address,
+    enabled: true,
+    matchers: [{ type: "literal", field: "to", value: address }],
+    actions: [{ type: "worker", value: [cfg.workerName] }],
+  });
+}
+
+function deleteRule(cfg, zoneId, ruleId) {
+  return cfCall(cfg, `/zones/${zoneId}/email/routing/rules/${ruleId}`, "DELETE");
+}
+
+export function ruleAddress(rule) {
+  for (const m of rule.matchers || []) {
+    if (m.field === "to" && m.value) return String(m.value);
+  }
+  const name = String(rule.name || "");
+  return name.startsWith("tg-bot:") ? name.slice("tg-bot:".length) : name;
+}
+
+export function isBotRule(rule, workerName) {
+  if (String(rule.name || "").startsWith("tg-bot:")) return true;
+  return (rule.actions || []).some(
+    (a) => a.type === "worker" && (a.value || []).includes(workerName));
+}
+
+// ------------------------------------------------------------- D1 state
+
+async function ensureBotState(env) {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+  ).run();
+}
+
+async function getBotState(env) {
+  const { results } = await env.DB.prepare("SELECT key, value FROM bot_state").all();
+  const state = {};
+  for (const row of results || []) state[String(row.key)] = row.value;
+  return state;
+}
+
+async function setBotState(env, key, value) {
+  await env.DB.prepare(
+    "INSERT INTO bot_state (key, value) VALUES (?, ?) " +
+    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).bind(String(key), String(value)).run();
+}
+
+// ----------------------------------------------------------------- screens
+
+function mainKeyboard() {
+  return [
+    [{ text: "📧 ساخت ایمیل جدید", callback_data: CB.CREATE }],
+    [{ text: "🗑 ایمیل‌های من (حذف)", callback_data: CB.LIST }],
+    [{ text: "📥 صندوق ورودی", callback_data: CB.INBOX }],
+  ];
+}
+
+function backKeyboard() {
+  return [[{ text: "⬅️ بازگشت", callback_data: CB.HOME }]];
+}
+
+async function showHome(cfg, chatId, messageId) {
+  const text = "سلام 👋\nبه ربات ایمیل دامنه‌هایت خوش آمدی.\n" +
+    "ایمیل‌های ورودی همین‌جا به تو اطلاع داده می‌شوند.\n\nیکی را انتخاب کن:";
+  if (messageId) await tgEdit(cfg, chatId, messageId, text, mainKeyboard());
+  else await tgSend(cfg, chatId, text, mainKeyboard());
+}
+
+async function showDomains(cfg, chatId, messageId) {
+  const rows = cfg.domains.map(([domain], i) => [
+    { text: "🌐 " + domain, callback_data: cbDomain(i) },
+  ]);
+  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
+  await tgEdit(cfg, chatId, messageId, "یکی را برای ساخت ایمیل انتخاب کن:", rows);
+}
+
+async function createEmail(cfg, chatId, domainIndex) {
+  if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
+    await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
+    return;
+  }
+  const [domain, zoneId] = cfg.domains[domainIndex];
+  let lastError = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const address = `${randomLocalPart()}@${domain}`;
+    try {
+      await createRule(cfg, zoneId, address);
+    } catch (err) {
+      lastError = err;
+      const msg = String(err.message || err).toLowerCase();
+      if (err.status === 409 ||
+          ["exist", "duplicate", "already", "taken", "conflict"].some((k) => msg.includes(k))) {
+        continue; // address taken -> retry with a new random name
+      }
+      break;
+    }
+    const keyboard = [
+      [{ text: "📋 کپی ایمیل", copy_text: { text: address } }],
+      [{ text: "📧 ساخت یکی دیگر", callback_data: CB.CREATE },
+       { text: "⬅️ بازگشت", callback_data: CB.HOME }],
+    ];
+    await tgSend(cfg, chatId,
+      `✅ ایمیل جدید ساخته شد:\n\n<code>${htmlEscape(address)}</code>\n\n` +
+      "روی آدرس بزن تا کپی شود. هر ایمیلی به این آدرس بیاید، " +
+      "همین‌جا در تلگرام به تو اطلاع داده می‌شود.", keyboard);
+    return;
+  }
+  await tgSend(cfg, chatId,
+    `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(lastError?.message || "خطای نامشخص"))}</code>\n` +
+    "دسترسی توکن کلادفلر و فعال بودن Email Routing این دامنه را بررسی کن.",
+    backKeyboard());
+}
+
+async function collectMyRules(cfg) {
+  const out = [];
+  for (let zi = 0; zi < cfg.domains.length; zi++) {
+    const [domain, zoneId] = cfg.domains[zi];
+    for (const rule of await listRules(cfg, zoneId)) {
+      if (isBotRule(rule, cfg.workerName) && rule.id) out.push({ zi, domain, rule });
+    }
+  }
+  return out;
+}
+
+async function showMyEmails(cfg, chatId, messageId) {
+  let items;
+  try {
+    items = await collectMyRules(cfg);
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ گرفتن فهرست ایمیل‌ها ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+    return;
+  }
+  if (!items.length) {
+    await tgEdit(cfg, chatId, messageId,
+      "هنوز ایمیلی نساخته‌ای.\nاز «📧 ساخت ایمیل جدید» شروع کن.", backKeyboard());
+    return;
+  }
+  const rows = [];
+  for (const { zi, rule } of items.slice(0, 50)) {
+    const data = cbDeleteAsk(zi, String(rule.id));
+    if (callbackOk(data)) rows.push([{ text: "🗑 " + ruleAddress(rule), callback_data: data }]);
+  }
+  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
+  await tgEdit(cfg, chatId, messageId,
+    `ایمیل‌های تو (${items.length}):\nبرای حذف، روی هرکدام بزن:`, rows);
+}
+
+async function askDelete(cfg, chatId, messageId, zoneIndex, ruleId) {
+  let address = "";
+  try {
+    const [, zoneId] = cfg.domains[zoneIndex];
+    for (const rule of await listRules(cfg, zoneId)) {
+      if (String(rule.id) === ruleId) { address = ruleAddress(rule); break; }
+    }
+  } catch (_) { /* label stays generic */ }
+  const label = address ? `<code>${htmlEscape(address)}</code>` : "این ایمیل";
+  const rows = [[
+    { text: "✅ بله، حذف شود", callback_data: cbDeleteYes(zoneIndex, ruleId) },
+    { text: "❌ نه", callback_data: CB.LIST },
+  ]];
+  await tgEdit(cfg, chatId, messageId, `${label} حذف شود؟`, rows);
+}
+
+async function doDelete(cfg, chatId, messageId, zoneIndex, ruleId) {
+  try {
+    const [, zoneId] = cfg.domains[zoneIndex];
+    await deleteRule(cfg, zoneId, ruleId);
+    await tgEdit(cfg, chatId, messageId, "✅ ایمیل حذف شد.", backKeyboard());
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ حذف ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`, backKeyboard());
+  }
+}
+
+async function showInbox(env, cfg, chatId, messageId) {
+  let rowsDb;
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id, received_at, sender, recipient, subject FROM emails ORDER BY id DESC LIMIT 10"
+    ).all();
+    rowsDb = results || [];
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ خواندن صندوق ورودی ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+    return;
+  }
+  if (!rowsDb.length) {
+    await tgEdit(cfg, chatId, messageId, "📥 صندوق ورودی خالی است.", backKeyboard());
+    return;
+  }
+  const rows = rowsDb.map((r) => [{
+    text: `✉️ ${String(r.subject || "(بدون موضوع)").slice(0, 40)} — ${String(r.sender || "").slice(0, 30)}`,
+    callback_data: cbView(r.id),
+  }]);
+  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
+  await tgEdit(cfg, chatId, messageId, "📥 آخرین ایمیل‌ها:", rows);
+}
+
+export function formatEmail(row) {
+  const parsed = parseEmail(row.raw_text || "");
+  const subject = parsed.subject || row.subject || "(بدون موضوع)";
+  const sender = parsed.sender || row.sender || "";
+  const recipient = parsed.recipient || row.recipient || "";
+  const head = `✉️ <b>${htmlEscape(subject)}</b>\nاز: <code>${htmlEscape(sender)}</code>\n` +
+    `به: <code>${htmlEscape(recipient)}</code>\nزمان: ${htmlEscape(row.received_at || "")}\n`;
+  const body = parsed.text || "(متن قابل خواندنی در این ایمیل پیدا نشد)";
+  let text = head + "\n" + htmlEscape(body);
+  if (parsed.attachments.length) {
+    const lines = ["\n\n📎 پیوست‌ها:"];
+    for (const a of parsed.attachments) {
+      lines.push(`• ${htmlEscape(a.name)} (${humanSize(a.size)}, ${htmlEscape(a.contentType)})`);
+    }
+    lines.push("(پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ نسخه کامل در جیمیلِ فورواردشده است.)");
+    text += lines.join("\n");
+  }
+  return text;
+}
+
+async function showEmail(env, cfg, chatId, emailId) {
+  let row;
+  try {
+    row = await env.DB.prepare(
+      "SELECT id, received_at, sender, recipient, subject, raw_text FROM emails WHERE id = ?"
+    ).bind(Number(emailId)).first();
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ خواندن ایمیل ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`, backKeyboard());
+    return;
+  }
+  if (!row) {
+    await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).", backKeyboard());
+    return;
+  }
+  const chunks = chunkText(formatEmail(row));
+  for (let i = 0; i < chunks.length; i++) {
+    await tgSend(cfg, chatId, chunks[i], i === chunks.length - 1 ? backKeyboard() : undefined);
+  }
+}
+
+async function notifyNewEmail(cfg, row) {
+  const parsed = parseEmail(row.raw_text || "");
+  const subject = parsed.subject || row.subject || "(بدون موضوع)";
+  const text = "📩 <b>ایمیل جدید</b>\n" +
+    `از: <code>${htmlEscape(row.sender || parsed.sender)}</code>\n` +
+    `به: <code>${htmlEscape(row.recipient || parsed.recipient)}</code>\n` +
+    `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(parsed.preview)}`;
+  await tgSend(cfg, cfg.ownerId, text,
+    [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }]]);
+}
+
+// ---------------------------------------------------------- update handling
+
+async function handleUpdate(env, cfg, update) {
+  if (update.message) {
+    const msg = update.message;
+    if (Number(msg.from?.id || 0) !== cfg.ownerId) return; // owner only
+    await showHome(cfg, msg.chat?.id);
+    return;
+  }
+  if (update.callback_query) {
+    const cb = update.callback_query;
+    const answer = () => telegramCall(cfg, "answerCallbackQuery",
+      { callback_query_id: cb.id }).catch(() => {});
+    if (Number(cb.from?.id || 0) !== cfg.ownerId) { await answer(); return; }
+    const chatId = cb.message?.chat?.id;
+    const messageId = cb.message?.message_id;
+    const { action, args } = decodeCallback(cb.data);
+    try {
+      if (action === CB.HOME || action === CB.CANCEL) await showHome(cfg, chatId, messageId);
+      else if (action === CB.CREATE) await showDomains(cfg, chatId, messageId);
+      else if (action === "domain") await createEmail(cfg, chatId, args[0]);
+      else if (action === CB.LIST) await showMyEmails(cfg, chatId, messageId);
+      else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0], args[1]);
+      else if (action === "delete_yes") await doDelete(cfg, chatId, messageId, args[0], args[1]);
+      else if (action === CB.INBOX) await showInbox(env, cfg, chatId, messageId);
+      else if (action === "view") await showEmail(env, cfg, chatId, args[0]);
+    } finally {
+      await answer();
+    }
+  }
+}
+
+// ---------------------------------------------------------------- failover
+
+async function ensureWebhook(cfg) {
+  if (!cfg.backupWorkerUrl) {
+    throw new Error("BACKUP_WORKER_URL is not set; cannot set Telegram webhook");
+  }
+  await telegramCall(cfg, "setWebhook", {
+    url: cfg.backupWorkerUrl + "/telegram",
+    secret_token: cfg.webhookSecret,
+    allowed_updates: ["message", "callback_query"],
+  });
+}
+
+async function notifyPendingEmails(env, cfg, state) {
+  let lastNotified = state.last_notified_id;
+  if (lastNotified === undefined || lastNotified === null || lastNotified === "") {
+    const row = await env.DB.prepare(
+      "SELECT COALESCE(MAX(id), 0) AS m FROM emails").first();
+    lastNotified = mergeLastNotified(null, row?.m);
+    await setBotState(env, "last_notified_id", lastNotified);
+    return; // first run: skip old mail
+  }
+  lastNotified = mergeLastNotified(lastNotified, 0);
+  const { results } = await env.DB.prepare(
+    "SELECT id, received_at, sender, recipient, subject, raw_text " +
+    "FROM emails WHERE id > ? ORDER BY id ASC LIMIT 20"
+  ).bind(lastNotified).all();
+  for (const row of results || []) {
+    await notifyNewEmail(cfg, row); // throws -> stop, retry next cron
+    lastNotified = Math.max(lastNotified, Number(row.id));
+    await setBotState(env, "last_notified_id", lastNotified);
+  }
+}
+
+async function runCron(env) {
+  const cfg = getConfig(env);
+  await ensureBotState(env);
+  const state = await getBotState(env);
+  const decision = failoverDecision({
+    now: Math.floor(Date.now() / 1000),
+    heartbeatAt: state.heartbeat_at,
+    mode: state.active_mode,
+    threshold: cfg.failoverAfterSeconds,
+  });
+  if (decision === "idle") return;
+  if (decision === "handback_state") {
+    // Primary heartbeat is fresh again; it deletes the webhook itself.
+    // Just keep the shared state truthful.
+    await setBotState(env, "active_mode", "primary");
+    return;
+  }
+  if (decision === "takeover") {
+    await setBotState(env, "active_mode", "worker");
+    await ensureWebhook(cfg);
+    await tgSend(cfg, cfg.ownerId,
+      "⚠️ سرور اصلی در دسترس نیست؛ ربات پشتیبان روی Cloudflare فعال شد.",
+      mainKeyboard());
+  } else {
+    // Already active: re-assert the webhook in case an earlier
+    // setWebhook failed, then deliver pending notifications.
+    await ensureWebhook(cfg).catch((err) =>
+      console.error("ensureWebhook failed:", err.message || err));
+  }
+  const freshState = await getBotState(env);
+  await notifyPendingEmails(env, cfg, freshState);
+}
+
+// ------------------------------------------------------------------- entry
+
+export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runCron(env).catch((err) =>
+      console.error("backup cron failed:", err.message || err)));
+  },
+
+  async fetch(request, env, ctx) {
+    const cfg = getConfig(env);
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/") {
+      // Health check only — never exposes mail, state or configuration.
+      return new Response(
+        JSON.stringify({ ok: true, service: "crystalsa-mail-backup-bot" }),
+        { headers: { "content-type": "application/json; charset=utf-8" } });
+    }
+    if (request.method === "POST" && url.pathname === "/telegram") {
+      const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+      if (!cfg.webhookSecret || secret !== cfg.webhookSecret) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      let update;
+      try {
+        update = await request.json();
+      } catch (_) {
+        return new Response("bad request", { status: 400 });
+      }
+      // Answer Telegram fast; do the work in the background. The table
+      // ensure keeps old deployments upgrading without manual SQL.
+      ctx.waitUntil((async () => {
+        await ensureBotState(env).catch(() => {});
+        await handleUpdate(env, cfg, update);
+      })().catch(async (err) => {
+        console.error("update handling failed:", err.message || err);
+        try {
+          await tgSend(cfg, cfg.ownerId,
+            `⚠️ خطایی رخ داد:\n<code>${htmlEscape(String(err.message || err).slice(0, 500))}</code>`);
+        } catch (_) { /* owner unreachable; nothing else to do */ }
+      }));
+      return new Response("ok");
+    }
+    return new Response("not found", { status: 404 });
+  },
+};

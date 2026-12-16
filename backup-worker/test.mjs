@@ -1,0 +1,132 @@
+// Unit tests for backup-worker pure helpers. Run: node --test backup-worker/
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  chunkText, decodeCallback, decodeEncodedWords, failoverDecision,
+  formatEmail, htmlEscape, isBotRule, mergeLastNotified, parseEmail,
+  randomLocalPart, ruleAddress,
+} from "./src/index.js";
+
+const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
+
+test("callback decode matches main.py format", () => {
+  assert.deepEqual(decodeCallback("home"), { action: "home", args: [] });
+  assert.deepEqual(decodeCallback("create"), { action: "create", args: [] });
+  assert.deepEqual(decodeCallback("d:1"), { action: "domain", args: [1] });
+  assert.deepEqual(decodeCallback("v:42"), { action: "view", args: [42] });
+  const rid = "a".repeat(32);
+  assert.deepEqual(decodeCallback(`x:0:${rid}`), { action: "delete_ask", args: [0, rid] });
+  assert.deepEqual(decodeCallback(`y:2:${rid}`), { action: "delete_yes", args: [2, rid] });
+  for (const bad of ["", "zzz", "d:x", "v:", "x:1", null]) {
+    assert.equal(decodeCallback(bad).action, "unknown");
+  }
+});
+
+test("html escape and chunking", () => {
+  assert.equal(htmlEscape("<b>&"), "&lt;b&gt;&amp;");
+  const text = Array.from({ length: 500 }, (_, i) => `line ${i}`).join("\n");
+  const chunks = chunkText(text, 3900);
+  assert.ok(chunks.length > 1 && chunks.every((c) => c.length <= 3900));
+  assert.deepEqual(chunkText("short"), ["short"]);
+});
+
+test("random local part format", () => {
+  for (let i = 0; i < 50; i++) {
+    assert.match(randomLocalPart(), /^[a-z]+-[a-z]+-\d{3}$/);
+  }
+});
+
+test("failover decision", () => {
+  const base = { now: 1000, threshold: 90 };
+  assert.equal(failoverDecision({ ...base, heartbeatAt: 950, mode: "primary" }), "idle");
+  assert.equal(failoverDecision({ ...base, heartbeatAt: 900, mode: "primary" }), "takeover");
+  assert.equal(failoverDecision({ ...base, heartbeatAt: undefined, mode: undefined }), "takeover");
+  assert.equal(failoverDecision({ ...base, heartbeatAt: 900, mode: "worker" }), "notify");
+  assert.equal(failoverDecision({ ...base, heartbeatAt: 990, mode: "worker" }), "handback_state");
+});
+
+test("merge last notified", () => {
+  assert.equal(mergeLastNotified("7", 100), 7);
+  assert.equal(mergeLastNotified(undefined, 100), 100);
+  assert.equal(mergeLastNotified("", 0), 0);
+});
+
+test("parse plain and Persian base64 email", () => {
+  const raw = [
+    "From: sender@example.com",
+    "To: x@crystalsa.indevs.in",
+    `Subject: =?utf-8?b?${b64("سلام دنیا")}?=`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=utf-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    b64("این یک ایمیل آزمایشی است."),
+  ].join("\r\n");
+  const p = parseEmail(raw);
+  assert.equal(p.subject, "سلام دنیا");
+  assert.ok(p.text.includes("این یک ایمیل آزمایشی است."));
+  assert.ok(p.preview.includes("ایمیل"));
+});
+
+test("parse quoted-printable and html fallback", () => {
+  const qp = [
+    "From: a@example.com", "To: x@crystalsa.ir", "Subject: QP",
+    "Content-Type: text/plain; charset=utf-8",
+    "Content-Transfer-Encoding: quoted-printable", "",
+    "=D8=B3=D9=84=D8=A7=D9=85", // سلام
+  ].join("\r\n");
+  assert.ok(parseEmail(qp).text.includes("سلام"));
+
+  const htmlOnly = [
+    "From: b@example.com", "To: x@crystalsa.ir", "Subject: HTML",
+    "Content-Type: text/html; charset=utf-8", "",
+    "<html><body><p>First&nbsp;paragraph</p><script>alert(1)</script></body></html>",
+  ].join("\r\n");
+  const p = parseEmail(htmlOnly);
+  assert.ok(p.text.includes("First"));
+  assert.ok(!p.text.includes("alert"));
+});
+
+test("parse attachment listing and formatEmail", () => {
+  const raw = [
+    "From: carol@example.com", "To: x@crystalsa.ir", "Subject: With file",
+    "MIME-Version: 1.0",
+    'Content-Type: multipart/mixed; boundary="BOUND"', "",
+    "--BOUND", "Content-Type: text/plain; charset=utf-8", "", "See attached.",
+    "--BOUND", 'Content-Type: application/pdf; name="report.pdf"',
+    'Content-Disposition: attachment; filename="report.pdf"',
+    "Content-Transfer-Encoding: base64", "",
+    b64("hello world"), // 11 bytes
+    "--BOUND--", "",
+  ].join("\r\n");
+  const p = parseEmail(raw);
+  assert.ok(p.text.includes("See attached."));
+  assert.equal(p.attachments.length, 1);
+  assert.equal(p.attachments[0].name, "report.pdf");
+  assert.equal(p.attachments[0].size, 11);
+  const formatted = formatEmail({
+    subject: "With file", sender: "carol@example.com",
+    recipient: "x@crystalsa.ir", received_at: "2026-01-01", raw_text: raw,
+  });
+  assert.ok(formatted.includes("report.pdf"));
+  assert.ok(formatted.includes("11 B"));
+});
+
+test("encoded words and rule helpers", () => {
+  assert.equal(decodeEncodedWords("=?utf-8?q?=D8=B3=D9=84=D8=A7=D9=85?="), "سلام");
+  assert.equal(decodeEncodedWords(`=?utf-8?b?${b64("سلام دنیا")} ?=`), "سلام دنیا");
+  const rule = {
+    name: "tg-bot:swift-falcon-123@crystalsa.ir",
+    matchers: [{ type: "literal", field: "to", value: "swift-falcon-123@crystalsa.ir" }],
+    actions: [{ type: "worker", value: ["crystalsa-mail-bridge"] }],
+  };
+  assert.equal(isBotRule(rule, "crystalsa-mail-bridge"), true);
+  assert.equal(ruleAddress(rule), "swift-falcon-123@crystalsa.ir");
+  assert.equal(isBotRule({ name: "manual", actions: [{ type: "forward", value: ["a@b.c"] }] },
+    "crystalsa-mail-bridge"), false);
+});
+
+test("empty and garbage never throw", () => {
+  assert.equal(parseEmail("").text, "");
+  assert.equal(typeof parseEmail("not an email at all").text, "string");
+});
