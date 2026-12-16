@@ -2,9 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  chunkText, decodeCallback, decodeEncodedWords, failoverDecision,
-  formatEmail, htmlEscape, isBotRule, mergeLastNotified, parseEmail,
-  randomLocalPart, ruleAddress,
+  cbAddress, chunkText, decodeCallback, decodeEncodedWords, failoverDecision,
+  formatEmail, htmlEscape, isBotRule, mergeInboxAddresses, mergeLastNotified,
+  parseEmail, randomLocalPart, ruleAddress, validAddress,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -17,7 +17,11 @@ test("callback decode matches main.py format", () => {
   const rid = "a".repeat(32);
   assert.deepEqual(decodeCallback(`x:0:${rid}`), { action: "delete_ask", args: [0, rid] });
   assert.deepEqual(decodeCallback(`y:2:${rid}`), { action: "delete_yes", args: [2, rid] });
-  for (const bad of ["", "zzz", "d:x", "v:", "x:1", null]) {
+  assert.deepEqual(decodeCallback(cbAddress("Swift.Falcon42@Crystalsa.IR")),
+    { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir"] });
+  for (const bad of ["", "zzz", "d:x", "v:", "x:1", null,
+                     "a:not-an-address", "a:has space@x.ir", "a:'quote@x.ir",
+                     'a:"quote@x.ir', "a:@x.ir", "a:x@"]) {
     assert.equal(decodeCallback(bad).action, "unknown");
   }
 });
@@ -129,4 +133,24 @@ test("encoded words and rule helpers", () => {
 test("empty and garbage never throw", () => {
   assert.equal(parseEmail("").text, "");
   assert.equal(typeof parseEmail("not an email at all").text, "string");
+});
+
+test("inbox address merge: union, counts, deleted recipient, sort", () => {
+  const entries = mergeInboxAddresses(
+    ["zeta@crystalsa.ir", "alpha@crystalsa.ir", "busy@crystalsa.ir"],
+    [{ recipient: "busy@crystalsa.ir", c: 3, m: 10 },
+     { recipient: "deleted@crystalsa.ir", c: 1, m: 20 },
+     { recipient: "old@crystalsa.ir", c: 5, m: 5 },
+     { recipient: "not an address", c: 9, m: 99 }]);
+  assert.deepEqual(entries.map((e) => [e.address, e.count]), [
+    ["deleted@crystalsa.ir", 1],
+    ["busy@crystalsa.ir", 3],
+    ["old@crystalsa.ir", 5],
+    ["alpha@crystalsa.ir", 0],
+    ["zeta@crystalsa.ir", 0],
+  ]);
+  assert.equal(validAddress("a.b-1@crystalsa.indevs.in"), true);
+  for (const bad of ["", "no-at", "a b@x.ir", "a@x ir", "'a@x.ir", null]) {
+    assert.equal(validAddress(bad), false, String(bad));
+  }
 });

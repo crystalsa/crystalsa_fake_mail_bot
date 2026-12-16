@@ -81,6 +81,41 @@ export const cbDomain = (i) => `d:${Number(i)}`;
 export const cbView = (id) => `v:${Number(id)}`;
 export const cbDeleteAsk = (zi, rid) => `x:${Number(zi)}:${rid}`;
 export const cbDeleteYes = (zi, rid) => `y:${Number(zi)}:${rid}`;
+export const cbAddress = (address) => `a:${String(address).trim().toLowerCase()}`;
+
+const ADDRESS_RE = /^[^@\s:'"]+@[^@\s:'"]+$/;
+export function validAddress(address) {
+  return ADDRESS_RE.test(String(address ?? "").trim());
+}
+
+/** Union of bot-created addresses and D1 recipients for the inbox first
+ * level. Pure helper (tested): mail addresses first by latest email id
+ * desc, then zero-mail addresses alphabetically. Recipients whose rule
+ * was deleted still appear if they have mail. */
+export function mergeInboxAddresses(ruleAddresses, recipientRows) {
+  const merged = new Map();
+  for (const raw of ruleAddresses || []) {
+    const address = String(raw ?? "").trim();
+    if (validAddress(address) && !merged.has(address.toLowerCase())) {
+      merged.set(address.toLowerCase(), { address, count: 0, latest: 0 });
+    }
+  }
+  for (const row of recipientRows || []) {
+    const address = String(row?.recipient ?? "").trim();
+    if (!validAddress(address)) continue;
+    const key = address.toLowerCase();
+    const entry = merged.get(key) || { address, count: 0, latest: 0 };
+    entry.count = Number(row.c) || 0;
+    entry.latest = Number(row.m) || 0;
+    merged.set(key, entry);
+  }
+  return [...merged.values()].sort((a, b) => {
+    const aMail = a.count > 0, bMail = b.count > 0;
+    if (aMail !== bMail) return aMail ? -1 : 1;
+    if (aMail && b.latest !== a.latest) return b.latest - a.latest;
+    return a.address.toLowerCase().localeCompare(b.address.toLowerCase());
+  });
+}
 
 export function decodeCallback(data) {
   try {
@@ -97,6 +132,9 @@ export function decodeCallback(data) {
     }
     if ((head === "x" || head === "y") && parts.length === 3 && parts[2] && /^\d+$/.test(parts[1])) {
       return { action: head === "x" ? "delete_ask" : "delete_yes", args: [Number(parts[1]), parts[2]] };
+    }
+    if (head === "a" && parts.length === 2 && validAddress(parts[1])) {
+      return { action: "address_inbox", args: [parts[1].trim().toLowerCase()] };
     }
   } catch (_) { /* fall through */ }
   return { action: "unknown", args: [] };
@@ -557,28 +595,82 @@ async function doDelete(cfg, chatId, messageId, zoneIndex, ruleId) {
 }
 
 async function showInbox(env, cfg, chatId, messageId) {
-  let rowsDb;
+  // First level: one button per address, so mail is not mixed together.
+  const warnings = [];
+  let ruleAddresses = [];
+  try {
+    ruleAddresses = (await collectMyRules(cfg)).map(({ rule }) => ruleAddress(rule));
+  } catch (err) {
+    warnings.push(`⚠️ گرفتن فهرست آدرس‌های ساخته‌شده ناموفق بود: ${err.message || err}`);
+  }
+  let recipientRows = [];
   try {
     const { results } = await env.DB.prepare(
-      "SELECT id, received_at, sender, recipient, subject FROM emails ORDER BY id DESC LIMIT 10"
+      "SELECT recipient, COUNT(*) AS c, MAX(id) AS m FROM emails GROUP BY recipient"
     ).all();
-    rowsDb = results || [];
+    recipientRows = results || [];
   } catch (err) {
-    await tgEdit(cfg, chatId, messageId,
-      `⚠️ خواندن صندوق ورودی ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
-      backKeyboard());
+    warnings.push(`⚠️ خواندن ایمیل‌های دریافتی ناموفق بود: ${err.message || err}`);
+  }
+  const entries = mergeInboxAddresses(ruleAddresses, recipientRows);
+  const rows = [];
+  for (const entry of entries) {
+    const data = cbAddress(entry.address);
+    if (callbackOk(data)) {
+      rows.push([{ text: `📬 ${entry.address} (${entry.count})`, callback_data: data }]);
+    }
+    if (rows.length >= 50) break;
+  }
+  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
+  let text = entries.length
+    ? "📥 صندوق ورودی\nیک آدرس را انتخاب کن تا ایمیل‌هایش را ببینی:"
+    : "📥 صندوق ورودی\nهنوز آدرسی نداری؛ اول از «📧 ساخت ایمیل جدید» یک آدرس بساز.";
+  if (warnings.length) text += "\n\n" + warnings.map(htmlEscape).join("\n");
+  await tgEdit(cfg, chatId, messageId, text, rows);
+}
+
+async function showAddressInbox(env, cfg, chatId, messageId, address) {
+  // Second level: latest emails received at one address.
+  const backRows = [[
+    { text: "⬅️ بازگشت", callback_data: CB.INBOX },
+    { text: "🏠 منوی اصلی", callback_data: CB.HOME },
+  ]];
+  if (!validAddress(address)) {
+    await tgEdit(cfg, chatId, messageId, "⚠️ آدرس نامعتبر است.", backRows);
     return;
   }
-  if (!rowsDb.length) {
-    await tgEdit(cfg, chatId, messageId, "📥 صندوق ورودی خالی است.", backKeyboard());
+  const addr = String(address).trim().toLowerCase();
+  let rowsDb, total;
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id, received_at, sender, recipient, subject FROM emails " +
+      "WHERE lower(recipient) = lower(?) ORDER BY id DESC LIMIT 20"
+    ).bind(addr).all();
+    rowsDb = results || [];
+    total = rowsDb.length;
+    try {
+      const countRow = await env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM emails WHERE lower(recipient) = lower(?)"
+      ).bind(addr).first();
+      if (countRow) total = Number(countRow.c) || total;
+    } catch (_) { /* shown count is enough */ }
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ خواندن صندوق این آدرس ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backRows);
     return;
   }
   const rows = rowsDb.map((r) => [{
     text: `✉️ ${String(r.subject || "(بدون موضوع)").slice(0, 40)} — ${String(r.sender || "").slice(0, 30)}`,
     callback_data: cbView(r.id),
   }]);
-  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
-  await tgEdit(cfg, chatId, messageId, "📥 آخرین ایمیل‌ها:", rows);
+  rows.push(...backRows);
+  const text = !rowsDb.length
+    ? `📬 <code>${htmlEscape(addr)}</code>\nبرای این آدرس هنوز ایمیلی نیامده است.`
+    : `📬 <code>${htmlEscape(addr)}</code>\n` +
+      (total > rowsDb.length ? `نمایش ${rowsDb.length} تای آخر از ` : "") +
+      `${total} ایمیل — برای خواندن روی هرکدام بزن:`;
+  await tgEdit(cfg, chatId, messageId, text, rows);
 }
 
 export function formatEmail(row) {
@@ -629,8 +721,12 @@ async function notifyNewEmail(cfg, row) {
     `از: <code>${htmlEscape(row.sender || parsed.sender)}</code>\n` +
     `به: <code>${htmlEscape(row.recipient || parsed.recipient)}</code>\n` +
     `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(parsed.preview)}`;
-  await tgSend(cfg, cfg.ownerId, text,
-    [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }]]);
+  const keyboard = [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }]];
+  const recipient = String(row.recipient || parsed.recipient || "").trim();
+  if (validAddress(recipient) && callbackOk(cbAddress(recipient))) {
+    keyboard.push([{ text: "📥 صندوق این آدرس", callback_data: cbAddress(recipient) }]);
+  }
+  await tgSend(cfg, cfg.ownerId, text, keyboard);
 }
 
 // ---------------------------------------------------------- update handling
@@ -658,6 +754,7 @@ async function handleUpdate(env, cfg, update) {
       else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0], args[1]);
       else if (action === "delete_yes") await doDelete(cfg, chatId, messageId, args[0], args[1]);
       else if (action === CB.INBOX) await showInbox(env, cfg, chatId, messageId);
+      else if (action === "address_inbox") await showAddressInbox(env, cfg, chatId, messageId, args[0]);
       else if (action === "view") await showEmail(env, cfg, chatId, args[0]);
     } finally {
       await answer();

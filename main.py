@@ -164,6 +164,43 @@ def cb_domain(index):        return "d:%d" % int(index)
 def cb_view(email_id):       return "v:%d" % int(email_id)
 def cb_delete_ask(zi, rid):  return "x:%d:%s" % (int(zi), rid)
 def cb_delete_yes(zi, rid):  return "y:%d:%s" % (int(zi), rid)
+def cb_address(address):     return "a:%s" % str(address).strip().lower()
+
+_ADDRESS_RE = re.compile(r"^[^@\s:'\"]+@[^@\s:'\"]+$")
+
+def valid_address(address):
+    """Shape check before an address from callback_data reaches SQL."""
+    return bool(_ADDRESS_RE.match(str(address or "").strip()))
+
+
+def merge_inbox_addresses(rule_addresses, recipient_rows):
+    """Union of bot-created addresses and D1 recipients, for the inbox
+    first level. Pure helper (tested): mail addresses first by latest
+    email id desc, then zero-mail addresses alphabetically. Recipients
+    whose rule was deleted still appear if they have mail."""
+    merged = {}
+    for address in rule_addresses or []:
+        address = str(address or "").strip()
+        if valid_address(address):
+            merged.setdefault(address.lower(),
+                              {"address": address, "count": 0, "latest": 0})
+    for row in recipient_rows or []:
+        address = str((row or {}).get("recipient") or "").strip()
+        if not valid_address(address):
+            continue
+        entry = merged.setdefault(address.lower(),
+                                  {"address": address, "count": 0, "latest": 0})
+        try:
+            entry["count"] = int(row.get("c") or 0)
+        except (TypeError, ValueError):
+            entry["count"] = 0
+        try:
+            entry["latest"] = int(row.get("m") or 0)
+        except (TypeError, ValueError):
+            entry["latest"] = 0
+    return sorted(merged.values(),
+                  key=lambda e: (0, -e["latest"], e["address"].lower())
+                  if e["count"] > 0 else (1, 0, e["address"].lower()))
 
 CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL = "home", "create", "list", "inbox", "cancel"
 
@@ -181,6 +218,8 @@ def decode_callback(data):
             return "view", (int(parts[1]),)
         if head in ("x", "y") and len(parts) == 3 and parts[2]:
             return ("delete_ask" if head == "x" else "delete_yes"), (int(parts[1]), parts[2])
+        if head == "a" and len(parts) == 2 and valid_address(parts[1]):
+            return "address_inbox", (parts[1].strip().lower(),)
     except Exception:
         pass
     return "unknown", ()
@@ -668,17 +707,66 @@ class Bot:
 
     # ----- inbox -----
     def show_inbox(self, chat_id, message_id):
+        """First level: one button per address, so mail is not mixed."""
+        warnings = []
+        rule_addresses = []
+        try:
+            rule_addresses = [rule_address(rule)
+                              for _zi, _domain, rule in self.collect_my_rules()]
+        except Exception as e:
+            warnings.append("⚠️ گرفتن فهرست آدرس‌های ساخته‌شده ناموفق بود: %s" % e)
+        recipient_rows = []
+        try:
+            recipient_rows = self.cf.d1_query(
+                "SELECT recipient, COUNT(*) AS c, MAX(id) AS m FROM emails "
+                "GROUP BY recipient")
+        except Exception as e:
+            warnings.append("⚠️ خواندن ایمیل‌های دریافتی ناموفق بود: %s" % e)
+        entries = merge_inbox_addresses(rule_addresses, recipient_rows)
+        rows = []
+        for entry in entries:
+            data = cb_address(entry["address"])
+            if callback_ok(data):
+                rows.append([{"text": "📬 %s (%d)" % (entry["address"], entry["count"]),
+                              "callback_data": data}])
+            if len(rows) >= 50:
+                break
+        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
+        if not entries:
+            text = ("📥 صندوق ورودی\nهنوز آدرسی نداری؛ اول از "
+                    "«📧 ساخت ایمیل جدید» یک آدرس بساز.")
+        else:
+            text = "📥 صندوق ورودی\nیک آدرس را انتخاب کن تا ایمیل‌هایش را ببینی:"
+        if warnings:
+            text += "\n\n" + "\n".join(html_escape(w) for w in warnings)
+        self.tg.edit(chat_id, message_id, text, rows)
+
+    def show_address_inbox(self, chat_id, message_id, address):
+        """Second level: latest emails received at one address."""
+        if not valid_address(address):
+            self.tg.edit(chat_id, message_id, "⚠️ آدرس نامعتبر است.",
+                         [[{"text": "⬅️ بازگشت", "callback_data": CB_INBOX}]])
+            return
+        address = address.strip().lower()
         try:
             rows_db = self.cf.d1_query(
                 "SELECT id, received_at, sender, recipient, subject FROM emails "
-                "ORDER BY id DESC LIMIT 10")
+                "WHERE lower(recipient) = lower(?) ORDER BY id DESC LIMIT 20",
+                [address])
+            total = len(rows_db)
+            try:
+                count_rows = self.cf.d1_query(
+                    "SELECT COUNT(*) AS c FROM emails "
+                    "WHERE lower(recipient) = lower(?)", [address])
+                if count_rows:
+                    total = int(count_rows[0].get("c") or total)
+            except Exception:
+                pass
         except ApiError as e:
             self.tg.edit(chat_id, message_id,
-                         "⚠️ خواندن صندوق ورودی ناموفق بود:\n<code>%s</code>"
-                         % html_escape(str(e)), back_keyboard())
-            return
-        if not rows_db:
-            self.tg.edit(chat_id, message_id, "📥 صندوق ورودی خالی است.", back_keyboard())
+                         "⚠️ خواندن صندوق این آدرس ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)),
+                         [[{"text": "⬅️ بازگشت", "callback_data": CB_INBOX}]])
             return
         rows = []
         for r in rows_db:
@@ -686,8 +774,16 @@ class Bot:
             sender = (r.get("sender") or "")[:30]
             rows.append([{"text": "✉️ %s — %s" % (subject, sender),
                           "callback_data": cb_view(r["id"])}])
-        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
-        self.tg.edit(chat_id, message_id, "📥 آخرین ایمیل‌ها:", rows)
+        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_INBOX},
+                     {"text": "🏠 منوی اصلی", "callback_data": CB_HOME}])
+        if not rows_db:
+            text = ("📬 <code>%s</code>\nبرای این آدرس هنوز ایمیلی نیامده است."
+                    % html_escape(address))
+        else:
+            shown = ("نمایش %d تای آخر از " % len(rows_db)) if total > len(rows_db) else ""
+            text = ("📬 <code>%s</code>\n%s%d ایمیل — برای خواندن روی هرکدام بزن:"
+                    % (html_escape(address), shown, total))
+        self.tg.edit(chat_id, message_id, text, rows)
 
     def format_email(self, row):
         parsed = parse_email(row.get("raw_text") or "")
@@ -736,6 +832,10 @@ class Bot:
                    html_escape(row.get("recipient") or parsed["recipient"]),
                    html_escape(subject), html_escape(parsed["preview"])))
         keyboard = [[{"text": "👁 مشاهده محتوا", "callback_data": cb_view(row["id"])}]]
+        recipient = str(row.get("recipient") or parsed["recipient"] or "").strip()
+        if valid_address(recipient) and callback_ok(cb_address(recipient)):
+            keyboard.append([{"text": "📥 صندوق این آدرس",
+                              "callback_data": cb_address(recipient)}])
         self.tg.send(self.cfg.owner_id, text, keyboard)
 
     def poll_inbox_once(self):
@@ -813,6 +913,8 @@ class Bot:
             self.do_delete(chat_id, message_id, args[0], args[1])
         elif action == CB_INBOX:
             self.show_inbox(chat_id, message_id)
+        elif action == "address_inbox":
+            self.show_address_inbox(chat_id, message_id, args[0])
         elif action == "view":
             self.show_email(chat_id, args[0])
 

@@ -120,6 +120,8 @@ class TestCallbacks(unittest.TestCase):
         self.assertEqual(main.decode_callback(main.cb_delete_yes(2, rid)),
                          ("delete_yes", (2, rid)))
         self.assertEqual(main.decode_callback("home"), ("home", ()))
+        self.assertEqual(main.decode_callback(main.cb_address("Swift.Falcon42@Crystalsa.IR")),
+                         ("address_inbox", ("swift.falcon42@crystalsa.ir",)))
 
     def test_callback_size_limit(self):
         rid = "f" * 32
@@ -128,8 +130,32 @@ class TestCallbacks(unittest.TestCase):
             self.assertTrue(main.callback_ok(data), data)
 
     def test_malformed(self):
-        for bad in ("", "zzz", "d:x", "v:", "x:1", None):
+        for bad in ("", "zzz", "d:x", "v:", "x:1", None,
+                    "a:not-an-address", "a:has space@x.ir", "a:'quote@x.ir",
+                    'a:"quote@x.ir', "a:@x.ir", "a:x@"):
             self.assertEqual(main.decode_callback(bad), ("unknown", ()))
+
+
+class TestInboxAddresses(unittest.TestCase):
+    def test_merge_union_counts_and_sort(self):
+        entries = main.merge_inbox_addresses(
+            ["zeta@crystalsa.ir", "alpha@crystalsa.ir", "busy@crystalsa.ir"],
+            [{"recipient": "busy@crystalsa.ir", "c": 3, "m": 10},
+             {"recipient": "deleted@crystalsa.ir", "c": 1, "m": 20},
+             {"recipient": "old@crystalsa.ir", "c": 5, "m": 5},
+             {"recipient": "not an address", "c": 9, "m": 99}])
+        self.assertEqual(
+            [(e["address"], e["count"]) for e in entries],
+            [("deleted@crystalsa.ir", 1),   # deleted rule, newest mail first
+             ("busy@crystalsa.ir", 3),
+             ("old@crystalsa.ir", 5),
+             ("alpha@crystalsa.ir", 0),     # zero-mail, alphabetical
+             ("zeta@crystalsa.ir", 0)])
+
+    def test_valid_address(self):
+        self.assertTrue(main.valid_address("a.b-1@crystalsa.indevs.in"))
+        for bad in ("", "no-at", "a b@x.ir", "a@x ir", "'a@x.ir", None):
+            self.assertFalse(main.valid_address(bad), bad)
 
 
 class TestConfigAndRules(unittest.TestCase):
