@@ -2,8 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cbAddress, chunkText, decodeCallback, decodeEncodedWords, failoverDecision,
-  formatEmail, htmlEscape, isBotRule, mergeInboxAddresses, mergeLastNotified,
+  cbAddress, cbAddressPage, cbDeleteEmail, chunkText, decodeCallback,
+  decodeEncodedWords, faDigits, failoverDecision, formatEmail, htmlEscape,
+  isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, ruleAddress, validAddress,
 } from "./src/index.js";
 
@@ -18,10 +19,16 @@ test("callback decode matches main.py format", () => {
   assert.deepEqual(decodeCallback(`x:0:${rid}`), { action: "delete_ask", args: [0, rid] });
   assert.deepEqual(decodeCallback(`y:2:${rid}`), { action: "delete_yes", args: [2, rid] });
   assert.deepEqual(decodeCallback(cbAddress("Swift.Falcon42@Crystalsa.IR")),
-    { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir"] });
+    { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir", 1] });
+  assert.deepEqual(decodeCallback(cbAddressPage(3, "Swift.Falcon42@Crystalsa.IR")),
+    { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir", 3] });
+  assert.deepEqual(decodeCallback(cbDeleteEmail(7)), { action: "delete_email", args: [7] });
+  assert.deepEqual(decodeCallback("noop"), { action: "noop", args: [] });
   for (const bad of ["", "zzz", "d:x", "v:", "x:1", null,
                      "a:not-an-address", "a:has space@x.ir", "a:'quote@x.ir",
-                     'a:"quote@x.ir', "a:@x.ir", "a:x@"]) {
+                     'a:"quote@x.ir', "a:@x.ir", "a:x@",
+                     "p:0:a@x.ir", "p:-1:a@x.ir", "p:x:a@x.ir",
+                     "p:2:not-an-address", "p:2", "del:x", "del:"]) {
     assert.equal(decodeCallback(bad).action, "unknown");
   }
 });
@@ -152,5 +159,19 @@ test("inbox address merge: union, counts, deleted recipient, sort", () => {
   assert.equal(validAddress("a.b-1@crystalsa.indevs.in"), true);
   for (const bad of ["", "no-at", "a b@x.ir", "a@x ir", "'a@x.ir", null]) {
     assert.equal(validAddress(bad), false, String(bad));
+  }
+});
+
+test("fa digits, pagination clamp, delete word", () => {
+  assert.equal(faDigits(3), "۳");
+  assert.equal(`${faDigits(3)} از ${faDigits(10)}`, "۳ از ۱۰");
+  assert.deepEqual(paginate(0, 1), { page: 1, totalPages: 1, offset: 0 });
+  assert.deepEqual(paginate(6, 2), { page: 2, totalPages: 2, offset: 5 });
+  assert.deepEqual(paginate(50, 3), { page: 3, totalPages: 10, offset: 10 });
+  assert.deepEqual(paginate(50, 99), { page: 10, totalPages: 10, offset: 45 });
+  assert.deepEqual(paginate(50, 0), { page: 1, totalPages: 10, offset: 0 });
+  for (const good of ["حذف", " حذف ", "حذف کن"]) assert.equal(isDeleteWord(good), true, good);
+  for (const bad of ["", "حذفش کن", "delete", "/start", null]) {
+    assert.equal(isDeleteWord(bad), false, String(bad));
   }
 });

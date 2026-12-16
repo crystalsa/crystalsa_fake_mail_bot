@@ -76,12 +76,37 @@ export function humanSize(n) {
 
 // Callback data format is identical to main.py so buttons sent by either
 // instance keep working on the other.
-export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox", CANCEL: "cancel" };
+export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox", CANCEL: "cancel", NOOP: "noop" };
 export const cbDomain = (i) => `d:${Number(i)}`;
 export const cbView = (id) => `v:${Number(id)}`;
 export const cbDeleteAsk = (zi, rid) => `x:${Number(zi)}:${rid}`;
 export const cbDeleteYes = (zi, rid) => `y:${Number(zi)}:${rid}`;
 export const cbAddress = (address) => `a:${String(address).trim().toLowerCase()}`;
+export const cbAddressPage = (page, address) =>
+  `p:${Number(page)}:${String(address).trim().toLowerCase()}`;
+export const cbDeleteEmail = (id) => `del:${Number(id)}`;
+
+export const INBOX_PAGE_SIZE = 5;
+
+export function faDigits(value) {
+  return String(value).replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+}
+
+/** -> {page, totalPages, offset} with page clamped; empty inbox is 1/1. */
+export function paginate(total, page, perPage = INBOX_PAGE_SIZE) {
+  total = Math.max(0, Math.floor(Number(total) || 0));
+  perPage = Math.max(1, Math.floor(Number(perPage) || INBOX_PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  let p = Math.floor(Number(page));
+  if (!Number.isFinite(p)) p = 1;
+  p = Math.min(Math.max(1, p), totalPages);
+  return { page: p, totalPages, offset: (p - 1) * perPage };
+}
+
+export function isDeleteWord(text) {
+  const t = String(text ?? "").trim();
+  return t === "حذف" || t === "حذف کن";
+}
 
 const ADDRESS_RE = /^[^@\s:'"]+@[^@\s:'"]+$/;
 export function validAddress(address) {
@@ -121,7 +146,7 @@ export function decodeCallback(data) {
   try {
     const parts = String(data ?? "").split(":");
     const head = parts[0];
-    if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL].includes(head) && parts.length === 1) {
+    if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL, CB.NOOP].includes(head) && parts.length === 1) {
       return { action: head, args: [] };
     }
     if (head === "d" && parts.length === 2 && /^\d+$/.test(parts[1])) {
@@ -134,7 +159,14 @@ export function decodeCallback(data) {
       return { action: head === "x" ? "delete_ask" : "delete_yes", args: [Number(parts[1]), parts[2]] };
     }
     if (head === "a" && parts.length === 2 && validAddress(parts[1])) {
-      return { action: "address_inbox", args: [parts[1].trim().toLowerCase()] };
+      return { action: "address_inbox", args: [parts[1].trim().toLowerCase(), 1] };
+    }
+    if (head === "p" && parts.length === 3 && /^\d+$/.test(parts[1]) &&
+        Number(parts[1]) >= 1 && validAddress(parts[2])) {
+      return { action: "address_inbox", args: [parts[2].trim().toLowerCase(), Number(parts[1])] };
+    }
+    if (head === "del" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "delete_email", args: [Number(parts[1])] };
     }
   } catch (_) { /* fall through */ }
   return { action: "unknown", args: [] };
@@ -465,6 +497,31 @@ async function setBotState(env, key, value) {
   ).bind(String(key), String(value)).run();
 }
 
+async function ensureBotMessages(env) {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS bot_messages (" +
+    "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, " +
+    "email_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT '', " +
+    "PRIMARY KEY (chat_id, message_id))"
+  ).run();
+}
+
+/** Map a sent Telegram message to its email for reply-«حذف» deletion.
+ * Best-effort: never break sending/notifying. */
+async function recordBotMessage(env, chatId, sent, emailId) {
+  try {
+    const messageId = Number(sent?.message_id);
+    if (!messageId) return;
+    await ensureBotMessages(env);
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO bot_messages (chat_id, message_id, email_id, created_at) " +
+      "VALUES (?, ?, ?, ?)"
+    ).bind(Number(chatId), messageId, Number(emailId), new Date().toISOString()).run();
+  } catch (err) {
+    console.error("recordBotMessage failed:", err.message || err);
+  }
+}
+
 // ----------------------------------------------------------------- screens
 
 function mainKeyboard() {
@@ -629,8 +686,8 @@ async function showInbox(env, cfg, chatId, messageId) {
   await tgEdit(cfg, chatId, messageId, text, rows);
 }
 
-async function showAddressInbox(env, cfg, chatId, messageId, address) {
-  // Second level: latest emails received at one address.
+async function showAddressInbox(env, cfg, chatId, messageId, address, page = 1) {
+  // Second level: one address's emails, 5 per page.
   const backRows = [[
     { text: "⬅️ بازگشت", callback_data: CB.INBOX },
     { text: "🏠 منوی اصلی", callback_data: CB.HOME },
@@ -640,20 +697,20 @@ async function showAddressInbox(env, cfg, chatId, messageId, address) {
     return;
   }
   const addr = String(address).trim().toLowerCase();
-  let rowsDb, total;
+  let rowsDb, total, totalPages;
   try {
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM emails WHERE lower(recipient) = lower(?)"
+    ).bind(addr).first();
+    total = Number(countRow?.c) || 0;
+    const pg = paginate(total, page);
+    page = pg.page;
+    totalPages = pg.totalPages;
     const { results } = await env.DB.prepare(
       "SELECT id, received_at, sender, recipient, subject FROM emails " +
-      "WHERE lower(recipient) = lower(?) ORDER BY id DESC LIMIT 20"
-    ).bind(addr).all();
+      "WHERE lower(recipient) = lower(?) ORDER BY id DESC LIMIT ? OFFSET ?"
+    ).bind(addr, INBOX_PAGE_SIZE, pg.offset).all();
     rowsDb = results || [];
-    total = rowsDb.length;
-    try {
-      const countRow = await env.DB.prepare(
-        "SELECT COUNT(*) AS c FROM emails WHERE lower(recipient) = lower(?)"
-      ).bind(addr).first();
-      if (countRow) total = Number(countRow.c) || total;
-    } catch (_) { /* shown count is enough */ }
   } catch (err) {
     await tgEdit(cfg, chatId, messageId,
       `⚠️ خواندن صندوق این آدرس ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
@@ -664,12 +721,23 @@ async function showAddressInbox(env, cfg, chatId, messageId, address) {
     text: `✉️ ${String(r.subject || "(بدون موضوع)").slice(0, 40)} — ${String(r.sender || "").slice(0, 30)}`,
     callback_data: cbView(r.id),
   }]);
+  // Disabled-looking page indicator: alone in its own row, centered.
+  // Telegram has no truly disabled inline button; 'noop' just answers.
+  rows.push([{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, callback_data: CB.NOOP }]);
+  const nav = [];
+  if (page > 1) {
+    const data = cbAddressPage(page - 1, addr);
+    if (callbackOk(data)) nav.push({ text: "⬅️ صفحه قبل", callback_data: data });
+  }
+  if (page < totalPages) {
+    const data = cbAddressPage(page + 1, addr);
+    if (callbackOk(data)) nav.push({ text: "صفحه بعد ➡️", callback_data: data });
+  }
+  if (nav.length) rows.push(nav);
   rows.push(...backRows);
   const text = !rowsDb.length
     ? `📬 <code>${htmlEscape(addr)}</code>\nبرای این آدرس هنوز ایمیلی نیامده است.`
-    : `📬 <code>${htmlEscape(addr)}</code>\n` +
-      (total > rowsDb.length ? `نمایش ${rowsDb.length} تای آخر از ` : "") +
-      `${total} ایمیل — برای خواندن روی هرکدام بزن:`;
+    : `📬 <code>${htmlEscape(addr)}</code>\n${faDigits(total)} ایمیل — برای خواندن روی هرکدام بزن:`;
   await tgEdit(cfg, chatId, messageId, text, rows);
 }
 
@@ -710,11 +778,13 @@ async function showEmail(env, cfg, chatId, emailId) {
   }
   const chunks = chunkText(formatEmail(row));
   for (let i = 0; i < chunks.length; i++) {
-    await tgSend(cfg, chatId, chunks[i], i === chunks.length - 1 ? backKeyboard() : undefined);
+    const sent = await tgSend(cfg, chatId, chunks[i],
+      i === chunks.length - 1 ? backKeyboard() : undefined);
+    await recordBotMessage(env, chatId, sent, emailId);
   }
 }
 
-async function notifyNewEmail(cfg, row) {
+async function notifyNewEmail(env, cfg, row) {
   const parsed = parseEmail(row.raw_text || "");
   const subject = parsed.subject || row.subject || "(بدون موضوع)";
   const text = "📩 <b>ایمیل جدید</b>\n" +
@@ -726,7 +796,58 @@ async function notifyNewEmail(cfg, row) {
   if (validAddress(recipient) && callbackOk(cbAddress(recipient))) {
     keyboard.push([{ text: "📥 صندوق این آدرس", callback_data: cbAddress(recipient) }]);
   }
-  await tgSend(cfg, cfg.ownerId, text, keyboard);
+  const sent = await tgSend(cfg, cfg.ownerId, text, keyboard);
+  await recordBotMessage(env, cfg.ownerId, sent, row.id);
+}
+
+// ------------------------------------------------- delete by replying «حذف»
+
+async function askDeleteEmailByReply(env, cfg, chatId, replyMessageId) {
+  let row = null;
+  try {
+    await ensureBotMessages(env);
+    row = await env.DB.prepare(
+      "SELECT e.id AS id, e.subject AS subject, e.sender AS sender " +
+      "FROM bot_messages b JOIN emails e ON e.id = b.email_id " +
+      "WHERE b.chat_id = ? AND b.message_id = ?"
+    ).bind(Number(chatId), Number(replyMessageId)).first();
+  } catch (err) {
+    console.error("delete-by-reply lookup failed:", err.message || err);
+  }
+  if (!row) {
+    await tgSend(cfg, chatId, "برای حذف، روی پیام ایمیل ریپلای کن و بنویس: حذف",
+      backKeyboard());
+    return;
+  }
+  const text = "🗑 این ایمیل حذف شود؟\n" +
+    `موضوع: <b>${htmlEscape(row.subject || "(بدون موضوع)")}</b>\n` +
+    `از: <code>${htmlEscape(row.sender || "")}</code>`;
+  await tgSend(cfg, chatId, text, [[
+    { text: "✅ بله، حذف شود", callback_data: cbDeleteEmail(row.id) },
+    { text: "❌ نه", callback_data: CB.CANCEL },
+  ]]);
+}
+
+async function deleteEmail(env, cfg, chatId, messageId, emailId) {
+  try {
+    await ensureBotMessages(env);
+    const row = await env.DB.prepare("SELECT id FROM emails WHERE id = ?")
+      .bind(Number(emailId)).first();
+    if (!row) {
+      await tgEdit(cfg, chatId, messageId, "این ایمیل قبلاً حذف شده است.", backKeyboard());
+      return;
+    }
+    await env.DB.prepare("DELETE FROM emails WHERE id = ?").bind(Number(emailId)).run();
+    await env.DB.prepare("DELETE FROM bot_messages WHERE email_id = ?")
+      .bind(Number(emailId)).run();
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ حذف ایمیل ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+    return;
+  }
+  await tgEdit(cfg, chatId, messageId,
+    "✅ ایمیل حذف شد.\nنسخه فورواردشده در جیمیل باقی می‌ماند.", backKeyboard());
 }
 
 // ---------------------------------------------------------- update handling
@@ -735,7 +856,17 @@ async function handleUpdate(env, cfg, update) {
   if (update.message) {
     const msg = update.message;
     if (Number(msg.from?.id || 0) !== cfg.ownerId) return; // owner only
-    await showHome(cfg, msg.chat?.id);
+    const chatId = msg.chat?.id;
+    if (isDeleteWord(msg.text)) {
+      const replyId = msg.reply_to_message?.message_id;
+      if (replyId) await askDeleteEmailByReply(env, cfg, chatId, replyId);
+      else {
+        await tgSend(cfg, chatId, "برای حذف، روی پیام ایمیل ریپلای کن و بنویس: حذف",
+          backKeyboard());
+      }
+      return;
+    }
+    await showHome(cfg, chatId);
     return;
   }
   if (update.callback_query) {
@@ -754,8 +885,10 @@ async function handleUpdate(env, cfg, update) {
       else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0], args[1]);
       else if (action === "delete_yes") await doDelete(cfg, chatId, messageId, args[0], args[1]);
       else if (action === CB.INBOX) await showInbox(env, cfg, chatId, messageId);
-      else if (action === "address_inbox") await showAddressInbox(env, cfg, chatId, messageId, args[0]);
+      else if (action === "address_inbox") await showAddressInbox(env, cfg, chatId, messageId, args[0], args[1]);
       else if (action === "view") await showEmail(env, cfg, chatId, args[0]);
+      else if (action === "delete_email") await deleteEmail(env, cfg, chatId, messageId, args[0]);
+      else if (action === CB.NOOP) { /* page indicator: answer only */ }
     } finally {
       await answer();
     }
@@ -790,7 +923,7 @@ async function notifyPendingEmails(env, cfg, state) {
     "FROM emails WHERE id > ? ORDER BY id ASC LIMIT 20"
   ).bind(lastNotified).all();
   for (const row of results || []) {
-    await notifyNewEmail(cfg, row); // throws -> stop, retry next cron
+    await notifyNewEmail(env, cfg, row); // throws -> stop, retry next cron
     lastNotified = Math.max(lastNotified, Number(row.id));
     await setBotState(env, "last_notified_id", lastNotified);
   }
@@ -799,6 +932,7 @@ async function notifyPendingEmails(env, cfg, state) {
 async function runCron(env) {
   const cfg = getConfig(env);
   await ensureBotState(env);
+  await ensureBotMessages(env).catch(() => {});
   const state = await getBotState(env);
   const decision = failoverDecision({
     now: Math.floor(Date.now() / 1000),
@@ -861,6 +995,7 @@ export default {
       // ensure keeps old deployments upgrading without manual SQL.
       ctx.waitUntil((async () => {
         await ensureBotState(env).catch(() => {});
+        await ensureBotMessages(env).catch(() => {});
         await handleUpdate(env, cfg, update);
       })().catch(async (err) => {
         console.error("update handling failed:", err.message || err);

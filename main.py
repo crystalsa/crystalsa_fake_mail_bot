@@ -165,6 +165,36 @@ def cb_view(email_id):       return "v:%d" % int(email_id)
 def cb_delete_ask(zi, rid):  return "x:%d:%s" % (int(zi), rid)
 def cb_delete_yes(zi, rid):  return "y:%d:%s" % (int(zi), rid)
 def cb_address(address):     return "a:%s" % str(address).strip().lower()
+def cb_address_page(page, address):
+    return "p:%d:%s" % (int(page), str(address).strip().lower())
+def cb_delete_email(email_id): return "del:%d" % int(email_id)
+
+INBOX_PAGE_SIZE = 5
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+def fa_digits(value):
+    """123 -> '۱۲۳' for page indicators and counts in the Persian UI."""
+    return str(value).translate(_FA_DIGITS)
+
+def paginate(total, page, per_page=INBOX_PAGE_SIZE):
+    """-> (page, total_pages, offset) with page clamped to range.
+    Empty inbox still reports page 1 of 1 so the indicator can show."""
+    try:
+        total = max(0, int(total))
+    except (TypeError, ValueError):
+        total = 0
+    per_page = max(1, int(per_page))
+    total_pages = max(1, -(-total // per_page))
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    page = min(max(1, page), total_pages)
+    return page, total_pages, (page - 1) * per_page
+
+def is_delete_word(text):
+    """Reply text that asks to delete the replied-to email."""
+    return str(text or "").strip() in ("حذف", "حذف کن")
 
 _ADDRESS_RE = re.compile(r"^[^@\s:'\"]+@[^@\s:'\"]+$")
 
@@ -202,7 +232,8 @@ def merge_inbox_addresses(rule_addresses, recipient_rows):
                   key=lambda e: (0, -e["latest"], e["address"].lower())
                   if e["count"] > 0 else (1, 0, e["address"].lower()))
 
-CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL = "home", "create", "list", "inbox", "cancel"
+CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP = \
+    "home", "create", "list", "inbox", "cancel", "noop"
 
 
 def decode_callback(data):
@@ -210,7 +241,8 @@ def decode_callback(data):
     try:
         parts = str(data or "").split(":")
         head = parts[0]
-        if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL) and len(parts) == 1:
+        if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP) \
+                and len(parts) == 1:
             return head, ()
         if head == "d" and len(parts) == 2:
             return "domain", (int(parts[1]),)
@@ -219,7 +251,13 @@ def decode_callback(data):
         if head in ("x", "y") and len(parts) == 3 and parts[2]:
             return ("delete_ask" if head == "x" else "delete_yes"), (int(parts[1]), parts[2])
         if head == "a" and len(parts) == 2 and valid_address(parts[1]):
-            return "address_inbox", (parts[1].strip().lower(),)
+            return "address_inbox", (parts[1].strip().lower(), 1)
+        if head == "p" and len(parts) == 3 and valid_address(parts[2]):
+            page = int(parts[1])
+            if page >= 1:
+                return "address_inbox", (parts[2].strip().lower(), page)
+        if head == "del" and len(parts) == 2:
+            return "delete_email", (int(parts[1]),)
     except Exception:
         pass
     return "unknown", ()
@@ -550,6 +588,28 @@ class Bot:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [str(key), str(value)])
 
+    def ensure_bot_messages_table(self):
+        self.cf.d1_query(
+            "CREATE TABLE IF NOT EXISTS bot_messages ("
+            "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+            "email_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT '', "
+            "PRIMARY KEY (chat_id, message_id))")
+
+    def record_bot_message(self, chat_id, sent, email_id):
+        """Map a sent Telegram message to its email, so replying «حذف»
+        to that message can delete the email. Best-effort: a failure
+        here must never break sending/notifying."""
+        try:
+            message_id = int((sent or {}).get("message_id"))
+            self.ensure_bot_messages_table()
+            self.cf.d1_query(
+                "INSERT OR REPLACE INTO bot_messages "
+                "(chat_id, message_id, email_id, created_at) VALUES (?, ?, ?, ?)",
+                [int(chat_id), message_id, int(email_id),
+                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+        except Exception as e:
+            print("record_bot_message failed: %s" % e)
+
     def write_heartbeat(self):
         self.set_bot_state("heartbeat_at", int(time.time()))
 
@@ -741,32 +801,28 @@ class Bot:
             text += "\n\n" + "\n".join(html_escape(w) for w in warnings)
         self.tg.edit(chat_id, message_id, text, rows)
 
-    def show_address_inbox(self, chat_id, message_id, address):
-        """Second level: latest emails received at one address."""
+    def show_address_inbox(self, chat_id, message_id, address, page=1):
+        """Second level: one address's emails, 5 per page."""
+        back_rows = [[{"text": "⬅️ بازگشت", "callback_data": CB_INBOX},
+                      {"text": "🏠 منوی اصلی", "callback_data": CB_HOME}]]
         if not valid_address(address):
-            self.tg.edit(chat_id, message_id, "⚠️ آدرس نامعتبر است.",
-                         [[{"text": "⬅️ بازگشت", "callback_data": CB_INBOX}]])
+            self.tg.edit(chat_id, message_id, "⚠️ آدرس نامعتبر است.", back_rows)
             return
         address = address.strip().lower()
         try:
+            count_rows = self.cf.d1_query(
+                "SELECT COUNT(*) AS c FROM emails "
+                "WHERE lower(recipient) = lower(?)", [address])
+            total = int(count_rows[0].get("c") or 0) if count_rows else 0
+            page, total_pages, offset = paginate(total, page)
             rows_db = self.cf.d1_query(
                 "SELECT id, received_at, sender, recipient, subject FROM emails "
-                "WHERE lower(recipient) = lower(?) ORDER BY id DESC LIMIT 20",
-                [address])
-            total = len(rows_db)
-            try:
-                count_rows = self.cf.d1_query(
-                    "SELECT COUNT(*) AS c FROM emails "
-                    "WHERE lower(recipient) = lower(?)", [address])
-                if count_rows:
-                    total = int(count_rows[0].get("c") or total)
-            except Exception:
-                pass
+                "WHERE lower(recipient) = lower(?) ORDER BY id DESC "
+                "LIMIT ? OFFSET ?", [address, INBOX_PAGE_SIZE, offset])
         except ApiError as e:
             self.tg.edit(chat_id, message_id,
                          "⚠️ خواندن صندوق این آدرس ناموفق بود:\n<code>%s</code>"
-                         % html_escape(str(e)),
-                         [[{"text": "⬅️ بازگشت", "callback_data": CB_INBOX}]])
+                         % html_escape(str(e)), back_rows)
             return
         rows = []
         for r in rows_db:
@@ -774,15 +830,28 @@ class Bot:
             sender = (r.get("sender") or "")[:30]
             rows.append([{"text": "✉️ %s — %s" % (subject, sender),
                           "callback_data": cb_view(r["id"])}])
-        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_INBOX},
-                     {"text": "🏠 منوی اصلی", "callback_data": CB_HOME}])
+        # Disabled-looking page indicator: alone in its own row, centered.
+        # Telegram has no truly disabled inline button; 'noop' just answers.
+        rows.append([{"text": "%s از %s" % (fa_digits(page), fa_digits(total_pages)),
+                      "callback_data": CB_NOOP}])
+        nav = []
+        if page > 1:
+            data = cb_address_page(page - 1, address)
+            if callback_ok(data):
+                nav.append({"text": "⬅️ صفحه قبل", "callback_data": data})
+        if page < total_pages:
+            data = cb_address_page(page + 1, address)
+            if callback_ok(data):
+                nav.append({"text": "صفحه بعد ➡️", "callback_data": data})
+        if nav:
+            rows.append(nav)
+        rows.extend(back_rows)
         if not rows_db:
             text = ("📬 <code>%s</code>\nبرای این آدرس هنوز ایمیلی نیامده است."
                     % html_escape(address))
         else:
-            shown = ("نمایش %d تای آخر از " % len(rows_db)) if total > len(rows_db) else ""
-            text = ("📬 <code>%s</code>\n%s%d ایمیل — برای خواندن روی هرکدام بزن:"
-                    % (html_escape(address), shown, total))
+            text = ("📬 <code>%s</code>\n%s ایمیل — برای خواندن روی هرکدام بزن:"
+                    % (html_escape(address), fa_digits(total)))
         self.tg.edit(chat_id, message_id, text, rows)
 
     def format_email(self, row):
@@ -821,7 +890,8 @@ class Bot:
         chunks = chunk_text(self.format_email(rows_db[0]))
         for i, chunk in enumerate(chunks):
             kb = back_keyboard() if i == len(chunks) - 1 else None
-            self.tg.send(chat_id, chunk, kb)
+            sent = self.tg.send(chat_id, chunk, kb)
+            self.record_bot_message(chat_id, sent, email_id)
 
     def notify_new_email(self, row):
         parsed = parse_email(row.get("raw_text") or "")
@@ -836,7 +906,56 @@ class Bot:
         if valid_address(recipient) and callback_ok(cb_address(recipient)):
             keyboard.append([{"text": "📥 صندوق این آدرس",
                               "callback_data": cb_address(recipient)}])
-        self.tg.send(self.cfg.owner_id, text, keyboard)
+        sent = self.tg.send(self.cfg.owner_id, text, keyboard)
+        self.record_bot_message(self.cfg.owner_id, sent, row["id"])
+
+    # ----- delete email by replying «حذف» -----
+    def ask_delete_email_by_reply(self, chat_id, reply_message_id):
+        row = None
+        try:
+            self.ensure_bot_messages_table()
+            rows_db = self.cf.d1_query(
+                "SELECT e.id AS id, e.subject AS subject, e.sender AS sender "
+                "FROM bot_messages b JOIN emails e ON e.id = b.email_id "
+                "WHERE b.chat_id = ? AND b.message_id = ?",
+                [int(chat_id), int(reply_message_id)])
+            row = rows_db[0] if rows_db else None
+        except Exception as e:
+            print("delete-by-reply lookup failed: %s" % e)
+        if not row:
+            self.tg.send(chat_id,
+                         "برای حذف، روی پیام ایمیل ریپلای کن و بنویس: حذف",
+                         back_keyboard())
+            return
+        text = ("🗑 این ایمیل حذف شود؟\nموضوع: <b>%s</b>\nاز: <code>%s</code>"
+                % (html_escape(row.get("subject") or "(بدون موضوع)"),
+                   html_escape(row.get("sender") or "")))
+        keyboard = [[{"text": "✅ بله، حذف شود",
+                      "callback_data": cb_delete_email(row["id"])},
+                     {"text": "❌ نه", "callback_data": CB_CANCEL}]]
+        self.tg.send(chat_id, text, keyboard)
+
+    def delete_email(self, chat_id, message_id, email_id):
+        try:
+            self.ensure_bot_messages_table()
+            rows_db = self.cf.d1_query(
+                "SELECT id FROM emails WHERE id = ?", [int(email_id)])
+            if not rows_db:
+                self.tg.edit(chat_id, message_id,
+                             "این ایمیل قبلاً حذف شده است.", back_keyboard())
+                return
+            self.cf.d1_query("DELETE FROM emails WHERE id = ?", [int(email_id)])
+            self.cf.d1_query("DELETE FROM bot_messages WHERE email_id = ?",
+                             [int(email_id)])
+        except Exception as e:
+            self.tg.edit(chat_id, message_id,
+                         "⚠️ حذف ایمیل ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+            return
+        self.tg.edit(chat_id, message_id,
+                     "✅ ایمیل حذف شد.\n"
+                     "نسخه فورواردشده در جیمیل باقی می‌ماند.",
+                     back_keyboard())
 
     def poll_inbox_once(self):
         self.ensure_bot_state_table()
@@ -890,10 +1009,16 @@ class Bot:
     def handle_message(self, msg):
         chat_id = (msg.get("chat") or {}).get("id")
         text = (msg.get("text") or "").strip()
-        if text.startswith("/start") or text.startswith("/help") or text.startswith("/menu"):
-            self.show_home(chat_id)
-        else:
-            self.show_home(chat_id)
+        if is_delete_word(text):
+            reply = msg.get("reply_to_message") or {}
+            if reply.get("message_id"):
+                self.ask_delete_email_by_reply(chat_id, reply["message_id"])
+            else:
+                self.tg.send(chat_id,
+                             "برای حذف، روی پیام ایمیل ریپلای کن و بنویس: حذف",
+                             back_keyboard())
+            return
+        self.show_home(chat_id)
 
     def handle_callback(self, cb):
         chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
@@ -914,9 +1039,13 @@ class Bot:
         elif action == CB_INBOX:
             self.show_inbox(chat_id, message_id)
         elif action == "address_inbox":
-            self.show_address_inbox(chat_id, message_id, args[0])
+            self.show_address_inbox(chat_id, message_id, args[0], args[1])
         elif action == "view":
             self.show_email(chat_id, args[0])
+        elif action == "delete_email":
+            self.delete_email(chat_id, message_id, args[0])
+        elif action == CB_NOOP:
+            pass  # page indicator: answer only, change nothing
 
     def handle_update(self, update):
         try:
@@ -953,6 +1082,7 @@ class Bot:
         # Failures here must not stop the bot: heartbeat/inbox loops retry.
         try:
             self.ensure_bot_state_table()
+            self.ensure_bot_messages_table()
             self.reclaim_primary("startup")
         except Exception as e:
             print("failover startup setup failed (will retry in loops): %s" % e)

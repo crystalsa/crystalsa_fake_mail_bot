@@ -121,7 +121,13 @@ class TestCallbacks(unittest.TestCase):
                          ("delete_yes", (2, rid)))
         self.assertEqual(main.decode_callback("home"), ("home", ()))
         self.assertEqual(main.decode_callback(main.cb_address("Swift.Falcon42@Crystalsa.IR")),
-                         ("address_inbox", ("swift.falcon42@crystalsa.ir",)))
+                         ("address_inbox", ("swift.falcon42@crystalsa.ir", 1)))
+        self.assertEqual(
+            main.decode_callback(main.cb_address_page(3, "Swift.Falcon42@Crystalsa.IR")),
+            ("address_inbox", ("swift.falcon42@crystalsa.ir", 3)))
+        self.assertEqual(main.decode_callback(main.cb_delete_email(7)),
+                         ("delete_email", (7,)))
+        self.assertEqual(main.decode_callback("noop"), ("noop", ()))
 
     def test_callback_size_limit(self):
         rid = "f" * 32
@@ -132,7 +138,9 @@ class TestCallbacks(unittest.TestCase):
     def test_malformed(self):
         for bad in ("", "zzz", "d:x", "v:", "x:1", None,
                     "a:not-an-address", "a:has space@x.ir", "a:'quote@x.ir",
-                    'a:"quote@x.ir', "a:@x.ir", "a:x@"):
+                    'a:"quote@x.ir', "a:@x.ir", "a:x@",
+                    "p:0:a@x.ir", "p:-1:a@x.ir", "p:x:a@x.ir",
+                    "p:2:not-an-address", "p:2", "del:x", "del:"):
             self.assertEqual(main.decode_callback(bad), ("unknown", ()))
 
 
@@ -235,3 +243,28 @@ class TestFailover(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPaginationAndDeleteWord(unittest.TestCase):
+    def test_fa_digits(self):
+        self.assertEqual(main.fa_digits(3), "۳")
+        self.assertEqual(main.fa_digits(10), "۱۰")
+        self.assertEqual(main.fa_digits(0), "۰")
+        self.assertEqual("%s از %s" % (main.fa_digits(3), main.fa_digits(10)),
+                         "۳ از ۱۰")
+
+    def test_paginate_five_per_page_and_clamp(self):
+        self.assertEqual(main.paginate(0, 1), (1, 1, 0))       # empty: ۱ از ۱
+        self.assertEqual(main.paginate(5, 1), (1, 1, 0))
+        self.assertEqual(main.paginate(6, 2), (2, 2, 5))
+        self.assertEqual(main.paginate(50, 3), (3, 10, 10))
+        self.assertEqual(main.paginate(50, 99), (10, 10, 45))  # clamp high
+        self.assertEqual(main.paginate(50, 0), (1, 10, 0))     # clamp low
+        self.assertEqual(main.paginate(50, "x"), (1, 10, 0))
+        self.assertEqual(main.INBOX_PAGE_SIZE, 5)
+
+    def test_delete_word(self):
+        for good in ("حذف", " حذف ", "حذف کن"):
+            self.assertTrue(main.is_delete_word(good), good)
+        for bad in ("", "حذفش کن", "delete", "/start", None):
+            self.assertFalse(main.is_delete_word(bad), bad)

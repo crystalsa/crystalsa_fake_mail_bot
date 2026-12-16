@@ -22,3 +22,14 @@ CREATE TABLE IF NOT EXISTS bot_state (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Maps sent Telegram messages (notification / email view) to emails so
+-- replying «حذف» to such a message can delete that email. Both bots also
+-- CREATE TABLE IF NOT EXISTS at runtime.
+CREATE TABLE IF NOT EXISTS bot_messages (
+  chat_id    INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
+  email_id   INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (chat_id, message_id)
+);
