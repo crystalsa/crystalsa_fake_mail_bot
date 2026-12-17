@@ -826,9 +826,9 @@ class Cloudflare:
 
 def main_keyboard():
     return [
+        [{"text": "📥 صندوق ورودی", "callback_data": CB_INBOX}],
         [{"text": "📧 ساخت ایمیل جدید", "callback_data": CB_CREATE}],
         [{"text": "🗑️ ایمیل‌های من (حذف)", "callback_data": CB_LIST}],
-        [{"text": "📥 صندوق ورودی", "callback_data": CB_INBOX}],
         [{"text": "🔎 جست‌وجو", "callback_data": CB_SEARCH},
          {"text": "⭐ ستاره‌دارها", "callback_data": CB_STARRED}],
     ]

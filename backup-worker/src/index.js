@@ -860,9 +860,9 @@ async function recordBotMessage(env, chatId, sent, emailId) {
 
 function mainKeyboard() {
   return [
+    [{ text: "📥 صندوق ورودی", callback_data: CB.INBOX }],
     [{ text: "📧 ساخت ایمیل جدید", callback_data: CB.CREATE }],
     [{ text: "🗑️ ایمیل‌های من (حذف)", callback_data: CB.LIST }],
-    [{ text: "📥 صندوق ورودی", callback_data: CB.INBOX }],
     [{ text: "🔎 جست‌وجو", callback_data: CB.SEARCH },
      { text: "⭐ ستاره‌دارها", callback_data: CB.STARRED }],
   ];
