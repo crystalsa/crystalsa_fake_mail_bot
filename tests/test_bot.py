@@ -302,3 +302,42 @@ class TestPaginationAndDeleteWord(unittest.TestCase):
             main.view_url(Cfg(), 13, exp=1799999999),
             "https://example.workers.dev/view/13?exp=1799999999&sig="
             "3cc35096cced5caa93f388d095ca1b807688cc798d99906c129832a52bdee9fb")
+
+class NewFeaturesTest(unittest.TestCase):
+    def test_callbacks(self):
+        self.assertEqual(main.decode_callback("search"), ("search", ()))
+        self.assertEqual(main.decode_callback("starred"), ("starred", ()))
+        self.assertEqual(main.decode_callback("sp:2"), ("starred_page", (2,)))
+        self.assertEqual(main.decode_callback("qp:3"), ("search_page", (3,)))
+        self.assertEqual(main.decode_callback("star:5"), ("toggle_star", (5,)))
+        self.assertEqual(main.decode_callback("att:5"), ("attachments", (5,)))
+        self.assertEqual(main.decode_callback("cr:1"), ("create_random", (1,)))
+        self.assertEqual(main.decode_callback("cn:0"), ("create_custom", (0,)))
+
+    def test_valid_local_part(self):
+        self.assertTrue(main.valid_local_part("shop"))
+        self.assertTrue(main.valid_local_part("my.shop-1"))
+        self.assertFalse(main.valid_local_part("a"))
+        self.assertFalse(main.valid_local_part("admin"))
+        self.assertFalse(main.valid_local_part("bad name"))
+        self.assertFalse(main.valid_local_part("-shop"))
+
+    def test_like_pattern_escapes(self):
+        self.assertEqual(main.like_pattern("a%b_c"), "%a\\%b\\_c%")
+
+    def test_attachment_data(self):
+        import base64
+        raw = ("From: a@b.c\r\nSubject: T\r\nMIME-Version: 1.0\r\n"
+               "Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+               "--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n"
+               "--x\r\nContent-Type: application/pdf; name=\"f.pdf\"\r\n"
+               "Content-Disposition: attachment; filename=\"f.pdf\"\r\n"
+               "Content-Transfer-Encoding: base64\r\n\r\n"
+               + base64.b64encode(b"PDFDATA").decode() + "\r\n--x--\r\n")
+        att = main.parse_email(raw)["attachments"]
+        self.assertEqual(att[0]["data"], b"PDFDATA")
+
+    def test_merge_unread(self):
+        entries = main.merge_inbox_addresses(
+            [], [{"recipient": "a@b.ir", "c": 3, "m": 9, "u": 2}])
+        self.assertEqual(entries[0]["unread"], 2)

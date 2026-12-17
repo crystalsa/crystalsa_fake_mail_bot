@@ -300,14 +300,16 @@ def parse_email(raw_text):
             filename = part.get_filename()
             if filename or "attachment" in disposition:
                 size = 0
+                payload = b""
                 try:
-                    payload = part.get_payload(decode=True)
-                    size = len(payload) if payload else 0
+                    payload = part.get_payload(decode=True) or b""
+                    size = len(payload)
                 except Exception:
                     size = 0
                 result["attachments"].append({
                     "name": str(filename or "attachment"),
-                    "size": size, "content_type": ctype})
+                    "size": size, "content_type": ctype,
+                    "data": payload or b""})
             elif ctype == "text/plain":
                 plain.append(_part_text(part))
             elif ctype == "text/html":
@@ -342,6 +344,10 @@ def cb_address(address):     return "a:%s" % str(address).strip().lower()
 def cb_address_page(page, address):
     return "p:%d:%s" % (int(page), str(address).strip().lower())
 def cb_delete_email(email_id): return "del:%d" % int(email_id)
+def cb_star(email_id):         return "star:%d" % int(email_id)
+def cb_attachments(email_id):  return "att:%d" % int(email_id)
+def cb_create_random(index):   return "cr:%d" % int(index)
+def cb_create_custom(index):   return "cn:%d" % int(index)
 
 INBOX_PAGE_SIZE = 5
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -434,13 +440,15 @@ def merge_inbox_addresses(rule_addresses, recipient_rows):
         address = str(address or "").strip()
         if valid_address(address):
             merged.setdefault(address.lower(),
-                              {"address": address, "count": 0, "latest": 0})
+                              {"address": address, "count": 0, "latest": 0,
+                               "unread": 0})
     for row in recipient_rows or []:
         address = str((row or {}).get("recipient") or "").strip()
         if not valid_address(address):
             continue
         entry = merged.setdefault(address.lower(),
-                                  {"address": address, "count": 0, "latest": 0})
+                                  {"address": address, "count": 0, "latest": 0,
+                                   "unread": 0})
         try:
             entry["count"] = int(row.get("c") or 0)
         except (TypeError, ValueError):
@@ -449,12 +457,30 @@ def merge_inbox_addresses(rule_addresses, recipient_rows):
             entry["latest"] = int(row.get("m") or 0)
         except (TypeError, ValueError):
             entry["latest"] = 0
+        try:
+            entry["unread"] = int(row.get("u") or 0)
+        except (TypeError, ValueError):
+            entry["unread"] = 0
     return sorted(merged.values(),
                   key=lambda e: (0, -e["latest"], e["address"].lower())
                   if e["count"] > 0 else (1, 0, e["address"].lower()))
 
 CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP = \
     "home", "create", "list", "inbox", "cancel", "noop"
+CB_SEARCH, CB_STARRED = "search", "starred"
+
+_RESERVED_LOCAL = {"postmaster", "abuse", "admin", "webmaster", "hostmaster"}
+_LOCAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,28}[a-z0-9]$")
+
+def valid_local_part(name):
+    """Custom address name: 2-30 chars, lowercase letters/digits/._-"""
+    name = str(name or "").strip().lower()
+    return bool(_LOCAL_RE.match(name)) and name not in _RESERVED_LOCAL
+
+def like_pattern(query):
+    """Escape a user query for SQL LIKE ... ESCAPE '\\'."""
+    q = str(query or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + q + "%"
 
 
 def decode_callback(data):
@@ -462,9 +488,21 @@ def decode_callback(data):
     try:
         parts = str(data or "").split(":")
         head = parts[0]
-        if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP) \
-                and len(parts) == 1:
+        if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP,
+                    CB_SEARCH, CB_STARRED) and len(parts) == 1:
             return head, ()
+        if head == "sp" and len(parts) == 2 and int(parts[1]) >= 1:
+            return "starred_page", (int(parts[1]),)
+        if head == "qp" and len(parts) == 2 and int(parts[1]) >= 1:
+            return "search_page", (int(parts[1]),)
+        if head == "star" and len(parts) == 2:
+            return "toggle_star", (int(parts[1]),)
+        if head == "att" and len(parts) == 2:
+            return "attachments", (int(parts[1]),)
+        if head == "cr" and len(parts) == 2:
+            return "create_random", (int(parts[1]),)
+        if head == "cn" and len(parts) == 2:
+            return "create_custom", (int(parts[1]),)
         if head == "d" and len(parts) == 2:
             return "domain", (int(parts[1]),)
         if head == "v" and len(parts) == 2:
@@ -690,6 +728,25 @@ class Telegram:
         except ApiError:
             return self.send(chat_id, text, keyboard)
 
+    def send_document(self, chat_id, filename, data, content_type=None):
+        """Multipart sendDocument (stdlib only)."""
+        boundary = "----museBoundary7MA4YWxkTrZu0gW"
+        safe_name = str(filename or "attachment").replace('"', "").replace("\\", "/").split("/")[-1] or "attachment"
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%s\r\n"
+                "--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+                "Content-Type: %s\r\n\r\n"
+                % (boundary, chat_id, boundary, safe_name,
+                   content_type or "application/octet-stream")).encode("utf-8")
+        body = head + (data or b"") + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        url = TELEGRAM_API.format(token=self.token, method="sendDocument")
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Content-Type": "multipart/form-data; boundary=%s" % boundary})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        if not payload.get("ok"):
+            raise ApiError(str(payload.get("description") or "Telegram API error"))
+        return payload.get("result")
+
     def answer(self, callback_id, text=None):
         payload = {"callback_query_id": callback_id}
         if text:
@@ -758,6 +815,8 @@ def main_keyboard():
         [{"text": "📧 ساخت ایمیل جدید", "callback_data": CB_CREATE}],
         [{"text": "🗑 ایمیل‌های من (حذف)", "callback_data": CB_LIST}],
         [{"text": "📥 صندوق ورودی", "callback_data": CB_INBOX}],
+        [{"text": "🔎 جست‌وجو", "callback_data": CB_SEARCH},
+         {"text": "⭐ ستاره‌دارها", "callback_data": CB_STARRED}],
     ]
 
 
@@ -790,6 +849,14 @@ def is_bot_rule(rule, worker_name):
         if a.get("type") == "worker" and worker_name in (a.get("value") or []):
             return True
     return False
+
+
+def email_list_label(row):
+    subject = (row.get("subject") or "(بدون موضوع)")[:40]
+    sender = (row.get("sender") or "")[:30]
+    icon = "✉️" if row.get("is_read") else "🔵"
+    star = "⭐ " if row.get("is_starred") else ""
+    return "%s %s%s — %s" % (icon, star, subject, sender)
 
 
 class Bot:
@@ -838,6 +905,38 @@ class Bot:
             "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
             "email_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT '', "
             "PRIMARY KEY (chat_id, message_id))")
+
+    def ensure_email_columns(self):
+        """Add is_read/is_starred if missing (idempotent, cheap)."""
+        try:
+            cols = {str(r.get("name")) for r in
+                    self.cf.d1_query("PRAGMA table_info(emails)")}
+            for col in ("is_read", "is_starred"):
+                if col not in cols:
+                    self.cf.d1_query(
+                        "ALTER TABLE emails ADD COLUMN %s "
+                        "INTEGER NOT NULL DEFAULT 0" % col)
+        except Exception as e:
+            print("ensure_email_columns failed: %s" % e)
+
+    # ----- pending input (search query / custom name), shared via D1
+    # so it survives failover to the backup Worker and back. -----
+    def set_pending(self, action):
+        self.ensure_bot_state_table()
+        self.set_bot_state("pending_action", action)
+        self.set_bot_state("pending_at", int(time.time()))
+
+    def take_pending(self):
+        try:
+            state = self.get_bot_state()
+            action = state.get("pending_action") or ""
+            at = float(state.get("pending_at") or 0)
+            if action and time.time() - at <= 600:
+                self.set_bot_state("pending_action", "")
+                return action
+        except Exception as e:
+            print("take_pending failed: %s" % e)
+        return ""
 
     def record_bot_message(self, chat_id, sent, email_id):
         """Map a sent Telegram message to its email, so replying «حذف»
@@ -920,19 +1019,73 @@ class Bot:
         self.tg.edit(chat_id, message_id,
                      "یکی را برای ساخت ایمیل انتخاب کن:", rows)
 
-    def create_email(self, chat_id, domain_index):
+    def show_create_choice(self, chat_id, message_id, domain_index):
+        if not (0 <= domain_index < len(self.cfg.domains)):
+            self.tg.send(chat_id, "⚠️ دامنه نامعتبر است.", back_keyboard())
+            return
+        domain = self.cfg.domains[domain_index][0]
+        rows = [[{"text": "🎲 اسم تصادفی",
+                  "callback_data": cb_create_random(domain_index)}],
+                [{"text": "✏️ اسم دلخواه",
+                  "callback_data": cb_create_custom(domain_index)}],
+                [{"text": "⬅️ بازگشت", "callback_data": CB_CREATE}]]
+        self.tg.edit(chat_id, message_id,
+                     "برای دامنه <code>%s</code> اسم آدرس چطور باشد؟"
+                     % html_escape(domain), rows)
+
+    def ask_custom_name(self, chat_id, message_id, domain_index):
+        if not (0 <= domain_index < len(self.cfg.domains)):
+            self.tg.send(chat_id, "⚠️ دامنه نامعتبر است.", back_keyboard())
+            return
+        domain = self.cfg.domains[domain_index][0]
+        self.set_pending("custom:%d" % domain_index)
+        self.tg.edit(chat_id, message_id,
+                     "✏️ اسم دلخواه را بفرست تا آدرس ساخته شود:\n"
+                     "<code>اسم@%s</code>\n\n"
+                     "قوانین: حروف کوچک انگلیسی، عدد، نقطه، خط تیره و "
+                     "آندرلاین؛ بین ۲ تا ۳۰ کاراکتر.\nمثال: <code>shop</code>"
+                     % html_escape(domain), back_keyboard())
+
+    def create_custom_email(self, chat_id, domain_index, name):
+        domain, zone_id = self.cfg.domains[domain_index]
+        name = str(name or "").strip().lower()
+        if not valid_local_part(name):
+            self.set_pending("custom:%d" % domain_index)
+            self.tg.send(chat_id,
+                         "⚠️ این اسم معتبر نیست. فقط حروف کوچک انگلیسی، عدد، "
+                         "نقطه، خط تیره و آندرلاین، بین ۲ تا ۳۰ کاراکتر.\n"
+                         "دوباره بفرست:", back_keyboard())
+            return
+        address = "%s@%s" % (name, domain)
+        try:
+            existing = [rule_address(r).lower()
+                        for r in self.cf.list_rules(zone_id)]
+        except Exception:
+            existing = []
+        if address in existing:
+            self.set_pending("custom:%d" % domain_index)
+            self.tg.send(chat_id,
+                         "⚠️ آدرس <code>%s</code> قبلاً ساخته شده است.\n"
+                         "اسم دیگری بفرست:" % html_escape(address),
+                         back_keyboard())
+            return
+        self.create_email(chat_id, domain_index, fixed_address=address)
+
+    def create_email(self, chat_id, domain_index, fixed_address=None):
         if not (0 <= domain_index < len(self.cfg.domains)):
             self.tg.send(chat_id, "⚠️ دامنه نامعتبر است.", back_keyboard())
             return
         domain, zone_id = self.cfg.domains[domain_index]
         last_error = None
         for _attempt in range(5):
-            address = "%s@%s" % (random_local_part(), domain)
+            address = fixed_address or "%s@%s" % (random_local_part(), domain)
             try:
                 self.cf.create_rule(zone_id, address)
             except ApiError as e:
                 last_error = e
                 msg = str(e).lower()
+                if fixed_address:
+                    break
                 if any(k in msg for k in ("exist", "duplicate", "already", "taken", "conflict")) \
                         or e.status == 409:
                     continue  # address taken -> retry with a new random name
@@ -1022,8 +1175,9 @@ class Bot:
         recipient_rows = []
         try:
             recipient_rows = self.cf.d1_query(
-                "SELECT recipient, COUNT(*) AS c, MAX(id) AS m FROM emails "
-                "GROUP BY recipient")
+                "SELECT recipient, COUNT(*) AS c, MAX(id) AS m, "
+                "SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS u "
+                "FROM emails GROUP BY recipient")
         except Exception as e:
             warnings.append("⚠️ خواندن ایمیل‌های دریافتی ناموفق بود: %s" % e)
         entries = merge_inbox_addresses(rule_addresses, recipient_rows)
@@ -1031,8 +1185,10 @@ class Bot:
         for entry in entries:
             data = cb_address(entry["address"])
             if callback_ok(data):
-                rows.append([{"text": "📬 %s (%d)" % (entry["address"], entry["count"]),
-                              "callback_data": data}])
+                label = "📬 %s (%d)" % (entry["address"], entry["count"])
+                if entry.get("unread"):
+                    label += " 🔵%d" % entry["unread"]
+                rows.append([{"text": label, "callback_data": data}])
             if len(rows) >= 50:
                 break
         rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
@@ -1060,7 +1216,8 @@ class Bot:
             total = int(count_rows[0].get("c") or 0) if count_rows else 0
             page, total_pages, offset = paginate(total, page)
             rows_db = self.cf.d1_query(
-                "SELECT id, received_at, sender, recipient, subject FROM emails "
+                "SELECT id, received_at, sender, recipient, subject, "
+                "is_read, is_starred FROM emails "
                 "WHERE lower(recipient) = lower(?) ORDER BY id DESC "
                 "LIMIT ? OFFSET ?", [address, INBOX_PAGE_SIZE, offset])
         except ApiError as e:
@@ -1070,9 +1227,7 @@ class Bot:
             return
         rows = []
         for r in rows_db:
-            subject = (r.get("subject") or "(بدون موضوع)")[:40]
-            sender = (r.get("sender") or "")[:30]
-            rows.append([{"text": "✉️ %s — %s" % (subject, sender),
+            rows.append([{"text": email_list_label(r),
                           "callback_data": cb_view(r["id"])}])
         # Disabled-looking page indicator: alone in its own row, centered.
         # Bot API 10.3+ DisabledButton: truly disabled, no callback.
@@ -1098,6 +1253,123 @@ class Bot:
                     % (html_escape(address), fa_digits(total)))
         self.tg.edit(chat_id, message_id, text, rows)
 
+    def show_email_list(self, chat_id, message_id, title, where, params,
+                        page, page_prefix, empty_text):
+        """Paged email list (search results / starred), 5 per page."""
+        try:
+            count_rows = self.cf.d1_query(
+                "SELECT COUNT(*) AS c FROM emails WHERE " + where, params)
+            total = int(count_rows[0].get("c") or 0) if count_rows else 0
+            page, total_pages, offset = paginate(total, page)
+            rows_db = self.cf.d1_query(
+                "SELECT id, received_at, sender, recipient, subject, "
+                "is_read, is_starred FROM emails WHERE " + where +
+                " ORDER BY id DESC LIMIT ? OFFSET ?",
+                list(params) + [INBOX_PAGE_SIZE, offset])
+        except ApiError as e:
+            self.tg.edit(chat_id, message_id,
+                         "⚠️ خواندن ایمیل‌ها ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+            return
+        rows = [[{"text": email_list_label(r),
+                  "callback_data": cb_view(r["id"])}] for r in rows_db]
+        rows.append([{"text": "%s از %s" % (fa_digits(page), fa_digits(total_pages)),
+                      "disabled": {}}])
+        nav = []
+        if page > 1:
+            nav.append({"text": "⬅️ صفحه قبل",
+                        "callback_data": "%s:%d" % (page_prefix, page - 1)})
+        if page < total_pages:
+            nav.append({"text": "صفحه بعد ➡️",
+                        "callback_data": "%s:%d" % (page_prefix, page + 1)})
+        if nav:
+            rows.append(nav)
+        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
+        text = (title + "\n%s ایمیل — برای خواندن روی هرکدام بزن:"
+                % fa_digits(total)) if rows_db else empty_text
+        if message_id:
+            self.tg.edit(chat_id, message_id, text, rows)
+        else:
+            self.tg.send(chat_id, text, rows)
+
+    def ask_search(self, chat_id, message_id):
+        self.set_pending("search")
+        self.tg.edit(chat_id, message_id,
+                     "🔎 کلمه یا عبارت جست‌وجو را بفرست:\n"
+                     "(در موضوع، فرستنده، آدرس و متن ایمیل‌ها می‌گردد)",
+                     back_keyboard())
+
+    def run_search(self, chat_id, query, page=1, message_id=None):
+        query = str(query or "").strip()[:100]
+        if not query:
+            self.tg.send(chat_id, "⚠️ عبارت جست‌وجو خالی است.", back_keyboard())
+            return
+        self.set_bot_state("last_search", query)
+        pat = like_pattern(query)
+        where = ("(subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' "
+                 "OR recipient LIKE ? ESCAPE '\\' "
+                 "OR raw_text LIKE ? ESCAPE '\\')")
+        self.show_email_list(
+            chat_id, message_id,
+            "🔎 نتایج جست‌وجو برای «%s»" % html_escape(query),
+            where, [pat, pat, pat, pat], page, "qp",
+            "🔎 برای «%s» ایمیلی پیدا نشد." % html_escape(query))
+
+    def show_starred(self, chat_id, message_id, page=1):
+        self.show_email_list(
+            chat_id, message_id, "⭐ ایمیل‌های ستاره‌دار",
+            "is_starred = 1", [], page, "sp",
+            "⭐ هنوز ایمیل ستاره‌داری نداری.\n"
+            "از داخل هر ایمیل با دکمه «ستاره‌دار کن» اضافه کن.")
+
+    def toggle_star(self, chat_id, email_id):
+        try:
+            rows_db = self.cf.d1_query(
+                "SELECT is_starred FROM emails WHERE id = ?", [int(email_id)])
+            if not rows_db:
+                self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد.", back_keyboard())
+                return
+            new_value = 0 if rows_db[0].get("is_starred") else 1
+            self.cf.d1_query("UPDATE emails SET is_starred = ? WHERE id = ?",
+                             [new_value, int(email_id)])
+        except Exception as e:
+            self.tg.send(chat_id, "⚠️ ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+            return
+        self.tg.send(chat_id,
+                     "⭐ ستاره‌دار شد." if new_value else "☆ ستاره برداشته شد.",
+                     [[{"text": "⭐ ستاره‌دارها", "callback_data": CB_STARRED},
+                       {"text": "⬅️ بازگشت", "callback_data": CB_HOME}]])
+
+    def send_attachments(self, chat_id, email_id):
+        try:
+            rows_db = self.cf.d1_query(
+                "SELECT raw_text FROM emails WHERE id = ?", [int(email_id)])
+        except ApiError as e:
+            self.tg.send(chat_id, "⚠️ خواندن ایمیل ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+            return
+        if not rows_db:
+            self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد.", back_keyboard())
+            return
+        attachments = parse_email(rows_db[0].get("raw_text") or "")["attachments"]
+        sent = 0
+        for a in attachments[:10]:
+            data = a.get("data") or b""
+            if not data or len(data) > 20 * 1024 * 1024:
+                continue
+            try:
+                self.tg.send_document(chat_id, a["name"], data,
+                                      a.get("content_type"))
+                sent += 1
+            except Exception as e:
+                print("send_document failed: %s" % e)
+        if not sent:
+            self.tg.send(chat_id,
+                         "📎 پیوست قابل دانلودی در این ایمیل نیست.\n"
+                         "نسخه کامل در جیمیلِ فورواردشده است.",
+                         back_keyboard())
+
     def format_email(self, row):
         parsed = parse_email(row.get("raw_text") or "")
         subject = parsed["subject"] or row.get("subject") or "(بدون موضوع)"
@@ -1116,7 +1388,7 @@ class Bot:
                 lines.append("• %s (%s, %s)" % (html_escape(a["name"]),
                                                  human_size(a["size"]),
                                                  html_escape(a["content_type"])))
-            lines.append("(پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ نسخه کامل در جیمیلِ فورواردشده است.)")
+            lines.append("(برای دانلود، دکمه «📎 دانلود پیوست‌ها» را بزن.)")
             text += "\n".join(lines)
         return text
 
@@ -1146,21 +1418,27 @@ class Bot:
                                           html_escape(a["content_type"]))
                 for a in parsed["attachments"])
             parts.append("<hr/><p>📎 <b>پیوست‌ها:</b></p><ul>%s</ul>"
-                         "<footer>پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ "
-                         "نسخه کامل در جیمیلِ فورواردشده است.</footer>" % items)
+                         "<footer>برای دانلود، دکمه «📎 دانلود پیوست‌ها» "
+                         "را بزن.</footer>" % items)
         rich = "".join(parts)
         return rich if len(rich) <= RICH_MAX_LEN else ""
 
-    def email_keyboard(self, email_id):
-        return [[{"text": "🌐 مشاهده در مرورگر",
+    def email_keyboard(self, email_id, starred=False, has_attachments=False):
+        rows = [[{"text": "🌐 مشاهده در مرورگر",
                   "url": view_url(self.cfg, email_id)}],
-                [{"text": "⬅️ بازگشت", "callback_data": CB_HOME}]]
+                [{"text": "☆ حذف ستاره" if starred else "⭐ ستاره‌دار کن",
+                  "callback_data": cb_star(email_id)}]]
+        if has_attachments:
+            rows.append([{"text": "📎 دانلود پیوست‌ها",
+                          "callback_data": cb_attachments(email_id)}])
+        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
+        return rows
 
     def show_email(self, chat_id, email_id):
         try:
             rows_db = self.cf.d1_query(
-                "SELECT id, received_at, sender, recipient, subject, raw_text "
-                "FROM emails WHERE id = ?", [int(email_id)])
+                "SELECT id, received_at, sender, recipient, subject, raw_text, "
+                "is_starred FROM emails WHERE id = ?", [int(email_id)])
         except ApiError as e:
             self.tg.send(chat_id, "⚠️ خواندن ایمیل ناموفق بود:\n<code>%s</code>"
                          % html_escape(str(e)), back_keyboard())
@@ -1169,17 +1447,25 @@ class Bot:
             self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
                          back_keyboard())
             return
+        try:
+            self.cf.d1_query("UPDATE emails SET is_read = 1 WHERE id = ?",
+                             [int(email_id)])
+        except Exception:
+            pass
+        has_att = bool(parse_email(rows_db[0].get("raw_text") or "")["attachments"])
+        keyboard = self.email_keyboard(email_id, bool(rows_db[0].get("is_starred")),
+                                       has_att)
         rich = self.format_email_rich(rows_db[0])
         if rich:
             try:
-                sent = self.tg.send_rich(chat_id, rich, self.email_keyboard(email_id))
+                sent = self.tg.send_rich(chat_id, rich, keyboard)
                 self.record_bot_message(chat_id, sent, email_id)
                 return
             except Exception:
                 pass  # fall back to the classic chunked message below
         chunks = chunk_text(self.format_email(rows_db[0]))
         for i, chunk in enumerate(chunks):
-            kb = self.email_keyboard(email_id) if i == len(chunks) - 1 else None
+            kb = keyboard if i == len(chunks) - 1 else None
             sent = self.tg.send(chat_id, chunk, kb)
             self.record_bot_message(chat_id, sent, email_id)
 
@@ -1194,6 +1480,9 @@ class Bot:
         keyboard = [[{"text": "👁 مشاهده محتوا", "callback_data": cb_view(row["id"])}],
                     [{"text": "🌐 مشاهده در مرورگر",
                       "url": view_url(self.cfg, row["id"])}]]
+        if parsed["attachments"]:
+            keyboard.append([{"text": "📎 دانلود پیوست‌ها",
+                              "callback_data": cb_attachments(row["id"])}])
         recipient = str(row.get("recipient") or parsed["recipient"] or "").strip()
         if valid_address(recipient) and callback_ok(cb_address(recipient)):
             keyboard.append([{"text": "📥 صندوق این آدرس",
@@ -1310,6 +1599,18 @@ class Bot:
                              "برای حذف، روی پیام ایمیل ریپلای کن و بنویس: حذف",
                              back_keyboard())
             return
+        pending = self.take_pending()
+        if pending == "search":
+            self.run_search(chat_id, text)
+            return
+        if pending.startswith("custom:"):
+            try:
+                index = int(pending.split(":", 1)[1])
+            except ValueError:
+                index = -1
+            if 0 <= index < len(self.cfg.domains):
+                self.create_custom_email(chat_id, index, text)
+                return
         self.show_home(chat_id)
 
     def handle_callback(self, cb):
@@ -1321,7 +1622,24 @@ class Bot:
         elif action == CB_CREATE:
             self.show_domains(chat_id, message_id)
         elif action == "domain":
+            self.show_create_choice(chat_id, message_id, args[0])
+        elif action == "create_random":
             self.create_email(chat_id, args[0])
+        elif action == "create_custom":
+            self.ask_custom_name(chat_id, message_id, args[0])
+        elif action == CB_SEARCH:
+            self.ask_search(chat_id, message_id)
+        elif action == "search_page":
+            query = self.get_bot_state().get("last_search") or ""
+            self.run_search(chat_id, query, args[0], message_id)
+        elif action == CB_STARRED:
+            self.show_starred(chat_id, message_id, 1)
+        elif action == "starred_page":
+            self.show_starred(chat_id, message_id, args[0])
+        elif action == "toggle_star":
+            self.toggle_star(chat_id, args[0])
+        elif action == "attachments":
+            self.send_attachments(chat_id, args[0])
         elif action == CB_LIST:
             self.show_my_emails(chat_id, message_id)
         elif action == "delete_ask":
@@ -1375,6 +1693,7 @@ class Bot:
         try:
             self.ensure_bot_state_table()
             self.ensure_bot_messages_table()
+            self.ensure_email_columns()
             self.reclaim_primary("startup")
         except Exception as e:
             print("failover startup setup failed (will retry in loops): %s" % e)

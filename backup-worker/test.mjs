@@ -6,6 +6,7 @@ import {
   decodeEncodedWords, emailHtmlToRich, faDatetimeLine, formatEmailRich, faDigits, failoverDecision, formatEmail, htmlEscape,
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
+  validLocalPart, emailKeyboard, sanitizeFilename,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -23,12 +24,22 @@ test("callback decode matches main.py format", () => {
   assert.deepEqual(decodeCallback(cbAddressPage(3, "Swift.Falcon42@Crystalsa.IR")),
     { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir", 3] });
   assert.deepEqual(decodeCallback(cbDeleteEmail(7)), { action: "delete_email", args: [7] });
+  assert.deepEqual(decodeCallback("search"), { action: "search", args: [] });
+  assert.deepEqual(decodeCallback("starred"), { action: "starred", args: [] });
+  assert.deepEqual(decodeCallback("sp:2"), { action: "starred_page", args: [2] });
+  assert.deepEqual(decodeCallback("qp:3"), { action: "search_page", args: [3] });
+  assert.deepEqual(decodeCallback("star:9"), { action: "toggle_star", args: [9] });
+  assert.deepEqual(decodeCallback("att:9"), { action: "attachments", args: [9] });
+  assert.deepEqual(decodeCallback("cr:1"), { action: "create_random", args: [1] });
+  assert.deepEqual(decodeCallback("cn:0"), { action: "create_custom", args: [0] });
   assert.deepEqual(decodeCallback("noop"), { action: "noop", args: [] });
   for (const bad of ["", "zzz", "d:x", "v:", "x:1", null,
                      "a:not-an-address", "a:has space@x.ir", "a:'quote@x.ir",
                      'a:"quote@x.ir', "a:@x.ir", "a:x@",
                      "p:0:a@x.ir", "p:-1:a@x.ir", "p:x:a@x.ir",
-                     "p:2:not-an-address", "p:2", "del:x", "del:"]) {
+                     "p:2:not-an-address", "p:2", "del:x", "del:",
+                     "sp:0", "qp:x", "star:", "att:-1", "cr:", "cn:x",
+                     "search:1", "starred:2"]) {
     assert.equal(decodeCallback(bad).action, "unknown");
   }
 });
@@ -115,6 +126,8 @@ test("parse attachment listing and formatEmail", () => {
   assert.equal(p.attachments.length, 1);
   assert.equal(p.attachments[0].name, "report.pdf");
   assert.equal(p.attachments[0].size, 11);
+  assert.ok(p.attachments[0].data instanceof Uint8Array);
+  assert.equal(new TextDecoder().decode(p.attachments[0].data), "hello world");
   const formatted = formatEmail({
     subject: "With file", sender: "carol@example.com",
     recipient: "x@crystalsa.ir", received_at: "2026-01-01", raw_text: raw,
@@ -145,7 +158,7 @@ test("empty and garbage never throw", () => {
 test("inbox address merge: union, counts, deleted recipient, sort", () => {
   const entries = mergeInboxAddresses(
     ["zeta@crystalsa.ir", "alpha@crystalsa.ir", "busy@crystalsa.ir"],
-    [{ recipient: "busy@crystalsa.ir", c: 3, m: 10 },
+    [{ recipient: "busy@crystalsa.ir", c: 3, m: 10, u: 2 },
      { recipient: "deleted@crystalsa.ir", c: 1, m: 20 },
      { recipient: "old@crystalsa.ir", c: 5, m: 5 },
      { recipient: "not an address", c: 9, m: 99 }]);
@@ -156,6 +169,8 @@ test("inbox address merge: union, counts, deleted recipient, sort", () => {
     ["alpha@crystalsa.ir", 0],
     ["zeta@crystalsa.ir", 0],
   ]);
+  assert.equal(entries.find((e) => e.address === "busy@crystalsa.ir").unread, 2);
+  assert.equal(entries.find((e) => e.address === "alpha@crystalsa.ir").unread, 0);
   assert.equal(validAddress("a.b-1@crystalsa.indevs.in"), true);
   for (const bad of ["", "no-at", "a b@x.ir", "a@x ir", "'a@x.ir", null]) {
     assert.equal(validAddress(bad), false, String(bad));
@@ -216,4 +231,30 @@ test("browser view url signature matches main.py", async () => {
   assert.ok(page.includes('sandbox="allow-popups'));
   assert.ok(page.includes("۲۵ آذر ۱۴۰۵"));
   assert.ok(page.includes("حالت گوشی") && page.includes("حالت دسکتاپ"));
+});
+
+test("validLocalPart (custom address names)", () => {
+  for (const good of ["ab", "shop", "my.mail-1", "a_b", "x9", "a".repeat(30)]) {
+    assert.equal(validLocalPart(good), true, good);
+  }
+  for (const bad of ["a", "", "a".repeat(31), "-abc", "abc-", ".abc", "abc.",
+                     "Abc", "a b", "a@b", "سلام", "postmaster", "admin",
+                     "abuse", "webmaster", "hostmaster", null]) {
+    assert.equal(validLocalPart(bad), false, String(bad));
+  }
+});
+
+test("emailKeyboard star/attachment rows", async () => {
+  const cfg = { botToken: "TESTTOKEN", backupWorkerUrl: "https://example.workers.dev" };
+  const plain = await emailKeyboard(cfg, 5, false, false);
+  assert.deepEqual(plain.map((r) => r[0].text),
+    ["🌐 مشاهده در مرورگر", "⭐ ستاره‌دار کن", "⬅️ بازگشت"]);
+  assert.equal(plain[1][0].callback_data, "star:5");
+  const full = await emailKeyboard(cfg, 5, true, true);
+  assert.deepEqual(full.map((r) => r[0].text),
+    ["🌐 مشاهده در مرورگر", "☆ حذف ستاره", "📎 دانلود پیوست‌ها", "⬅️ بازگشت"]);
+  assert.equal(full[2][0].callback_data, "att:5");
+  assert.equal(sanitizeFilename("../../etc/passwd"), ".._.._etc_passwd");
+  assert.equal(sanitizeFilename("a\\b.pdf"), "a_b.pdf");
+  assert.equal(sanitizeFilename(""), "attachment");
 });

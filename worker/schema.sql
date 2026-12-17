@@ -9,7 +9,9 @@ CREATE TABLE IF NOT EXISTS emails (
   subject     TEXT NOT NULL DEFAULT '',
   message_id  TEXT NOT NULL DEFAULT '',
   raw_size    INTEGER NOT NULL DEFAULT 0,
-  raw_text    TEXT NOT NULL DEFAULT ''
+  raw_text    TEXT NOT NULL DEFAULT '',
+  is_read     INTEGER NOT NULL DEFAULT 0,
+  is_starred  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails (received_at DESC);
@@ -33,3 +35,6 @@ CREATE TABLE IF NOT EXISTS bot_messages (
   created_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (chat_id, message_id)
 );
+
+-- Existing databases: both bots add is_read/is_starred at runtime
+-- (PRAGMA table_info + ALTER TABLE), no manual migration needed.

@@ -219,7 +219,8 @@ export function humanSize(n) {
 
 // Callback data format is identical to main.py so buttons sent by either
 // instance keep working on the other.
-export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox", CANCEL: "cancel", NOOP: "noop" };
+export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox",
+  CANCEL: "cancel", NOOP: "noop", SEARCH: "search", STARRED: "starred" };
 export const cbDomain = (i) => `d:${Number(i)}`;
 export const cbView = (id) => `v:${Number(id)}`;
 export const cbDeleteAsk = (zi, rid) => `x:${Number(zi)}:${rid}`;
@@ -228,6 +229,12 @@ export const cbAddress = (address) => `a:${String(address).trim().toLowerCase()}
 export const cbAddressPage = (page, address) =>
   `p:${Number(page)}:${String(address).trim().toLowerCase()}`;
 export const cbDeleteEmail = (id) => `del:${Number(id)}`;
+export const cbCreateRandom = (i) => `cr:${Number(i)}`;
+export const cbCreateCustom = (i) => `cn:${Number(i)}`;
+export const cbStar = (id) => `star:${Number(id)}`;
+export const cbAttachments = (id) => `att:${Number(id)}`;
+export const cbStarredPage = (page) => `sp:${Number(page)}`;
+export const cbSearchPage = (page) => `qp:${Number(page)}`;
 
 export const INBOX_PAGE_SIZE = 5;
 
@@ -274,6 +281,17 @@ export function validAddress(address) {
   return ADDRESS_RE.test(String(address ?? "").trim());
 }
 
+const RESERVED_LOCAL_PARTS = new Set(
+  ["postmaster", "abuse", "admin", "webmaster", "hostmaster"]);
+const LOCAL_PART_RE = /^[a-z0-9][a-z0-9._-]{0,28}[a-z0-9]$/;
+/** Custom address name: 2-30 chars, lowercase letters/digits/./-/_,
+ * must start and end alphanumeric, reserved names rejected. */
+export function validLocalPart(name) {
+  const n = String(name ?? "");
+  return n.length >= 2 && n.length <= 30 && LOCAL_PART_RE.test(n) &&
+    !RESERVED_LOCAL_PARTS.has(n);
+}
+
 /** Union of bot-created addresses and D1 recipients for the inbox first
  * level. Pure helper (tested): mail addresses first by latest email id
  * desc, then zero-mail addresses alphabetically. Recipients whose rule
@@ -283,16 +301,17 @@ export function mergeInboxAddresses(ruleAddresses, recipientRows) {
   for (const raw of ruleAddresses || []) {
     const address = String(raw ?? "").trim();
     if (validAddress(address) && !merged.has(address.toLowerCase())) {
-      merged.set(address.toLowerCase(), { address, count: 0, latest: 0 });
+      merged.set(address.toLowerCase(), { address, count: 0, latest: 0, unread: 0 });
     }
   }
   for (const row of recipientRows || []) {
     const address = String(row?.recipient ?? "").trim();
     if (!validAddress(address)) continue;
     const key = address.toLowerCase();
-    const entry = merged.get(key) || { address, count: 0, latest: 0 };
+    const entry = merged.get(key) || { address, count: 0, latest: 0, unread: 0 };
     entry.count = Number(row.c) || 0;
     entry.latest = Number(row.m) || 0;
+    entry.unread = Number(row.u) || 0;
     merged.set(key, entry);
   }
   return [...merged.values()].sort((a, b) => {
@@ -307,7 +326,8 @@ export function decodeCallback(data) {
   try {
     const parts = String(data ?? "").split(":");
     const head = parts[0];
-    if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL, CB.NOOP].includes(head) && parts.length === 1) {
+    if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL, CB.NOOP,
+         CB.SEARCH, CB.STARRED].includes(head) && parts.length === 1) {
       return { action: head, args: [] };
     }
     if (head === "d" && parts.length === 2 && /^\d+$/.test(parts[1])) {
@@ -328,6 +348,21 @@ export function decodeCallback(data) {
     }
     if (head === "del" && parts.length === 2 && /^\d+$/.test(parts[1])) {
       return { action: "delete_email", args: [Number(parts[1])] };
+    }
+    if ((head === "sp" || head === "qp") && parts.length === 2 &&
+        /^\d+$/.test(parts[1]) && Number(parts[1]) >= 1) {
+      return { action: head === "sp" ? "starred_page" : "search_page",
+               args: [Number(parts[1])] };
+    }
+    if (head === "star" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "toggle_star", args: [Number(parts[1])] };
+    }
+    if (head === "att" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "attachments", args: [Number(parts[1])] };
+    }
+    if ((head === "cr" || head === "cn") && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: head === "cr" ? "create_random" : "create_custom",
+               args: [Number(parts[1])] };
     }
   } catch (_) { /* fall through */ }
   return { action: "unknown", args: [] };
@@ -384,7 +419,7 @@ function decodeBytes(bytes, charset) {
   }
 }
 
-function decodeQuotedPrintable(text, charset) {
+function quotedPrintableToBytes(text) {
   const bytes = [];
   const s = String(text).replace(/=\r?\n/g, ""); // soft line breaks
   for (let i = 0; i < s.length; i++) {
@@ -395,7 +430,11 @@ function decodeQuotedPrintable(text, charset) {
       bytes.push(s.charCodeAt(i) & 0xff);
     }
   }
-  return decodeBytes(new Uint8Array(bytes), charset);
+  return new Uint8Array(bytes);
+}
+
+function decodeQuotedPrintable(text, charset) {
+  return decodeBytes(quotedPrintableToBytes(text), charset);
 }
 
 export function decodeEncodedWords(text) {
@@ -458,15 +497,14 @@ function decodePartBody(body, encoding, charset) {
   return String(body ?? "");
 }
 
-function partByteSize(body, encoding) {
+/** Raw bytes of a MIME part body (for attachment download). */
+function partBytes(body, encoding) {
   const enc = String(encoding || "").toLowerCase();
   try {
-    if (enc === "base64") return base64ToBytes(body).length;
-    if (enc === "quoted-printable") {
-      return new TextEncoder().encode(decodeQuotedPrintable(body, "utf-8")).length;
-    }
-  } catch (_) { /* ignore */ }
-  return new TextEncoder().encode(String(body ?? "")).length;
+    if (enc === "base64") return base64ToBytes(body);
+    if (enc === "quoted-printable") return quotedPrintableToBytes(body);
+  } catch (_) { /* fall through to UTF-8 */ }
+  return new TextEncoder().encode(String(body ?? ""));
 }
 
 function walkParts(headers, body, out) {
@@ -486,10 +524,12 @@ function walkParts(headers, body, out) {
   }
   const encoding = headers["content-transfer-encoding"] || "";
   if (filename || disposition.main === "attachment") {
+    const data = partBytes(body, encoding);
     out.attachments.push({
       name: decodeEncodedWords(filename || "attachment"),
-      size: partByteSize(body, encoding),
+      size: data.length,
       contentType: ctype || "application/octet-stream",
+      data,
     });
   } else if (ctype === "text/plain") {
     out.plain.push(decodePartBody(body, encoding, params.charset));
@@ -668,6 +708,44 @@ async function setBotState(env, key, value) {
   ).bind(String(key), String(value)).run();
 }
 
+// is_read / is_starred columns, added once per isolate (cached promise)
+// so steady-state requests pay no extra D1 queries.
+let emailColumnsReady = null;
+export function ensureEmailColumns(env) {
+  if (!emailColumnsReady) {
+    emailColumnsReady = (async () => {
+      const { results } = await env.DB.prepare("PRAGMA table_info(emails)").all();
+      const names = new Set((results || []).map((r) => String(r.name)));
+      for (const col of ["is_read", "is_starred"]) {
+        if (!names.has(col)) {
+          await env.DB.prepare(
+            `ALTER TABLE emails ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`).run();
+        }
+      }
+    })().catch((err) => { emailColumnsReady = null; throw err; });
+  }
+  return emailColumnsReady;
+}
+
+async function getStateValue(env, key) {
+  const row = await env.DB.prepare(
+    "SELECT value FROM bot_state WHERE key = ?").bind(String(key)).first();
+  return row ? row.value : null;
+}
+
+/** Pending free-text input, shared with the primary via bot_state:
+ * pending_action = "search" | "custom:<domainIndex>", pending_at = unix. */
+async function setPending(env, action) {
+  await ensureBotState(env);
+  await setBotState(env, "pending_action", action);
+  await setBotState(env, "pending_at", Math.floor(Date.now() / 1000));
+}
+
+async function clearPending(env) {
+  await setBotState(env, "pending_action", "");
+  await setBotState(env, "pending_at", 0);
+}
+
 async function ensureBotMessages(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS bot_messages (" +
@@ -700,6 +778,8 @@ function mainKeyboard() {
     [{ text: "📧 ساخت ایمیل جدید", callback_data: CB.CREATE }],
     [{ text: "🗑 ایمیل‌های من (حذف)", callback_data: CB.LIST }],
     [{ text: "📥 صندوق ورودی", callback_data: CB.INBOX }],
+    [{ text: "🔎 جست‌وجو", callback_data: CB.SEARCH },
+     { text: "⭐ ستاره‌دارها", callback_data: CB.STARRED }],
   ];
 }
 
@@ -722,6 +802,85 @@ async function showDomains(cfg, chatId, messageId) {
   await tgEdit(cfg, chatId, messageId, "یکی را برای ساخت ایمیل انتخاب کن:", rows);
 }
 
+async function showDomainChoice(cfg, chatId, messageId, domainIndex) {
+  if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
+    await tgEdit(cfg, chatId, messageId, "⚠️ دامنه نامعتبر است.", backKeyboard());
+    return;
+  }
+  const [domain] = cfg.domains[domainIndex];
+  const rows = [
+    [{ text: "🎲 اسم تصادفی", callback_data: cbCreateRandom(domainIndex) }],
+    [{ text: "✏️ اسم دلخواه", callback_data: cbCreateCustom(domainIndex) }],
+    [{ text: "⬅️ بازگشت", callback_data: CB.CREATE }],
+  ];
+  await tgEdit(cfg, chatId, messageId,
+    `برای دامنه <code>${htmlEscape(domain)}</code> اسم ایمیل چطور باشد؟`, rows);
+}
+
+const CUSTOM_NAME_RULES =
+  "اسم باید ۲ تا ۳۰ کاراکتر باشد و فقط از حروف کوچک انگلیسی، عدد، " +
+  "نقطه، خط تیره و آندرلاین تشکیل شود؛ اول و آخرش هم باید حرف یا عدد باشد.\n" +
+  "مثال: <code>shop</code> یا <code>my.mail-1</code>";
+
+async function promptCustomName(env, cfg, chatId, messageId, domainIndex) {
+  if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
+    await tgEdit(cfg, chatId, messageId, "⚠️ دامنه نامعتبر است.", backKeyboard());
+    return;
+  }
+  const [domain] = cfg.domains[domainIndex];
+  await setPending(env, `custom:${domainIndex}`);
+  await tgEdit(cfg, chatId, messageId,
+    `✏️ اسم دلخواه را بفرست تا آدرس <code>اسم@${htmlEscape(domain)}</code> ساخته شود.\n\n` +
+    CUSTOM_NAME_RULES, backKeyboard());
+}
+
+async function sendCreatedMessage(cfg, chatId, address) {
+  const keyboard = [
+    [{ text: "📋 کپی ایمیل", copy_text: { text: address } }],
+    [{ text: "📧 ساخت یکی دیگر", callback_data: CB.CREATE },
+     { text: "⬅️ بازگشت", callback_data: CB.HOME }],
+  ];
+  await tgSend(cfg, chatId,
+    `✅ ایمیل جدید ساخته شد:\n\n<code>${htmlEscape(address)}</code>\n\n` +
+    "روی آدرس بزن تا کپی شود. هر ایمیلی به این آدرس بیاید، " +
+    "همین‌جا در تلگرام به تو اطلاع داده می‌شود.", keyboard);
+}
+
+async function handleCustomName(env, cfg, chatId, domainIndex, rawName) {
+  if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
+    await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
+    return;
+  }
+  const [domain, zoneId] = cfg.domains[domainIndex];
+  const name = String(rawName ?? "").trim().toLowerCase();
+  if (!validLocalPart(name)) {
+    await setPending(env, `custom:${domainIndex}`);
+    await tgSend(cfg, chatId,
+      "⚠️ این اسم معتبر نیست.\n" + CUSTOM_NAME_RULES + "\n\nدوباره بفرست:",
+      backKeyboard());
+    return;
+  }
+  const address = `${name}@${domain}`;
+  try {
+    const rules = await listRules(cfg, zoneId);
+    if (rules.some((r) => ruleAddress(r).trim().toLowerCase() === address)) {
+      await setPending(env, `custom:${domainIndex}`);
+      await tgSend(cfg, chatId,
+        `⚠️ این آدرس قبلاً ساخته شده است: <code>${htmlEscape(address)}</code>\n` +
+        "یک اسم دیگر بفرست:", backKeyboard());
+      return;
+    }
+    await createRule(cfg, zoneId, address);
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(err.message || "خطای نامشخص"))}</code>\n` +
+      "دسترسی توکن کلادفلر و فعال بودن Email Routing این دامنه را بررسی کن.",
+      backKeyboard());
+    return;
+  }
+  await sendCreatedMessage(cfg, chatId, address);
+}
+
 async function createEmail(cfg, chatId, domainIndex) {
   if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
     await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
@@ -742,15 +901,7 @@ async function createEmail(cfg, chatId, domainIndex) {
       }
       break;
     }
-    const keyboard = [
-      [{ text: "📋 کپی ایمیل", copy_text: { text: address } }],
-      [{ text: "📧 ساخت یکی دیگر", callback_data: CB.CREATE },
-       { text: "⬅️ بازگشت", callback_data: CB.HOME }],
-    ];
-    await tgSend(cfg, chatId,
-      `✅ ایمیل جدید ساخته شد:\n\n<code>${htmlEscape(address)}</code>\n\n` +
-      "روی آدرس بزن تا کپی شود. هر ایمیلی به این آدرس بیاید، " +
-      "همین‌جا در تلگرام به تو اطلاع داده می‌شود.", keyboard);
+    await sendCreatedMessage(cfg, chatId, address);
     return;
   }
   await tgSend(cfg, chatId,
@@ -834,7 +985,8 @@ async function showInbox(env, cfg, chatId, messageId) {
   let recipientRows = [];
   try {
     const { results } = await env.DB.prepare(
-      "SELECT recipient, COUNT(*) AS c, MAX(id) AS m FROM emails GROUP BY recipient"
+      "SELECT recipient, COUNT(*) AS c, MAX(id) AS m, " +
+      "SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS u FROM emails GROUP BY recipient"
     ).all();
     recipientRows = results || [];
   } catch (err) {
@@ -845,7 +997,9 @@ async function showInbox(env, cfg, chatId, messageId) {
   for (const entry of entries) {
     const data = cbAddress(entry.address);
     if (callbackOk(data)) {
-      rows.push([{ text: `📬 ${entry.address} (${entry.count})`, callback_data: data }]);
+      const label = `📬 ${entry.address} (${entry.count})` +
+        (entry.unread > 0 ? ` 🔵${entry.unread}` : "");
+      rows.push([{ text: label, callback_data: data }]);
     }
     if (rows.length >= 50) break;
   }
@@ -855,6 +1009,25 @@ async function showInbox(env, cfg, chatId, messageId) {
     : "📥 صندوق ورودی\nهنوز آدرسی نداری؛ اول از «📧 ساخت ایمیل جدید» یک آدرس بساز.";
   if (warnings.length) text += "\n\n" + warnings.map(htmlEscape).join("\n");
   await tgEdit(cfg, chatId, messageId, text, rows);
+}
+
+function emailButtonText(r) {
+  const icon = Number(r.is_read) ? "✉️" : "🔵";
+  const star = Number(r.is_starred) ? " ⭐" : "";
+  return `${icon}${star} ${String(r.subject || "(بدون موضوع)").slice(0, 40)} — ` +
+    String(r.sender || "").slice(0, 30);
+}
+
+/** Email buttons + disabled «۳ از ۱۰» indicator + prev/next + back rows. */
+function pagedEmailRows(rowsDb, page, totalPages, navCallback, backRows) {
+  const rows = rowsDb.map((r) => [{ text: emailButtonText(r), callback_data: cbView(r.id) }]);
+  rows.push([{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, disabled: {} }]);
+  const nav = [];
+  if (page > 1) nav.push({ text: "⬅️ صفحه قبل", callback_data: navCallback(page - 1) });
+  if (page < totalPages) nav.push({ text: "صفحه بعد ➡️", callback_data: navCallback(page + 1) });
+  if (nav.length) rows.push(nav);
+  rows.push(...backRows);
+  return rows;
 }
 
 async function showAddressInbox(env, cfg, chatId, messageId, address, page = 1) {
@@ -878,8 +1051,9 @@ async function showAddressInbox(env, cfg, chatId, messageId, address, page = 1) 
     page = pg.page;
     totalPages = pg.totalPages;
     const { results } = await env.DB.prepare(
-      "SELECT id, received_at, sender, recipient, subject FROM emails " +
-      "WHERE lower(recipient) = lower(?) ORDER BY id DESC LIMIT ? OFFSET ?"
+      "SELECT id, received_at, sender, recipient, subject, is_read, is_starred " +
+      "FROM emails WHERE lower(recipient) = lower(?) " +
+      "ORDER BY id DESC LIMIT ? OFFSET ?"
     ).bind(addr, INBOX_PAGE_SIZE, pg.offset).all();
     rowsDb = results || [];
   } catch (err) {
@@ -888,32 +1062,98 @@ async function showAddressInbox(env, cfg, chatId, messageId, address, page = 1) 
       backRows);
     return;
   }
-  const rows = rowsDb.map((r) => [{
-    text: `✉️ ${String(r.subject || "(بدون موضوع)").slice(0, 40)} — ${String(r.sender || "").slice(0, 30)}`,
-    callback_data: cbView(r.id),
-  }]);
-  // Disabled-looking page indicator: alone in its own row, centered.
-  // Bot API 10.3+ DisabledButton: truly disabled, no callback.
-  rows.push([{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, disabled: {} }]);
-  const nav = [];
-  if (page > 1) {
-    const data = cbAddressPage(page - 1, addr);
-    if (callbackOk(data)) nav.push({ text: "⬅️ صفحه قبل", callback_data: data });
-  }
-  if (page < totalPages) {
-    const data = cbAddressPage(page + 1, addr);
-    if (callbackOk(data)) nav.push({ text: "صفحه بعد ➡️", callback_data: data });
-  }
-  if (nav.length) rows.push(nav);
-  rows.push(...backRows);
+  const rows = pagedEmailRows(rowsDb, page, totalPages,
+    (p) => cbAddressPage(p, addr), backRows);
   const text = !rowsDb.length
     ? `📬 <code>${htmlEscape(addr)}</code>\nبرای این آدرس هنوز ایمیلی نیامده است.`
     : `📬 <code>${htmlEscape(addr)}</code>\n${faDigits(total)} ایمیل — برای خواندن روی هرکدام بزن:`;
   await tgEdit(cfg, chatId, messageId, text, rows);
 }
 
-export function formatEmail(row) {
-  const parsed = parseEmail(row.raw_text || "");
+async function promptSearch(env, cfg, chatId, messageId) {
+  await setPending(env, "search");
+  await tgEdit(cfg, chatId, messageId,
+    "🔎 کلمه یا عبارت جست‌وجو را بفرست:", backKeyboard());
+}
+
+function likePattern(query) {
+  const escaped = String(query).replace(/[\\%_]/g, (c) => "\\" + c);
+  return `%${escaped}%`;
+}
+
+async function showSearchResults(env, cfg, chatId, messageId, page = 1) {
+  const query = String((await getStateValue(env, "last_search")) || "").trim();
+  const send = (text, rows) => messageId
+    ? tgEdit(cfg, chatId, messageId, text, rows)
+    : tgSend(cfg, chatId, text, rows);
+  if (!query) {
+    await send("🔎 اول یک کلمه برای جست‌وجو بفرست.", backKeyboard());
+    return;
+  }
+  const pattern = likePattern(query);
+  const where = "(subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR " +
+    "recipient LIKE ? ESCAPE '\\' OR raw_text LIKE ? ESCAPE '\\')";
+  let rowsDb, total, totalPages;
+  try {
+    const countRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM emails WHERE ${where}`
+    ).bind(pattern, pattern, pattern, pattern).first();
+    total = Number(countRow?.c) || 0;
+    const pg = paginate(total, page);
+    page = pg.page;
+    totalPages = pg.totalPages;
+    const { results } = await env.DB.prepare(
+      "SELECT id, subject, sender, is_read, is_starred FROM emails " +
+      `WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`
+    ).bind(pattern, pattern, pattern, pattern, INBOX_PAGE_SIZE, pg.offset).all();
+    rowsDb = results || [];
+  } catch (err) {
+    await send(`⚠️ جست‌وجو ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+    return;
+  }
+  if (!total) {
+    await send(`🔎 برای «${htmlEscape(query)}» ایمیلی پیدا نشد.`, backKeyboard());
+    return;
+  }
+  const rows = pagedEmailRows(rowsDb, page, totalPages, cbSearchPage, backKeyboard());
+  await send(
+    `🔎 نتایج جست‌وجو برای «${htmlEscape(query)}»: ${faDigits(total)} ایمیل`, rows);
+}
+
+async function showStarred(env, cfg, chatId, messageId, page = 1) {
+  let rowsDb, total, totalPages;
+  try {
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM emails WHERE is_starred = 1").first();
+    total = Number(countRow?.c) || 0;
+    const pg = paginate(total, page);
+    page = pg.page;
+    totalPages = pg.totalPages;
+    const { results } = await env.DB.prepare(
+      "SELECT id, subject, sender, is_read, is_starred FROM emails " +
+      "WHERE is_starred = 1 ORDER BY id DESC LIMIT ? OFFSET ?"
+    ).bind(INBOX_PAGE_SIZE, pg.offset).all();
+    rowsDb = results || [];
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ خواندن ستاره‌دارها ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+    return;
+  }
+  if (!total) {
+    await tgEdit(cfg, chatId, messageId,
+      "⭐ هنوز ایمیلی ستاره‌دار نشده است.\n" +
+      "وقتی ایمیلی را باز می‌کنی، با دکمه «⭐ ستاره‌دار کن» می‌توانی نگهش داری.",
+      backKeyboard());
+    return;
+  }
+  const rows = pagedEmailRows(rowsDb, page, totalPages, cbStarredPage, backKeyboard());
+  await tgEdit(cfg, chatId, messageId,
+    `⭐ ایمیل‌های ستاره‌دار: ${faDigits(total)} ایمیل`, rows);
+}
+
+export function formatEmail(row, parsed = parseEmail(row.raw_text || "")) {
   const subject = parsed.subject || row.subject || "(بدون موضوع)";
   const sender = parsed.sender || row.sender || "";
   const recipient = parsed.recipient || row.recipient || "";
@@ -928,14 +1168,13 @@ export function formatEmail(row) {
     for (const a of parsed.attachments) {
       lines.push(`• ${htmlEscape(a.name)} (${humanSize(a.size)}, ${htmlEscape(a.contentType)})`);
     }
-    lines.push("(پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ نسخه کامل در جیمیلِ فورواردشده است.)");
+    lines.push("(برای دانلود پیوست‌ها از دکمه «📎 دانلود پیوست‌ها» استفاده کن.)");
     text += lines.join("\n");
   }
   return text;
 }
 
-export function formatEmailRich(row) {
-  const parsed = parseEmail(row.raw_text || "");
+export function formatEmailRich(row, parsed = parseEmail(row.raw_text || "")) {
   const subject = parsed.subject || row.subject || "(بدون موضوع)";
   const sender = parsed.sender || row.sender || "";
   const recipient = parsed.recipient || row.recipient || "";
@@ -955,7 +1194,7 @@ export function formatEmailRich(row) {
     const items = parsed.attachments.map((a) =>
       `<li>${htmlEscape(a.name)} (${humanSize(a.size)}, ${htmlEscape(a.contentType)})</li>`).join("");
     parts.push(`<hr/><p>📎 <b>پیوست‌ها:</b></p><ul>${items}</ul>` +
-      "<footer>پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ نسخه کامل در جیمیلِ فورواردشده است.</footer>");
+      "<footer>برای دانلود پیوست‌ها از دکمه «📎 دانلود پیوست‌ها» استفاده کن.</footer>");
   }
   const rich = parts.join("");
   return rich.length <= RICH_MAX_LEN ? rich : "";
@@ -965,7 +1204,8 @@ async function showEmail(env, cfg, chatId, emailId) {
   let row;
   try {
     row = await env.DB.prepare(
-      "SELECT id, received_at, sender, recipient, subject, raw_text FROM emails WHERE id = ?"
+      "SELECT id, received_at, sender, recipient, subject, raw_text, is_starred " +
+      "FROM emails WHERE id = ?"
     ).bind(Number(emailId)).first();
   } catch (err) {
     await tgSend(cfg, chatId,
@@ -976,18 +1216,24 @@ async function showEmail(env, cfg, chatId, emailId) {
     await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).", backKeyboard());
     return;
   }
-  const rich = formatEmailRich(row);
+  // Mark read (best-effort; never block showing the email).
+  env.DB.prepare("UPDATE emails SET is_read = 1 WHERE id = ?")
+    .bind(Number(emailId)).run().catch(() => {});
+  const parsed = parseEmail(row.raw_text || "");
+  const keyboard = await emailKeyboard(cfg, emailId,
+    Number(row.is_starred) === 1, parsed.attachments.length > 0);
+  const rich = formatEmailRich(row, parsed);
   if (rich) {
     try {
-      const sent = await tgSendRich(cfg, chatId, rich, await emailKeyboard(cfg, emailId));
+      const sent = await tgSendRich(cfg, chatId, rich, keyboard);
       await recordBotMessage(env, chatId, sent, emailId);
       return;
     } catch (_) { /* fall back to the classic chunked message below */ }
   }
-  const chunks = chunkText(formatEmail(row));
+  const chunks = chunkText(formatEmail(row, parsed));
   for (let i = 0; i < chunks.length; i++) {
     const sent = await tgSend(cfg, chatId, chunks[i],
-      i === chunks.length - 1 ? await emailKeyboard(cfg, emailId) : undefined);
+      i === chunks.length - 1 ? keyboard : undefined);
     await recordBotMessage(env, chatId, sent, emailId);
   }
 }
@@ -1001,12 +1247,105 @@ async function notifyNewEmail(env, cfg, row) {
     `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(parsed.preview)}`;
   const keyboard = [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }],
     [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, row.id) }]];
+  if (parsed.attachments.length) {
+    keyboard.push([{ text: "📎 دانلود پیوست‌ها", callback_data: cbAttachments(row.id) }]);
+  }
   const recipient = String(row.recipient || parsed.recipient || "").trim();
   if (validAddress(recipient) && callbackOk(cbAddress(recipient))) {
     keyboard.push([{ text: "📥 صندوق این آدرس", callback_data: cbAddress(recipient) }]);
   }
   const sent = await tgSend(cfg, cfg.ownerId, text, keyboard);
   await recordBotMessage(env, cfg.ownerId, sent, row.id);
+}
+
+async function toggleStar(env, cfg, chatId, emailId) {
+  let row;
+  try {
+    row = await env.DB.prepare("SELECT is_starred FROM emails WHERE id = ?")
+      .bind(Number(emailId)).first();
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ خطا:\n<code>${htmlEscape(err.message || err)}</code>`, backKeyboard());
+    return;
+  }
+  if (!row) {
+    await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
+      backKeyboard());
+    return;
+  }
+  const starred = Number(row.is_starred) === 1 ? 0 : 1;
+  await env.DB.prepare("UPDATE emails SET is_starred = ? WHERE id = ?")
+    .bind(starred, Number(emailId)).run();
+  await tgSend(cfg, chatId,
+    starred ? "⭐ ایمیل ستاره‌دار شد." : "☆ ستاره ایمیل برداشته شد.", backKeyboard());
+}
+
+const MAX_ATTACHMENTS = 10;
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+export function sanitizeFilename(name) {
+  const clean = String(name ?? "").replace(/[/\\\u0000-\u001f]/g, "_").trim();
+  return clean && clean !== "." && clean !== ".." ? clean : "attachment";
+}
+
+async function tgSendDocument(cfg, chatId, attachment) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("document",
+    new Blob([attachment.data], { type: attachment.contentType }),
+    sanitizeFilename(attachment.name));
+  const resp = await fetch(`${TELEGRAM_API}${cfg.botToken}/sendDocument`, {
+    method: "POST", body: form,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!data.ok) {
+    const err = new Error(data.description || `Telegram HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+  return data.result;
+}
+
+async function sendAttachments(env, cfg, chatId, emailId) {
+  let row;
+  try {
+    row = await env.DB.prepare("SELECT raw_text FROM emails WHERE id = ?")
+      .bind(Number(emailId)).first();
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ خواندن ایمیل ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+    return;
+  }
+  if (!row) {
+    await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
+      backKeyboard());
+    return;
+  }
+  const attachments = parseEmail(row.raw_text || "").attachments;
+  if (!attachments.length) {
+    await tgSend(cfg, chatId, "📎 این ایمیل پیوستی ندارد.", backKeyboard());
+    return;
+  }
+  let sent = 0, skipped = 0, failed = 0;
+  for (const att of attachments.slice(0, MAX_ATTACHMENTS)) {
+    if (att.data.length > MAX_ATTACHMENT_BYTES) { skipped++; continue; }
+    try {
+      await tgSendDocument(cfg, chatId, att);
+      sent++;
+    } catch (err) {
+      failed++;
+      console.error("sendDocument failed:", err.message || err);
+    }
+  }
+  skipped += Math.max(0, attachments.length - MAX_ATTACHMENTS);
+  if (skipped || failed) {
+    const notes = [];
+    if (sent) notes.push(`✅ ${faDigits(sent)} پیوست فرستاده شد.`);
+    if (skipped) notes.push(`⚠️ ${faDigits(skipped)} پیوست به دلیل سقف تعداد/حجم فرستاده نشد.`);
+    if (failed) notes.push(`⚠️ ارسال ${faDigits(failed)} پیوست ناموفق بود.`);
+    await tgSend(cfg, chatId, notes.join("\n"), backKeyboard());
+  }
 }
 
 // ------------------------------------------------- delete by replying «حذف»
@@ -1062,6 +1401,8 @@ async function deleteEmail(env, cfg, chatId, messageId, emailId) {
 // ---------------------------------------------------------- update handling
 
 async function handleUpdate(env, cfg, update) {
+  await ensureEmailColumns(env).catch((err) =>
+    console.error("ensureEmailColumns failed:", err.message || err));
   if (update.message) {
     const msg = update.message;
     if (Number(msg.from?.id || 0) !== cfg.ownerId) return; // owner only
@@ -1075,6 +1416,33 @@ async function handleUpdate(env, cfg, update) {
       }
       return;
     }
+    // Pending free-text input (search query / custom address name),
+    // shared with the primary through bot_state; valid for 10 minutes.
+    const text = String(msg.text ?? "").trim();
+    if (text) {
+      try {
+        const pending = String((await getStateValue(env, "pending_action")) || "");
+        const pendingAt = Number(await getStateValue(env, "pending_at")) || 0;
+        const age = Math.floor(Date.now() / 1000) - pendingAt;
+        if (pending && age >= 0 && age < 600) {
+          await clearPending(env);
+          if (pending === "search") {
+            await setBotState(env, "last_search", text);
+            await showSearchResults(env, cfg, chatId, null, 1);
+            return;
+          }
+          const custom = pending.match(/^custom:(\d+)$/);
+          if (custom) {
+            await handleCustomName(env, cfg, chatId, Number(custom[1]), text);
+            return;
+          }
+        } else if (pending) {
+          await clearPending(env).catch(() => {}); // stale pending
+        }
+      } catch (err) {
+        console.error("pending input handling failed:", err.message || err);
+      }
+    }
     await showHome(cfg, chatId);
     return;
   }
@@ -1087,9 +1455,20 @@ async function handleUpdate(env, cfg, update) {
     const messageId = cb.message?.message_id;
     const { action, args } = decodeCallback(cb.data);
     try {
-      if (action === CB.HOME || action === CB.CANCEL) await showHome(cfg, chatId, messageId);
+      if (action === CB.HOME || action === CB.CANCEL) {
+        await clearPending(env).catch(() => {});
+        await showHome(cfg, chatId, messageId);
+      }
       else if (action === CB.CREATE) await showDomains(cfg, chatId, messageId);
-      else if (action === "domain") await createEmail(cfg, chatId, args[0]);
+      else if (action === "domain") await showDomainChoice(cfg, chatId, messageId, args[0]);
+      else if (action === "create_random") await createEmail(cfg, chatId, args[0]);
+      else if (action === "create_custom") await promptCustomName(env, cfg, chatId, messageId, args[0]);
+      else if (action === CB.SEARCH) await promptSearch(env, cfg, chatId, messageId);
+      else if (action === "search_page") await showSearchResults(env, cfg, chatId, messageId, args[0]);
+      else if (action === CB.STARRED) await showStarred(env, cfg, chatId, messageId, 1);
+      else if (action === "starred_page") await showStarred(env, cfg, chatId, messageId, args[0]);
+      else if (action === "toggle_star") await toggleStar(env, cfg, chatId, args[0]);
+      else if (action === "attachments") await sendAttachments(env, cfg, chatId, args[0]);
       else if (action === CB.LIST) await showMyEmails(cfg, chatId, messageId);
       else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0], args[1]);
       else if (action === "delete_yes") await doDelete(cfg, chatId, messageId, args[0], args[1]);
@@ -1140,6 +1519,8 @@ async function notifyPendingEmails(env, cfg, state) {
 
 async function runCron(env) {
   const cfg = getConfig(env);
+  await ensureEmailColumns(env).catch((err) =>
+    console.error("ensureEmailColumns failed:", err.message || err));
   await ensureBotState(env);
   await ensureBotMessages(env).catch(() => {});
   const state = await getBotState(env);
@@ -1198,9 +1579,17 @@ export async function viewUrl(cfg, emailId, exp) {
   return `${cfg.backupWorkerUrl}/view/${Number(emailId)}?exp=${expires}&sig=${sig}`;
 }
 
-async function emailKeyboard(cfg, emailId) {
-  return [[{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, emailId) }],
-          [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]];
+export async function emailKeyboard(cfg, emailId, starred = false, hasAttachments = false) {
+  const rows = [
+    [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, emailId) }],
+    [{ text: starred ? "☆ حذف ستاره" : "⭐ ستاره‌دار کن",
+       callback_data: cbStar(emailId) }],
+  ];
+  if (hasAttachments) {
+    rows.push([{ text: "📎 دانلود پیوست‌ها", callback_data: cbAttachments(emailId) }]);
+  }
+  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
+  return rows;
 }
 
 function blockRemoteImages(htmlText) {
