@@ -114,11 +114,10 @@ class TestCallbacks(unittest.TestCase):
     def test_roundtrip(self):
         self.assertEqual(main.decode_callback(main.cb_domain(1)), ("domain", (1,)))
         self.assertEqual(main.decode_callback(main.cb_view(42)), ("view", (42,)))
-        rid = "a" * 32
-        self.assertEqual(main.decode_callback(main.cb_delete_ask(0, rid)),
-                         ("delete_ask", (0, rid)))
-        self.assertEqual(main.decode_callback(main.cb_delete_yes(2, rid)),
-                         ("delete_yes", (2, rid)))
+        self.assertEqual(main.decode_callback(main.cb_delete_ask("Shop@Crystalsa.IR")),
+                         ("delete_ask", ("shop@crystalsa.ir",)))
+        self.assertEqual(main.decode_callback(main.cb_delete_yes("a@b.ir")),
+                         ("delete_yes", ("a@b.ir",)))
         self.assertEqual(main.decode_callback("home"), ("home", ()))
         self.assertEqual(main.decode_callback(main.cb_address("Swift.Falcon42@Crystalsa.IR")),
                          ("address_inbox", ("swift.falcon42@crystalsa.ir", 1)))
@@ -130,8 +129,8 @@ class TestCallbacks(unittest.TestCase):
         self.assertEqual(main.decode_callback("noop"), ("noop", ()))
 
     def test_callback_size_limit(self):
-        rid = "f" * 32
-        for data in (main.cb_delete_ask(9, rid), main.cb_delete_yes(9, rid),
+        long_addr = "a" * 30 + "@crystalsa.indevs.in"
+        for data in (main.cb_delete_ask(long_addr), main.cb_delete_yes(long_addr),
                      main.cb_domain(9), main.cb_view(999999999)):
             self.assertTrue(main.callback_ok(data), data)
 

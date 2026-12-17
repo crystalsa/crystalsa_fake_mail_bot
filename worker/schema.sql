@@ -38,3 +38,11 @@ CREATE TABLE IF NOT EXISTS bot_messages (
 
 -- Existing databases: both bots add is_read/is_starred at runtime
 -- (PRAGMA table_info + ALTER TABLE), no manual migration needed.
+
+-- Valid addresses for catch-all routing: the Email Worker drops mail to
+-- addresses not listed here. Both bots CREATE TABLE IF NOT EXISTS at
+-- runtime and migrate existing tg-bot rules/recipients into it once.
+CREATE TABLE IF NOT EXISTS addresses (
+  address    TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL DEFAULT ''
+);

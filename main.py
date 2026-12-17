@@ -344,8 +344,8 @@ def human_size(n):
 
 def cb_domain(index):        return "d:%d" % int(index)
 def cb_view(email_id):       return "v:%d" % int(email_id)
-def cb_delete_ask(zi, rid):  return "x:%d:%s" % (int(zi), rid)
-def cb_delete_yes(zi, rid):  return "y:%d:%s" % (int(zi), rid)
+def cb_delete_ask(address):  return "x:%s" % str(address).strip().lower()
+def cb_delete_yes(address):  return "y:%s" % str(address).strip().lower()
 def cb_address(address):     return "a:%s" % str(address).strip().lower()
 def cb_address_page(page, address):
     return "p:%d:%s" % (int(page), str(address).strip().lower())
@@ -497,6 +497,10 @@ def decode_callback(data):
         if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP,
                     CB_SEARCH, CB_STARRED) and len(parts) == 1:
             return head, ()
+        if head == "lp" and len(parts) == 2 and int(parts[1]) >= 1:
+            return "list_page", (int(parts[1]),)
+        if head == "ip" and len(parts) == 2 and int(parts[1]) >= 1:
+            return "inbox_page", (int(parts[1]),)
         if head == "sp" and len(parts) == 2 and int(parts[1]) >= 1:
             return "starred_page", (int(parts[1]),)
         if head == "qp" and len(parts) == 2 and int(parts[1]) >= 1:
@@ -513,9 +517,9 @@ def decode_callback(data):
             return "domain", (int(parts[1]),)
         if head == "v" and len(parts) == 2:
             return "view", (int(parts[1]),)
-        if head in ("x", "y") and len(parts) == 3 and parts[2] \
-                and int(parts[1]) >= 0:
-            return ("delete_ask" if head == "x" else "delete_yes"), (int(parts[1]), parts[2])
+        if head in ("x", "y") and len(parts) == 2 and valid_address(parts[1]):
+            return ("delete_ask" if head == "x" else "delete_yes"), \
+                (parts[1].strip().lower(),)
         if head == "a" and len(parts) == 2 and valid_address(parts[1]):
             return "address_inbox", (parts[1].strip().lower(), 1)
         if head == "p" and len(parts) == 3 and valid_address(parts[2]):
@@ -865,6 +869,24 @@ def _clip(text, limit):
     text = str(text or "")
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
+ADDRESS_PAGE_SIZE = 10
+
+def page_nav_rows(page, total_pages, prefix):
+    """Disabled page indicator + prev/next, shared by address lists."""
+    rows = [[{"text": "%s از %s" % (fa_digits(page), fa_digits(total_pages)),
+              "disabled": {}}]]
+    nav = []
+    if page > 1:
+        nav.append({"text": "⬅️ صفحه قبل",
+                    "callback_data": "%s:%d" % (prefix, page - 1)})
+    if page < total_pages:
+        nav.append({"text": "صفحه بعد ➡️",
+                    "callback_data": "%s:%d" % (prefix, page + 1)})
+    if nav:
+        rows.append(nav)
+    return rows
+
+
 def email_list_label(row):
     subject = _clip(row.get("subject") or "(بدون موضوع)", 32)
     sender = _clip(row.get("sender") or "", 22)
@@ -932,6 +954,47 @@ class Bot:
                         "INTEGER NOT NULL DEFAULT 0" % col)
         except Exception as e:
             print("ensure_email_columns failed: %s" % e)
+
+    def ensure_addresses(self):
+        """Address registry (catch-all mode: unlimited addresses).
+
+        Cloudflare caps routing rules at 200 per domain, so addresses
+        live in D1 instead: catch-all sends every address to the email
+        Worker, which only accepts registered ones. First run imports
+        existing rule addresses + past recipients."""
+        self.cf.d1_query(
+            "CREATE TABLE IF NOT EXISTS addresses "
+            "(address TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '')")
+        rows = self.cf.d1_query("SELECT COUNT(*) AS c FROM addresses")
+        if rows and int(rows[0].get("c") or 0) > 0:
+            return
+        found = set()
+        try:
+            for _zi, _d, rule in self.collect_my_rules():
+                addr = rule_address(rule).strip().lower()
+                if valid_address(addr):
+                    found.add(addr)
+        except Exception as e:
+            print("address migration from rules failed: %s" % e)
+        try:
+            for r in self.cf.d1_query(
+                    "SELECT DISTINCT recipient FROM emails"):
+                addr = str(r.get("recipient") or "").strip().lower()
+                if valid_address(addr):
+                    found.add(addr)
+        except Exception:
+            pass
+        for addr in sorted(found):
+            self.cf.d1_query(
+                "INSERT OR IGNORE INTO addresses (address, created_at) "
+                "VALUES (?, ?)",
+                [addr, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+
+    def address_exists(self, address):
+        rows = self.cf.d1_query(
+            "SELECT 1 AS x FROM addresses WHERE lower(address) = lower(?)",
+            [address])
+        return bool(rows)
 
     # ----- pending input (search query / custom name), shared via D1
     # so it survives failover to the backup Worker and back. -----
@@ -1071,12 +1134,8 @@ class Bot:
                          "دوباره بفرست:", back_keyboard())
             return
         address = "%s@%s" % (name, domain)
-        try:
-            existing = [rule_address(r).lower()
-                        for r in self.cf.list_rules(zone_id)]
-        except Exception:
-            existing = []
-        if address in existing:
+        self.ensure_addresses()
+        if self.address_exists(address):
             self.set_pending("custom:%d" % domain_index)
             self.tg.send(chat_id,
                          "⚠️ آدرس <code>%s</code> قبلاً ساخته شده است.\n"
@@ -1089,20 +1148,22 @@ class Bot:
         if not (0 <= domain_index < len(self.cfg.domains)):
             self.tg.send(chat_id, "⚠️ دامنه نامعتبر است.", back_keyboard())
             return
-        domain, zone_id = self.cfg.domains[domain_index]
+        domain, _zone_id = self.cfg.domains[domain_index]
         last_error = None
         for _attempt in range(5):
             address = fixed_address or "%s@%s" % (random_local_part(), domain)
             try:
-                self.cf.create_rule(zone_id, address)
-            except ApiError as e:
+                self.ensure_addresses()
+                if self.address_exists(address):
+                    if fixed_address:
+                        raise ApiError("این آدرس قبلاً ساخته شده است")
+                    continue  # random name taken -> try another
+                self.cf.d1_query(
+                    "INSERT INTO addresses (address, created_at) VALUES (?, ?)",
+                    [address,
+                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+            except Exception as e:
                 last_error = e
-                msg = str(e).lower()
-                if fixed_address:
-                    break
-                if any(k in msg for k in ("exist", "duplicate", "already", "taken", "conflict")) \
-                        or e.status == 409:
-                    continue  # address taken -> retry with a new random name
                 break
             keyboard = [
                 [{"text": "📋 کپی ایمیل", "copy_text": {"text": address}}],
@@ -1117,7 +1178,7 @@ class Bot:
             return
         self.tg.send(chat_id,
                      "⚠️ ساخت ایمیل ناموفق بود.\n<code>%s</code>\n"
-                     "دسترسی توکن کلادفلر و فعال بودن Email Routing این دامنه را بررسی کن."
+                     "دسترسی توکن کلادفلر به دیتابیس را بررسی کن."
                      % html_escape(str(last_error or "خطای نامشخص")), back_keyboard())
 
     def collect_my_rules(self):
@@ -1129,47 +1190,52 @@ class Bot:
                     out.append((zi, domain, rule))
         return out
 
-    def show_my_emails(self, chat_id, message_id):
+    def show_my_emails(self, chat_id, message_id, page=1):
         try:
-            items = self.collect_my_rules()
-        except ApiError as e:
+            self.ensure_addresses()
+            count_rows = self.cf.d1_query(
+                "SELECT COUNT(*) AS c FROM addresses")
+            total = int(count_rows[0].get("c") or 0) if count_rows else 0
+            page, total_pages, offset = paginate(total, page, ADDRESS_PAGE_SIZE)
+            items = self.cf.d1_query(
+                "SELECT address FROM addresses ORDER BY address "
+                "LIMIT ? OFFSET ?", [ADDRESS_PAGE_SIZE, offset])
+        except Exception as e:
             self.tg.edit(chat_id, message_id,
                          "⚠️ گرفتن فهرست ایمیل‌ها ناموفق بود:\n<code>%s</code>"
                          % html_escape(str(e)), back_keyboard())
             return
-        if not items:
+        if not total:
             self.tg.edit(chat_id, message_id,
                          "هنوز ایمیلی نساخته‌ای.\nاز «📧 ساخت ایمیل جدید» شروع کن.",
                          back_keyboard())
             return
         rows = []
-        for zi, _domain, rule in items[:50]:
-            data = cb_delete_ask(zi, str(rule["id"]))
+        for item in items:
+            address = str(item.get("address") or "")
+            data = cb_delete_ask(address)
             if callback_ok(data):
-                rows.append([{"text": "🗑️ " + rule_address(rule), "callback_data": data}])
+                rows.append([{"text": "🗑️ " + address, "callback_data": data}])
+        rows.extend(page_nav_rows(page, total_pages, "lp"))
         rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
         self.tg.edit(chat_id, message_id,
-                     "ایمیل‌های تو (%d):\nبرای حذف، روی هرکدام بزن:" % len(items), rows)
+                     "ایمیل‌های تو (%s آدرس):\nبرای حذف، روی هرکدام بزن:"
+                     % fa_digits(total), rows)
 
-    def ask_delete(self, chat_id, message_id, zone_index, rule_id):
-        address = ""
-        try:
-            domain, zone_id = self.cfg.domains[zone_index]
-            for rule in self.cf.list_rules(zone_id):
-                if str(rule.get("id")) == rule_id:
-                    address = rule_address(rule)
-                    break
-        except Exception:
-            pass
-        label = ("<code>%s</code>" % html_escape(address)) if address else "این ایمیل"
-        rows = [[{"text": "✅ بله، حذف شود", "callback_data": cb_delete_yes(zone_index, rule_id)},
+    def ask_delete(self, chat_id, message_id, address):
+        rows = [[{"text": "✅ بله، حذف شود", "callback_data": cb_delete_yes(address)},
                  {"text": "❌ نه", "callback_data": CB_LIST}]]
-        self.tg.edit(chat_id, message_id, "%s حذف شود؟" % label, rows)
+        self.tg.edit(chat_id, message_id,
+                     "<code>%s</code> حذف شود؟\n"
+                     "ایمیل‌های قبلی این آدرس در صندوق می‌مانند، ولی ایمیل "
+                     "جدیدی به آن نمی‌رسد." % html_escape(address), rows)
 
-    def do_delete(self, chat_id, message_id, zone_index, rule_id):
+    def do_delete(self, chat_id, message_id, address):
         try:
-            _domain, zone_id = self.cfg.domains[zone_index]
-            self.cf.delete_rule(zone_id, rule_id)
+            self.ensure_addresses()
+            self.cf.d1_query(
+                "DELETE FROM addresses WHERE lower(address) = lower(?)",
+                [address])
             self.tg.edit(chat_id, message_id, "✅ ایمیل حذف شد.", back_keyboard())
         except Exception as e:
             self.tg.edit(chat_id, message_id,
@@ -1177,13 +1243,14 @@ class Bot:
                          back_keyboard())
 
     # ----- inbox -----
-    def show_inbox(self, chat_id, message_id):
+    def show_inbox(self, chat_id, message_id, page=1):
         """First level: one button per address, so mail is not mixed."""
         warnings = []
         rule_addresses = []
         try:
-            rule_addresses = [rule_address(rule)
-                              for _zi, _domain, rule in self.collect_my_rules()]
+            self.ensure_addresses()
+            rule_addresses = [str(r.get("address") or "") for r in
+                              self.cf.d1_query("SELECT address FROM addresses")]
         except Exception as e:
             warnings.append("⚠️ گرفتن فهرست آدرس‌های ساخته‌شده ناموفق بود: %s" % e)
         recipient_rows = []
@@ -1195,22 +1262,26 @@ class Bot:
         except Exception as e:
             warnings.append("⚠️ خواندن ایمیل‌های دریافتی ناموفق بود: %s" % e)
         entries = merge_inbox_addresses(rule_addresses, recipient_rows)
+        page, total_pages, offset = paginate(len(entries), page,
+                                             ADDRESS_PAGE_SIZE)
         rows = []
-        for entry in entries:
+        for entry in entries[offset:offset + ADDRESS_PAGE_SIZE]:
             data = cb_address(entry["address"])
             if callback_ok(data):
                 label = "📬 %s (%d)" % (entry["address"], entry["count"])
                 if entry.get("unread"):
                     label += " 🔵%d" % entry["unread"]
                 rows.append([{"text": label, "callback_data": data}])
-            if len(rows) >= 50:
-                break
+        if entries:
+            rows.extend(page_nav_rows(page, total_pages, "ip"))
         rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
         if not entries:
             text = ("📥 صندوق ورودی\nهنوز آدرسی نداری؛ اول از "
                     "«📧 ساخت ایمیل جدید» یک آدرس بساز.")
         else:
-            text = "📥 صندوق ورودی\nیک آدرس را انتخاب کن تا ایمیل‌هایش را ببینی:"
+            text = ("📥 صندوق ورودی (%s آدرس)\n"
+                    "یک آدرس را انتخاب کن تا ایمیل‌هایش را ببینی:"
+                    % fa_digits(len(entries)))
         if warnings:
             text += "\n\n" + "\n".join(html_escape(w) for w in warnings)
         self.tg.edit(chat_id, message_id, text, rows)
@@ -1671,10 +1742,14 @@ class Bot:
             self.send_attachments(chat_id, args[0])
         elif action == CB_LIST:
             self.show_my_emails(chat_id, message_id)
+        elif action == "list_page":
+            self.show_my_emails(chat_id, message_id, args[0])
+        elif action == "inbox_page":
+            self.show_inbox(chat_id, message_id, args[0])
         elif action == "delete_ask":
-            self.ask_delete(chat_id, message_id, args[0], args[1])
+            self.ask_delete(chat_id, message_id, args[0])
         elif action == "delete_yes":
-            self.do_delete(chat_id, message_id, args[0], args[1])
+            self.do_delete(chat_id, message_id, args[0])
         elif action == CB_INBOX:
             self.show_inbox(chat_id, message_id)
         elif action == "address_inbox":
@@ -1723,6 +1798,7 @@ class Bot:
             self.ensure_bot_state_table()
             self.ensure_bot_messages_table()
             self.ensure_email_columns()
+            self.ensure_addresses()
             self.reclaim_primary("startup")
         except Exception as e:
             print("failover startup setup failed (will retry in loops): %s" % e)

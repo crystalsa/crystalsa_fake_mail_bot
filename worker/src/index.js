@@ -37,6 +37,27 @@ export default {
     const subject = message.headers.get("subject") || "";
     const messageId = message.headers.get("message-id") || "";
 
+    // Catch-all routing sends every address on the domain here; only
+    // addresses the owner created (D1 `addresses`) are kept. Unknown
+    // recipients are dropped silently (no store, no forward) so spam to
+    // never-created addresses does not land anywhere. If the table does
+    // not exist yet or D1 errors, fall through to the old behaviour so
+    // real mail is never lost during setup/migration.
+    try {
+      const row = await env.DB.prepare(
+        "SELECT 1 AS x FROM addresses WHERE lower(address) = lower(?)"
+      ).bind(recipient).first();
+      if (!row) {
+        const table = await env.DB.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'addresses'"
+        ).first();
+        if (table) return; // known table, unknown address -> drop
+      }
+    } catch (err) {
+      console.error("addresses check failed (keeping mail):",
+        err && err.message ? err.message : String(err));
+    }
+
     // 1) Store in D1 (independent of forwarding).
     let storeError = null;
     try {

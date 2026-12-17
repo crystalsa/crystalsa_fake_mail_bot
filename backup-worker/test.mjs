@@ -17,9 +17,10 @@ test("callback decode matches main.py format", () => {
   assert.deepEqual(decodeCallback("create"), { action: "create", args: [] });
   assert.deepEqual(decodeCallback("d:1"), { action: "domain", args: [1] });
   assert.deepEqual(decodeCallback("v:42"), { action: "view", args: [42] });
-  const rid = "a".repeat(32);
-  assert.deepEqual(decodeCallback(`x:0:${rid}`), { action: "delete_ask", args: [0, rid] });
-  assert.deepEqual(decodeCallback(`y:2:${rid}`), { action: "delete_yes", args: [2, rid] });
+  assert.deepEqual(decodeCallback("x:shop@crystalsa.ir"),
+    { action: "delete_ask", args: ["shop@crystalsa.ir"] });
+  assert.deepEqual(decodeCallback("y:Shop@Crystalsa.IR"),
+    { action: "delete_yes", args: ["shop@crystalsa.ir"] });
   assert.deepEqual(decodeCallback(cbAddress("Swift.Falcon42@Crystalsa.IR")),
     { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir", 1] });
   assert.deepEqual(decodeCallback(cbAddressPage(3, "Swift.Falcon42@Crystalsa.IR")),
@@ -33,6 +34,8 @@ test("callback decode matches main.py format", () => {
   assert.deepEqual(decodeCallback("att:9"), { action: "attachments", args: [9] });
   assert.deepEqual(decodeCallback("cr:1"), { action: "create_random", args: [1] });
   assert.deepEqual(decodeCallback("cn:0"), { action: "create_custom", args: [0] });
+  assert.deepEqual(decodeCallback("lp:2"), { action: "list_page", args: [2] });
+  assert.deepEqual(decodeCallback("ip:3"), { action: "inbox_page", args: [3] });
   assert.deepEqual(decodeCallback("noop"), { action: "noop", args: [] });
   for (const bad of ["", "zzz", "d:x", "v:", "x:1", null,
                      "a:not-an-address", "a:has space@x.ir", "a:'quote@x.ir",
@@ -40,6 +43,7 @@ test("callback decode matches main.py format", () => {
                      "p:0:a@x.ir", "p:-1:a@x.ir", "p:x:a@x.ir",
                      "p:2:not-an-address", "p:2", "del:x", "del:",
                      "sp:0", "qp:x", "star:", "att:-1", "cr:", "cn:x",
+                     "lp:0", "ip:-1", "lp:x", "ip:",
                      "search:1", "starred:2"]) {
     assert.equal(decodeCallback(bad).action, "unknown");
   }

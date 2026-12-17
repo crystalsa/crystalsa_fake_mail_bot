@@ -253,8 +253,8 @@ export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox"
   CANCEL: "cancel", NOOP: "noop", SEARCH: "search", STARRED: "starred" };
 export const cbDomain = (i) => `d:${Number(i)}`;
 export const cbView = (id) => `v:${Number(id)}`;
-export const cbDeleteAsk = (zi, rid) => `x:${Number(zi)}:${rid}`;
-export const cbDeleteYes = (zi, rid) => `y:${Number(zi)}:${rid}`;
+export const cbDeleteAsk = (address) => `x:${String(address).trim().toLowerCase()}`;
+export const cbDeleteYes = (address) => `y:${String(address).trim().toLowerCase()}`;
 export const cbAddress = (address) => `a:${String(address).trim().toLowerCase()}`;
 export const cbAddressPage = (page, address) =>
   `p:${Number(page)}:${String(address).trim().toLowerCase()}`;
@@ -265,8 +265,11 @@ export const cbStar = (id) => `star:${Number(id)}`;
 export const cbAttachments = (id) => `att:${Number(id)}`;
 export const cbStarredPage = (page) => `sp:${Number(page)}`;
 export const cbSearchPage = (page) => `qp:${Number(page)}`;
+export const cbListPage = (page) => `lp:${Number(page)}`;
+export const cbInboxPage = (page) => `ip:${Number(page)}`;
 
 export const INBOX_PAGE_SIZE = 5;
+export const ADDRESS_PAGE_SIZE = 10;
 
 export function faDigits(value) {
   return String(value).replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
@@ -366,8 +369,9 @@ export function decodeCallback(data) {
     if (head === "v" && parts.length === 2 && /^\d+$/.test(parts[1])) {
       return { action: "view", args: [Number(parts[1])] };
     }
-    if ((head === "x" || head === "y") && parts.length === 3 && parts[2] && /^\d+$/.test(parts[1])) {
-      return { action: head === "x" ? "delete_ask" : "delete_yes", args: [Number(parts[1]), parts[2]] };
+    if ((head === "x" || head === "y") && parts.length === 2 && validAddress(parts[1])) {
+      return { action: head === "x" ? "delete_ask" : "delete_yes",
+               args: [parts[1].trim().toLowerCase()] };
     }
     if (head === "a" && parts.length === 2 && validAddress(parts[1])) {
       return { action: "address_inbox", args: [parts[1].trim().toLowerCase(), 1] };
@@ -382,6 +386,11 @@ export function decodeCallback(data) {
     if ((head === "sp" || head === "qp") && parts.length === 2 &&
         /^\d+$/.test(parts[1]) && Number(parts[1]) >= 1) {
       return { action: head === "sp" ? "starred_page" : "search_page",
+               args: [Number(parts[1])] };
+    }
+    if ((head === "lp" || head === "ip") && parts.length === 2 &&
+        /^\d+$/.test(parts[1]) && Number(parts[1]) >= 1) {
+      return { action: head === "lp" ? "list_page" : "inbox_page",
                args: [Number(parts[1])] };
     }
     if (head === "star" && parts.length === 2 && /^\d+$/.test(parts[1])) {
@@ -690,19 +699,6 @@ async function listRules(cfg, zoneId) {
   }
 }
 
-function createRule(cfg, zoneId, address) {
-  return cfCall(cfg, `/zones/${zoneId}/email/routing/rules`, "POST", {
-    name: "tg-bot:" + address,
-    enabled: true,
-    matchers: [{ type: "literal", field: "to", value: address }],
-    actions: [{ type: "worker", value: [cfg.workerName] }],
-  });
-}
-
-function deleteRule(cfg, zoneId, ruleId) {
-  return cfCall(cfg, `/zones/${zoneId}/email/routing/rules/${ruleId}`, "DELETE");
-}
-
 export function ruleAddress(rule) {
   for (const m of rule.matchers || []) {
     if (m.field === "to" && m.value) return String(m.value);
@@ -756,6 +752,64 @@ export function ensureEmailColumns(env) {
     })().catch((err) => { emailColumnsReady = null; throw err; });
   }
   return emailColumnsReady;
+}
+
+// Catch-all architecture: valid addresses live in D1 `addresses`, not in
+// per-address Email Routing rules (Cloudflare caps rules per zone).
+// One-time migration from existing tg-bot rules + known recipients.
+let addressesReady = null;
+export function ensureAddresses(env, cfg) {
+  if (!addressesReady) {
+    addressesReady = (async () => {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS addresses " +
+        "(address TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '')"
+      ).run();
+      const row = await env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM addresses").first();
+      if (Number(row?.c || 0) > 0) return;
+      const found = new Set();
+      try {
+        for (const { rule } of await collectMyRules(cfg)) {
+          const address = ruleAddress(rule).trim().toLowerCase();
+          if (validAddress(address)) found.add(address);
+        }
+      } catch (err) {
+        console.error("addresses migration (rules) failed:", err.message || err);
+      }
+      try {
+        const { results } = await env.DB.prepare(
+          "SELECT DISTINCT lower(recipient) AS r FROM emails").all();
+        for (const r of results || []) {
+          if (validAddress(r.r)) found.add(String(r.r).trim().toLowerCase());
+        }
+      } catch (err) {
+        console.error("addresses migration (recipients) failed:", err.message || err);
+      }
+      const now = new Date().toISOString();
+      const list = [...found];
+      for (let i = 0; i < list.length; i += 50) {
+        await env.DB.batch(list.slice(i, i + 50).map((address) =>
+          env.DB.prepare(
+            "INSERT OR IGNORE INTO addresses (address, created_at) VALUES (?, ?)")
+            .bind(address, now)));
+      }
+    })().catch((err) => { addressesReady = null; throw err; });
+  }
+  return addressesReady;
+}
+
+async function addressExists(env, address) {
+  const row = await env.DB.prepare(
+    "SELECT 1 AS x FROM addresses WHERE lower(address) = lower(?)")
+    .bind(address).first();
+  return !!row;
+}
+
+async function insertAddress(env, address) {
+  await env.DB.prepare(
+    "INSERT INTO addresses (address, created_at) VALUES (?, ?)")
+    .bind(address, new Date().toISOString()).run();
 }
 
 async function getStateValue(env, key) {
@@ -882,7 +936,7 @@ async function handleCustomName(env, cfg, chatId, domainIndex, rawName) {
     await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
     return;
   }
-  const [domain, zoneId] = cfg.domains[domainIndex];
+  const [domain] = cfg.domains[domainIndex];
   const name = String(rawName ?? "").trim().toLowerCase();
   if (!validLocalPart(name)) {
     await setPending(env, `custom:${domainIndex}`);
@@ -893,51 +947,47 @@ async function handleCustomName(env, cfg, chatId, domainIndex, rawName) {
   }
   const address = `${name}@${domain}`;
   try {
-    const rules = await listRules(cfg, zoneId);
-    if (rules.some((r) => ruleAddress(r).trim().toLowerCase() === address)) {
+    await ensureAddresses(env, cfg);
+    if (await addressExists(env, address)) {
       await setPending(env, `custom:${domainIndex}`);
       await tgSend(cfg, chatId,
         `⚠️ این آدرس قبلاً ساخته شده است: <code>${htmlEscape(address)}</code>\n` +
         "یک اسم دیگر بفرست:", backKeyboard());
       return;
     }
-    await createRule(cfg, zoneId, address);
+    await insertAddress(env, address);
   } catch (err) {
     await tgSend(cfg, chatId,
-      `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(err.message || "خطای نامشخص"))}</code>\n` +
-      "دسترسی توکن کلادفلر و فعال بودن Email Routing این دامنه را بررسی کن.",
+      `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(err.message || "خطای نامشخص"))}</code>`,
       backKeyboard());
     return;
   }
   await sendCreatedMessage(cfg, chatId, address);
 }
 
-async function createEmail(cfg, chatId, domainIndex) {
+async function createEmail(env, cfg, chatId, domainIndex) {
   if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
     await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
     return;
   }
-  const [domain, zoneId] = cfg.domains[domainIndex];
+  const [domain] = cfg.domains[domainIndex];
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt++) {
     const address = `${randomLocalPart()}@${domain}`;
     try {
-      await createRule(cfg, zoneId, address);
+      await ensureAddresses(env, cfg);
+      if (await addressExists(env, address)) continue; // taken -> new name
+      await insertAddress(env, address);
     } catch (err) {
       lastError = err;
-      const msg = String(err.message || err).toLowerCase();
-      if (err.status === 409 ||
-          ["exist", "duplicate", "already", "taken", "conflict"].some((k) => msg.includes(k))) {
-        continue; // address taken -> retry with a new random name
-      }
+      if (String(err.message || err).toLowerCase().includes("unique")) continue;
       break;
     }
     await sendCreatedMessage(cfg, chatId, address);
     return;
   }
   await tgSend(cfg, chatId,
-    `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(lastError?.message || "خطای نامشخص"))}</code>\n` +
-    "دسترسی توکن کلادفلر و فعال بودن Email Routing این دامنه را بررسی کن.",
+    `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(lastError?.message || "خطای نامشخص"))}</code>`,
     backKeyboard());
 }
 
@@ -952,51 +1002,68 @@ async function collectMyRules(cfg) {
   return out;
 }
 
-async function showMyEmails(cfg, chatId, messageId) {
-  let items;
+/** Disabled «۳ از ۱۰» indicator + prev/next rows (nav only when needed). */
+function pageNavRows(page, totalPages, navCallback) {
+  const rows = [[{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, disabled: {} }]];
+  const nav = [];
+  if (page > 1) nav.push({ text: "⬅️ صفحه قبل", callback_data: navCallback(page - 1) });
+  if (page < totalPages) nav.push({ text: "صفحه بعد ➡️", callback_data: navCallback(page + 1) });
+  if (nav.length) rows.push(nav);
+  return rows;
+}
+
+async function showMyEmails(env, cfg, chatId, messageId, page = 1) {
+  let total = 0;
+  let rowsDb = [];
   try {
-    items = await collectMyRules(cfg);
+    await ensureAddresses(env, cfg);
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM addresses").first();
+    total = Number(countRow?.c || 0);
+    const pg0 = paginate(total, page, ADDRESS_PAGE_SIZE);
+    const { results } = await env.DB.prepare(
+      "SELECT address FROM addresses ORDER BY address LIMIT ? OFFSET ?")
+      .bind(ADDRESS_PAGE_SIZE, pg0.offset).all();
+    rowsDb = results || [];
+    page = pg0.page;
+    var totalPages = pg0.totalPages;
   } catch (err) {
     await tgEdit(cfg, chatId, messageId,
       `⚠️ گرفتن فهرست ایمیل‌ها ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
       backKeyboard());
     return;
   }
-  if (!items.length) {
+  if (!total) {
     await tgEdit(cfg, chatId, messageId,
       "هنوز ایمیلی نساخته‌ای.\nاز «📧 ساخت ایمیل جدید» شروع کن.", backKeyboard());
     return;
   }
   const rows = [];
-  for (const { zi, rule } of items.slice(0, 50)) {
-    const data = cbDeleteAsk(zi, String(rule.id));
-    if (callbackOk(data)) rows.push([{ text: "🗑️ " + ruleAddress(rule), callback_data: data }]);
+  for (const r of rowsDb) {
+    const data = cbDeleteAsk(r.address);
+    if (callbackOk(data)) rows.push([{ text: "🗑️ " + r.address, callback_data: data }]);
   }
+  rows.push(...pageNavRows(page, totalPages, cbListPage));
   rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
   await tgEdit(cfg, chatId, messageId,
-    `ایمیل‌های تو (${items.length}):\nبرای حذف، روی هرکدام بزن:`, rows);
+    `ایمیل‌های تو (${faDigits(total)} آدرس):\nبرای حذف، روی هرکدام بزن:`, rows);
 }
 
-async function askDelete(cfg, chatId, messageId, zoneIndex, ruleId) {
-  let address = "";
-  try {
-    const [, zoneId] = cfg.domains[zoneIndex];
-    for (const rule of await listRules(cfg, zoneId)) {
-      if (String(rule.id) === ruleId) { address = ruleAddress(rule); break; }
-    }
-  } catch (_) { /* label stays generic */ }
-  const label = address ? `<code>${htmlEscape(address)}</code>` : "این ایمیل";
+async function askDelete(cfg, chatId, messageId, address) {
   const rows = [[
-    { text: "✅ بله، حذف شود", callback_data: cbDeleteYes(zoneIndex, ruleId) },
+    { text: "✅ بله، حذف شود", callback_data: cbDeleteYes(address) },
     { text: "❌ نه", callback_data: CB.LIST },
   ]];
-  await tgEdit(cfg, chatId, messageId, `${label} حذف شود؟`, rows);
+  await tgEdit(cfg, chatId, messageId,
+    `<code>${htmlEscape(address)}</code> حذف شود؟\n` +
+    "ایمیل‌های قبلی این آدرس در صندوق می‌مانند.", rows);
 }
 
-async function doDelete(cfg, chatId, messageId, zoneIndex, ruleId) {
+async function doDelete(env, cfg, chatId, messageId, address) {
   try {
-    const [, zoneId] = cfg.domains[zoneIndex];
-    await deleteRule(cfg, zoneId, ruleId);
+    await ensureAddresses(env, cfg);
+    await env.DB.prepare("DELETE FROM addresses WHERE lower(address) = lower(?)")
+      .bind(address).run();
     await tgEdit(cfg, chatId, messageId, "✅ ایمیل حذف شد.", backKeyboard());
   } catch (err) {
     await tgEdit(cfg, chatId, messageId,
@@ -1004,12 +1071,15 @@ async function doDelete(cfg, chatId, messageId, zoneIndex, ruleId) {
   }
 }
 
-async function showInbox(env, cfg, chatId, messageId) {
+async function showInbox(env, cfg, chatId, messageId, page = 1) {
   // First level: one button per address, so mail is not mixed together.
   const warnings = [];
   let ruleAddresses = [];
   try {
-    ruleAddresses = (await collectMyRules(cfg)).map(({ rule }) => ruleAddress(rule));
+    await ensureAddresses(env, cfg);
+    const { results } = await env.DB.prepare(
+      "SELECT address FROM addresses").all();
+    ruleAddresses = (results || []).map((r) => r.address);
   } catch (err) {
     warnings.push(`⚠️ گرفتن فهرست آدرس‌های ساخته‌شده ناموفق بود: ${err.message || err}`);
   }
@@ -1023,20 +1093,19 @@ async function showInbox(env, cfg, chatId, messageId) {
   } catch (err) {
     warnings.push(`⚠️ خواندن ایمیل‌های دریافتی ناموفق بود: ${err.message || err}`);
   }
-  const entries = mergeInboxAddresses(ruleAddresses, recipientRows);
+  const entries = mergeInboxAddresses(ruleAddresses, recipientRows)
+    .filter((entry) => callbackOk(cbAddress(entry.address)));
+  const pg = paginate(entries.length, page, ADDRESS_PAGE_SIZE);
   const rows = [];
-  for (const entry of entries) {
-    const data = cbAddress(entry.address);
-    if (callbackOk(data)) {
-      const label = `📬 ${entry.address} (${entry.count})` +
-        (entry.unread > 0 ? ` 🔵${entry.unread}` : "");
-      rows.push([{ text: label, callback_data: data }]);
-    }
-    if (rows.length >= 50) break;
+  for (const entry of entries.slice(pg.offset, pg.offset + ADDRESS_PAGE_SIZE)) {
+    const label = `📬 ${entry.address} (${entry.count})` +
+      (entry.unread > 0 ? ` 🔵${entry.unread}` : "");
+    rows.push([{ text: label, callback_data: cbAddress(entry.address) }]);
   }
+  if (entries.length) rows.push(...pageNavRows(pg.page, pg.totalPages, cbInboxPage));
   rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
   let text = entries.length
-    ? "📥 صندوق ورودی\nیک آدرس را انتخاب کن تا ایمیل‌هایش را ببینی:"
+    ? `📥 صندوق ورودی (${faDigits(entries.length)} آدرس)\nیک آدرس را انتخاب کن تا ایمیل‌هایش را ببینی:`
     : "📥 صندوق ورودی\nهنوز آدرسی نداری؛ اول از «📧 ساخت ایمیل جدید» یک آدرس بساز.";
   if (warnings.length) text += "\n\n" + warnings.map(htmlEscape).join("\n");
   await tgEdit(cfg, chatId, messageId, text, rows);
@@ -1443,6 +1512,8 @@ async function deleteEmail(env, cfg, chatId, messageId, emailId) {
 async function handleUpdate(env, cfg, update) {
   await ensureEmailColumns(env).catch((err) =>
     console.error("ensureEmailColumns failed:", err.message || err));
+  await ensureAddresses(env, cfg).catch((err) =>
+    console.error("ensureAddresses failed:", err.message || err));
   if (update.message) {
     const msg = update.message;
     if (Number(msg.from?.id || 0) !== cfg.ownerId) return; // owner only
@@ -1503,7 +1574,7 @@ async function handleUpdate(env, cfg, update) {
       }
       else if (action === CB.CREATE) await showDomains(cfg, chatId, messageId);
       else if (action === "domain") await showDomainChoice(cfg, chatId, messageId, args[0]);
-      else if (action === "create_random") await createEmail(cfg, chatId, args[0]);
+      else if (action === "create_random") await createEmail(env, cfg, chatId, args[0]);
       else if (action === "create_custom") await promptCustomName(env, cfg, chatId, messageId, args[0]);
       else if (action === CB.SEARCH) await promptSearch(env, cfg, chatId, messageId);
       else if (action === "search_page") await showSearchResults(env, cfg, chatId, messageId, args[0]);
@@ -1511,10 +1582,12 @@ async function handleUpdate(env, cfg, update) {
       else if (action === "starred_page") await showStarred(env, cfg, chatId, messageId, args[0]);
       else if (action === "toggle_star") await toggleStar(env, cfg, chatId, args[0]);
       else if (action === "attachments") await sendAttachments(env, cfg, chatId, args[0]);
-      else if (action === CB.LIST) await showMyEmails(cfg, chatId, messageId);
-      else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0], args[1]);
-      else if (action === "delete_yes") await doDelete(cfg, chatId, messageId, args[0], args[1]);
+      else if (action === CB.LIST) await showMyEmails(env, cfg, chatId, messageId);
+      else if (action === "list_page") await showMyEmails(env, cfg, chatId, messageId, args[0]);
+      else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0]);
+      else if (action === "delete_yes") await doDelete(env, cfg, chatId, messageId, args[0]);
       else if (action === CB.INBOX) await showInbox(env, cfg, chatId, messageId);
+      else if (action === "inbox_page") await showInbox(env, cfg, chatId, messageId, args[0]);
       else if (action === "address_inbox") await showAddressInbox(env, cfg, chatId, messageId, args[0], args[1]);
       else if (action === "view") await showEmail(env, cfg, chatId, args[0]);
       else if (action === "delete_email") await deleteEmail(env, cfg, chatId, messageId, args[0]);
@@ -1563,6 +1636,8 @@ async function runCron(env) {
   const cfg = getConfig(env);
   await ensureEmailColumns(env).catch((err) =>
     console.error("ensureEmailColumns failed:", err.message || err));
+  await ensureAddresses(env, cfg).catch((err) =>
+    console.error("ensureAddresses failed:", err.message || err));
   await ensureBotState(env);
   await ensureBotMessages(env).catch(() => {});
   const state = await getBotState(env);
