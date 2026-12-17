@@ -979,7 +979,7 @@ async function showEmail(env, cfg, chatId, emailId) {
   const rich = formatEmailRich(row);
   if (rich) {
     try {
-      const sent = await tgSendRich(cfg, chatId, rich, backKeyboard());
+      const sent = await tgSendRich(cfg, chatId, rich, await emailKeyboard(cfg, emailId));
       await recordBotMessage(env, chatId, sent, emailId);
       return;
     } catch (_) { /* fall back to the classic chunked message below */ }
@@ -987,7 +987,7 @@ async function showEmail(env, cfg, chatId, emailId) {
   const chunks = chunkText(formatEmail(row));
   for (let i = 0; i < chunks.length; i++) {
     const sent = await tgSend(cfg, chatId, chunks[i],
-      i === chunks.length - 1 ? backKeyboard() : undefined);
+      i === chunks.length - 1 ? await emailKeyboard(cfg, emailId) : undefined);
     await recordBotMessage(env, chatId, sent, emailId);
   }
 }
@@ -999,7 +999,8 @@ async function notifyNewEmail(env, cfg, row) {
     `از: <code>${htmlEscape(row.sender || parsed.sender)}</code>\n` +
     `به: <code>${htmlEscape(row.recipient || parsed.recipient)}</code>\n` +
     `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(parsed.preview)}`;
-  const keyboard = [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }]];
+  const keyboard = [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }],
+    [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, row.id) }]];
   const recipient = String(row.recipient || parsed.recipient || "").trim();
   if (validAddress(recipient) && callbackOk(cbAddress(recipient))) {
     keyboard.push([{ text: "📥 صندوق این آدرس", callback_data: cbAddress(recipient) }]);
@@ -1173,6 +1174,191 @@ async function runCron(env) {
 
 // ------------------------------------------------------------------- entry
 
+// ------------------------------------------------------- browser view
+// GET /view/<id>?exp=<unix>&sig=<hmac> renders the email as a web page.
+// The signature is HMAC-SHA256 with the bot token as key (both the primary
+// and this Worker have it; the token itself never appears in the URL) and
+// expires after 30 days. The email HTML runs in a sandboxed iframe with no
+// scripts; remote images are blocked until the reader taps "show images".
+
+export const VIEW_LINK_TTL = 30 * 86400;
+
+async function viewSignature(botToken, emailId, exp) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(botToken),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign(
+    "HMAC", key, new TextEncoder().encode(`view:${Number(emailId)}:${Number(exp)}`));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function viewUrl(cfg, emailId, exp) {
+  const expires = Number(exp ?? (Math.floor(Date.now() / 1000) + VIEW_LINK_TTL));
+  const sig = await viewSignature(cfg.botToken, emailId, expires);
+  return `${cfg.backupWorkerUrl}/view/${Number(emailId)}?exp=${expires}&sig=${sig}`;
+}
+
+async function emailKeyboard(cfg, emailId) {
+  return [[{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, emailId) }],
+          [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]];
+}
+
+function blockRemoteImages(htmlText) {
+  return String(htmlText).replace(
+    /<img\b([^>]*?)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (whole, before, dq, sq, bare) => {
+      const src = dq ?? sq ?? bare ?? "";
+      if (/^(data:|cid:)/i.test(src)) return whole;
+      return `<img${before} data-blocked-src="${htmlEscape(src).replace(/"/g, "&quot;")}"`;
+    });
+}
+
+function srcdocDocument(bodyHtml) {
+  return "<!doctype html><html><head><meta charset=\"utf-8\">" +
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+    "<base target=\"_blank\">" +
+    "<style>body{margin:0;padding:20px;font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;" +
+    "font-size:16px;line-height:1.7;color:#1a1a2e;background:#fff;word-break:break-word}" +
+    "img{max-width:100%;height:auto}table{max-width:100%}a{color:#2563eb}</style>" +
+    `</head><body>${bodyHtml}</body></html>`;
+}
+
+export function renderViewPage(row) {
+  const parsed = parseEmail(row.raw_text || "");
+  const subject = parsed.subject || row.subject || "(بدون موضوع)";
+  const sender = parsed.sender || row.sender || "";
+  const recipient = parsed.recipient || row.recipient || "";
+  const faLine = faDatetimeLine(row.received_at);
+  const bodyHtml = parsed.html
+    ? parsed.html
+    : `<pre style="white-space:pre-wrap;font-family:inherit">${htmlEscape(
+        parsed.text || "(متن قابل خواندنی در این ایمیل پیدا نشد)")}</pre>`;
+  const blocked = srcdocDocument(blockRemoteImages(bodyHtml));
+  const original = srcdocDocument(bodyHtml);
+  const hasRemoteImages = blocked !== original;
+  const attachments = parsed.attachments.length
+    ? `<div class="attachments"><h3>📎 پیوست‌ها</h3><ul>${parsed.attachments.map((a) =>
+        `<li>${htmlEscape(a.name)} <span>(${humanSize(a.size)}, ${htmlEscape(a.contentType)})</span></li>`).join("")}</ul>` +
+      "<p>پیوست‌ها اینجا دانلود نمی‌شوند؛ نسخه کامل در جیمیلِ فورواردشده است.</p></div>"
+    : "";
+  const json = (v) => JSON.stringify(v).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>${htmlEscape(subject)}</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
+    background:linear-gradient(135deg,#0f0c29,#302b63 55%,#24243e);color:#f5f5fa;padding:20px 14px 40px}
+  .wrap{max-width:860px;margin:0 auto}
+  .card{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:20px;
+    backdrop-filter:blur(14px);box-shadow:0 24px 60px rgba(0,0,0,.45);overflow:hidden}
+  .head{padding:26px 28px 18px;border-bottom:1px solid rgba(255,255,255,.12)}
+  .badge{display:inline-block;background:linear-gradient(90deg,#667eea,#764ba2);color:#fff;
+    font-size:12px;padding:4px 12px;border-radius:999px;margin-bottom:12px}
+  h1{margin:0 0 16px;font-size:clamp(20px,4vw,28px);line-height:1.5}
+  .meta{display:grid;gap:8px;font-size:14px;color:#cfcfe8}
+  .meta b{color:#fff;font-weight:600}
+  .meta code{background:rgba(255,255,255,.1);padding:2px 8px;border-radius:8px;direction:ltr;display:inline-block}
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;padding:14px 28px;border-bottom:1px solid rgba(255,255,255,.12)}
+  button{cursor:pointer;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);
+    color:#fff;padding:9px 18px;border-radius:999px;font-size:14px;font-family:inherit;transition:.2s}
+  button:hover{background:rgba(255,255,255,.22)}
+  button.primary{background:linear-gradient(90deg,#667eea,#764ba2);border:none}
+  iframe{display:block;width:100%;height:70vh;border:0;background:#fff}
+  .attachments{padding:18px 28px;border-top:1px solid rgba(255,255,255,.12);font-size:14px;color:#cfcfe8}
+  .attachments h3{margin:0 0 10px;color:#fff;font-size:16px}
+  .attachments ul{margin:0;padding-inline-start:20px}
+  .attachments span{opacity:.75}
+  .foot{text-align:center;color:#9a9ac0;font-size:12px;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="head">
+      <span class="badge">✉️ ایمیل</span>
+      <h1>${htmlEscape(subject)}</h1>
+      <div class="meta">
+        <div>از: <code>${htmlEscape(sender)}</code></div>
+        <div>به: <code>${htmlEscape(recipient)}</code></div>
+        <div>زمان: <b>${htmlEscape(row.received_at || "")}</b>${faLine ? ` &nbsp;·&nbsp; <b>${htmlEscape(faLine)}</b>` : ""}</div>
+      </div>
+    </div>
+    <div class="toolbar">
+      ${hasRemoteImages ? '<button class="primary" id="imgBtn">🖼 نمایش عکس‌های ایمیل</button>' : ""}
+      <button id="fullBtn">⛶ تمام‌صفحه</button>
+    </div>
+    <iframe id="mail" sandbox="allow-popups allow-popups-to-escape-sandbox" title="متن ایمیل"></iframe>
+    ${attachments}
+  </div>
+  <div class="foot">این لینک خصوصی است و بعد از ۳۰ روز منقضی می‌شود؛ آن را با کسی به اشتراک نگذار.</div>
+</div>
+<script>
+  var blocked = ${json(blocked)};
+  var original = ${json(original)};
+  var frame = document.getElementById("mail");
+  frame.srcdoc = blocked;
+  var imgBtn = document.getElementById("imgBtn");
+  if (imgBtn) imgBtn.addEventListener("click", function () {
+    frame.srcdoc = original;
+    imgBtn.textContent = "✅ عکس‌ها نمایش داده شدند";
+    imgBtn.disabled = true;
+  });
+  document.getElementById("fullBtn").addEventListener("click", function () {
+    if (frame.requestFullscreen) frame.requestFullscreen();
+  });
+</script>
+</body>
+</html>`;
+}
+
+function viewErrorPage(message) {
+  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+    `<title>لینک نامعتبر</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;` +
+    `font-family:system-ui,Tahoma,sans-serif;background:linear-gradient(135deg,#0f0c29,#302b63,#24243e);color:#fff}` +
+    `.box{text-align:center;padding:40px}.box div{font-size:56px}</style></head>` +
+    `<body><div class="box"><div>🔒</div><h1>${htmlEscape(message)}</h1>` +
+    `<p>از داخل ربات تلگرام دوباره روی «مشاهده در مرورگر» بزن.</p></div></body></html>`;
+}
+
+async function handleViewRequest(env, cfg, url) {
+  const match = url.pathname.match(/^\/view\/(\d+)$/);
+  const headers = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    "x-robots-tag": "noindex, nofollow",
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
+      "img-src data: https: http:; frame-src 'self' about: data: blob:",
+  };
+  if (!match) return new Response(viewErrorPage("لینک نامعتبر است"), { status: 404, headers });
+  const emailId = Number(match[1]);
+  const exp = Number(url.searchParams.get("exp") || 0);
+  const sig = String(url.searchParams.get("sig") || "");
+  const expected = cfg.botToken ? await viewSignature(cfg.botToken, emailId, exp) : "";
+  let valid = sig.length === expected.length && expected.length > 0;
+  if (valid) {
+    let diff = 0;
+    for (let i = 0; i < sig.length; i++) diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
+    valid = diff === 0;
+  }
+  if (!valid) return new Response(viewErrorPage("لینک نامعتبر است"), { status: 403, headers });
+  if (exp < Math.floor(Date.now() / 1000)) {
+    return new Response(viewErrorPage("این لینک منقضی شده است"), { status: 410, headers });
+  }
+  const row = await env.DB.prepare(
+    "SELECT id, received_at, sender, recipient, subject, raw_text FROM emails WHERE id = ?"
+  ).bind(emailId).first();
+  if (!row) return new Response(viewErrorPage("این ایمیل پیدا نشد"), { status: 404, headers });
+  return new Response(renderViewPage(row), { headers });
+}
+
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runCron(env).catch((err) =>
@@ -1187,6 +1373,9 @@ export default {
       return new Response(
         JSON.stringify({ ok: true, service: "crystalsa-mail-backup-bot" }),
         { headers: { "content-type": "application/json; charset=utf-8" } });
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/view/")) {
+      return handleViewRequest(env, cfg, url);
     }
     if (request.method === "POST" && url.pathname === "/telegram") {
       const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";

@@ -5,7 +5,7 @@ import {
   cbAddress, cbAddressPage, cbDeleteEmail, chunkText, decodeCallback,
   decodeEncodedWords, emailHtmlToRich, faDatetimeLine, formatEmailRich, faDigits, failoverDecision, formatEmail, htmlEscape,
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
-  parseEmail, randomLocalPart, ruleAddress, validAddress,
+  parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -202,4 +202,17 @@ test("email HTML to rich HTML", () => {
   const raw = "From: a@b.c\r\nSubject: T\r\nContent-Type: text/html\r\n\r\n<p>بدنه</p>";
   assert.ok(formatEmailRich({ raw_text: raw, received_at: "2026-12-16T18:03:00Z" })
     .includes("۲۵ آذر ۱۴۰۵"));
+});
+
+test("browser view url signature matches main.py", async () => {
+  const cfg = { botToken: "TESTTOKEN", backupWorkerUrl: "https://example.workers.dev" };
+  assert.equal(await viewUrl(cfg, 13, 1799999999),
+    "https://example.workers.dev/view/13?exp=1799999999&sig=" +
+    "3cc35096cced5caa93f388d095ca1b807688cc798d99906c129832a52bdee9fb");
+  const raw = "From: a@b.c\r\nSubject: T\r\nContent-Type: text/html\r\n\r\n" +
+    '<h1>سلام</h1><img src="https://tracker.example/p.gif" alt="لوگو">';
+  const page = renderViewPage({ raw_text: raw, received_at: "2026-12-16T18:03:00Z" });
+  assert.ok(page.includes("data-blocked-src"));
+  assert.ok(page.includes('sandbox="allow-popups'));
+  assert.ok(page.includes("۲۵ آذر ۱۴۰۵"));
 });

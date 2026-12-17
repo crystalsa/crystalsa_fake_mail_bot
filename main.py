@@ -14,6 +14,8 @@ crystalsa-email-telegram-bot
   bot_state دیتابیس D1 نگه داشته می‌شود.
 """
 import datetime
+import hashlib
+import hmac
 import html
 from html.parser import HTMLParser
 import json
@@ -589,6 +591,11 @@ class Config:
         self.cf_account_id = (env.get("CF_ACCOUNT_ID") or "").strip()
         self.cf_d1_database_id = (env.get("CF_D1_DATABASE_ID") or "").strip()
         self.worker_name = (env.get("WORKER_NAME") or "crystalsa-mail-bridge").strip()
+        # Browser view page lives on the backup Worker; links are HMAC-signed
+        # with the bot token (both sides have it, the token itself never
+        # appears in the URL) and expire after 30 days.
+        self.view_base_url = (env.get("VIEW_BASE_URL") or
+            "https://crystalsa-mail-bot-backup.crystalsa.workers.dev").strip().rstrip("/")
         self.poll_seconds = max(10, int(env.get("POLL_SECONDS") or 30))
         # Failover (primary side). INSTANCE_NAME only labels logs/messages.
         self.instance_name = (env.get("INSTANCE_NAME") or "wispbyte").strip()
@@ -756,6 +763,16 @@ def main_keyboard():
 
 def back_keyboard():
     return [[{"text": "⬅️ بازگشت", "callback_data": CB_HOME}]]
+
+
+VIEW_LINK_TTL = 30 * 86400
+
+def view_url(cfg, email_id, exp=None):
+    exp = int(exp if exp is not None else time.time() + VIEW_LINK_TTL)
+    sig = hmac.new(cfg.bot_token.encode("utf-8"),
+                   ("view:%d:%d" % (int(email_id), exp)).encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    return "%s/view/%d?exp=%d&sig=%s" % (cfg.view_base_url, int(email_id), exp, sig)
 
 
 def rule_address(rule):
@@ -1134,6 +1151,11 @@ class Bot:
         rich = "".join(parts)
         return rich if len(rich) <= RICH_MAX_LEN else ""
 
+    def email_keyboard(self, email_id):
+        return [[{"text": "🌐 مشاهده در مرورگر",
+                  "url": view_url(self.cfg, email_id)}],
+                [{"text": "⬅️ بازگشت", "callback_data": CB_HOME}]]
+
     def show_email(self, chat_id, email_id):
         try:
             rows_db = self.cf.d1_query(
@@ -1150,14 +1172,14 @@ class Bot:
         rich = self.format_email_rich(rows_db[0])
         if rich:
             try:
-                sent = self.tg.send_rich(chat_id, rich, back_keyboard())
+                sent = self.tg.send_rich(chat_id, rich, self.email_keyboard(email_id))
                 self.record_bot_message(chat_id, sent, email_id)
                 return
             except Exception:
                 pass  # fall back to the classic chunked message below
         chunks = chunk_text(self.format_email(rows_db[0]))
         for i, chunk in enumerate(chunks):
-            kb = back_keyboard() if i == len(chunks) - 1 else None
+            kb = self.email_keyboard(email_id) if i == len(chunks) - 1 else None
             sent = self.tg.send(chat_id, chunk, kb)
             self.record_bot_message(chat_id, sent, email_id)
 
@@ -1169,7 +1191,9 @@ class Bot:
                 % (html_escape(row.get("sender") or parsed["sender"]),
                    html_escape(row.get("recipient") or parsed["recipient"]),
                    html_escape(subject), html_escape(parsed["preview"])))
-        keyboard = [[{"text": "👁 مشاهده محتوا", "callback_data": cb_view(row["id"])}]]
+        keyboard = [[{"text": "👁 مشاهده محتوا", "callback_data": cb_view(row["id"])}],
+                    [{"text": "🌐 مشاهده در مرورگر",
+                      "url": view_url(self.cfg, row["id"])}]]
         recipient = str(row.get("recipient") or parsed["recipient"] or "").strip()
         if valid_address(recipient) and callback_ok(cb_address(recipient)):
             keyboard.append([{"text": "📥 صندوق این آدرس",

@@ -293,3 +293,12 @@ class TestPaginationAndDeleteWord(unittest.TestCase):
         self.assertEqual(main.email_html_to_rich(""), "")
         self.assertEqual(main.email_html_to_rich("<p>بدون بستن <b>بولد"),
                          "<p>بدون بستن <b>بولد</b></p>")
+
+    def test_view_url_signature(self):
+        class Cfg:
+            bot_token = "TESTTOKEN"
+            view_base_url = "https://example.workers.dev"
+        self.assertEqual(
+            main.view_url(Cfg(), 13, exp=1799999999),
+            "https://example.workers.dev/view/13?exp=1799999999&sig="
+            "3cc35096cced5caa93f388d095ca1b807688cc798d99906c129832a52bdee9fb")
