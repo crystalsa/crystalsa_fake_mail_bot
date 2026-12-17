@@ -13,6 +13,7 @@ crystalsa-email-telegram-bot
   webhook حذف و کنترل به همین ربات برمی‌گردد. وضعیت مشترک در جدول
   bot_state دیتابیس D1 نگه داشته می‌شود.
 """
+import datetime
 import html
 import json
 import os
@@ -175,6 +176,53 @@ _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 def fa_digits(value):
     """123 -> '۱۲۳' for page indicators and counts in the Persian UI."""
     return str(value).translate(_FA_DIGITS)
+
+_JALALI_MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+                  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
+# datetime.weekday(): Monday=0 .. Sunday=6
+_FA_WEEKDAYS = ("دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه")
+
+def _gregorian_to_jalali(gy, gm, gd):
+    """Gregorian -> Jalali (jalaali algorithm, no dependencies)."""
+    g_d_m = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100
+            + (gy2 + 399) // 400 + gd + g_d_m[gm - 1])
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + days // 31
+        jd = 1 + days % 31
+    else:
+        jm = 7 + (days - 186) // 30
+        jd = 1 + (days - 186) % 30
+    return jy, jm, jd
+
+def fa_datetime_line(iso_text):
+    """'2026-12-16T18:03:00Z' -> '📅 چهارشنبه ۲۶ آذر ۱۴۰۵ - ساعت ۲۱:۳۳ تهران'.
+
+    Tehran is UTC+3:30 year-round (no DST since 2022). Returns '' when the
+    timestamp cannot be parsed, so the caller can omit the line."""
+    try:
+        text = str(iso_text or "").strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        moment = datetime.datetime.fromisoformat(text)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        tehran = moment.astimezone(
+            datetime.timezone(datetime.timedelta(hours=3, minutes=30)))
+        jy, jm, jd = _gregorian_to_jalali(tehran.year, tehran.month, tehran.day)
+        return ("📅 %s %s %s %s - ساعت %s تهران" % (
+            _FA_WEEKDAYS[tehran.weekday()], fa_digits(jd), _JALALI_MONTHS[jm - 1],
+            fa_digits(jy), fa_digits(tehran.strftime("%H:%M"))))
+    except Exception:
+        return ""
 
 def paginate(total, page, per_page=INBOX_PAGE_SIZE):
     """-> (page, total_pages, offset) with page clamped to range.
@@ -859,9 +907,11 @@ class Bot:
         subject = parsed["subject"] or row.get("subject") or "(بدون موضوع)"
         sender = parsed["sender"] or row.get("sender") or ""
         recipient = parsed["recipient"] or row.get("recipient") or ""
-        head = ("✉️ <b>%s</b>\nاز: <code>%s</code>\nبه: <code>%s</code>\nزمان: %s\n"
+        fa_line = fa_datetime_line(row.get("received_at"))
+        head = ("✉️ <b>%s</b>\nاز: <code>%s</code>\nبه: <code>%s</code>\nزمان: %s\n%s"
                 % (html_escape(subject), html_escape(sender),
-                   html_escape(recipient), html_escape(row.get("received_at") or "")))
+                   html_escape(recipient), html_escape(row.get("received_at") or ""),
+                   (fa_line + "\n") if fa_line else ""))
         body = parsed["text"] or "(متن قابل خواندنی در این ایمیل پیدا نشد)"
         text = head + "\n" + html_escape(body)
         if parsed["attachments"]:

@@ -92,6 +92,24 @@ export function faDigits(value) {
   return String(value).replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
 }
 
+/** '2026-12-16T18:03:00Z' -> '📅 چهارشنبه ۲۶ آذر ۱۴۰۵ - ساعت ۲۱:۳۳ تهران' ('' if unparsable). */
+export function faDatetimeLine(isoText) {
+  try {
+    const date = new Date(String(isoText || ""));
+    if (Number.isNaN(date.getTime())) return "";
+    const parts = new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
+      timeZone: "Asia/Tehran", weekday: "long", day: "numeric",
+      month: "long", year: "numeric", hour: "2-digit", minute: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+    const get = (type) => (parts.find((p) => p.type === type) || {}).value || "";
+    const year = get("year").replace(/\s*هجری شمسی\s*$/, "").trim();
+    return `📅 ${get("weekday")} ${get("day")} ${get("month")} ${year} - ساعت ${get("hour")}:${get("minute")} تهران`;
+  } catch (_) {
+    return "";
+  }
+}
+
 /** -> {page, totalPages, offset} with page clamped; empty inbox is 1/1. */
 export function paginate(total, page, perPage = INBOX_PAGE_SIZE) {
   total = Math.max(0, Math.floor(Number(total) || 0));
@@ -746,8 +764,10 @@ export function formatEmail(row) {
   const subject = parsed.subject || row.subject || "(بدون موضوع)";
   const sender = parsed.sender || row.sender || "";
   const recipient = parsed.recipient || row.recipient || "";
+  const faLine = faDatetimeLine(row.received_at);
   const head = `✉️ <b>${htmlEscape(subject)}</b>\nاز: <code>${htmlEscape(sender)}</code>\n` +
-    `به: <code>${htmlEscape(recipient)}</code>\nزمان: ${htmlEscape(row.received_at || "")}\n`;
+    `به: <code>${htmlEscape(recipient)}</code>\nزمان: ${htmlEscape(row.received_at || "")}\n` +
+    (faLine ? `${faLine}\n` : "");
   const body = parsed.text || "(متن قابل خواندنی در این ایمیل پیدا نشد)";
   let text = head + "\n" + htmlEscape(body);
   if (parsed.attachments.length) {

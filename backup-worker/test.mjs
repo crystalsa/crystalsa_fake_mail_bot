@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   cbAddress, cbAddressPage, cbDeleteEmail, chunkText, decodeCallback,
-  decodeEncodedWords, faDigits, failoverDecision, formatEmail, htmlEscape,
+  decodeEncodedWords, faDatetimeLine, faDigits, failoverDecision, formatEmail, htmlEscape,
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, ruleAddress, validAddress,
 } from "./src/index.js";
@@ -174,4 +174,13 @@ test("fa digits, pagination clamp, delete word", () => {
   for (const bad of ["", "حذفش کن", "delete", "/start", null]) {
     assert.equal(isDeleteWord(bad), false, String(bad));
   }
+});
+
+test("fa datetime line (Jalali, Tehran)", () => {
+  assert.equal(faDatetimeLine("2026-12-16T18:03:00Z"),
+    "📅 چهارشنبه ۲۵ آذر ۱۴۰۵ - ساعت ۲۱:۳۳ تهران");
+  assert.equal(faDatetimeLine("2026-03-20T20:30:00Z"),
+    "📅 شنبه ۱ فروردین ۱۴۰۵ - ساعت ۰۰:۰۰ تهران");
+  assert.equal(faDatetimeLine("bad"), "");
+  assert.equal(faDatetimeLine(""), "");
 });

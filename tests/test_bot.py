@@ -268,3 +268,11 @@ class TestPaginationAndDeleteWord(unittest.TestCase):
             self.assertTrue(main.is_delete_word(good), good)
         for bad in ("", "حذفش کن", "delete", "/start", None):
             self.assertFalse(main.is_delete_word(bad), bad)
+
+    def test_fa_datetime_line(self):
+        self.assertEqual(main.fa_datetime_line("2026-12-16T18:03:00Z"),
+                         "📅 چهارشنبه ۲۵ آذر ۱۴۰۵ - ساعت ۲۱:۳۳ تهران")
+        self.assertEqual(main.fa_datetime_line("2026-03-20T20:30:00Z"),
+                         "📅 شنبه ۱ فروردین ۱۴۰۵ - ساعت ۰۰:۰۰ تهران")
+        self.assertEqual(main.fa_datetime_line("bad"), "")
+        self.assertEqual(main.fa_datetime_line(""), "")
