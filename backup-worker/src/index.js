@@ -1213,13 +1213,20 @@ function blockRemoteImages(htmlText) {
     });
 }
 
-function srcdocDocument(bodyHtml) {
+function srcdocDocument(bodyHtml, mobile) {
+  const mobileCss = mobile
+    ? "body{padding:14px;font-size:15px}" +
+      "*{max-width:100%!important;box-sizing:border-box}" +
+      "table{width:100%!important}td,th{width:auto!important}" +
+      "div,p,section,article{width:auto!important}"
+    : "";
   return "<!doctype html><html><head><meta charset=\"utf-8\">" +
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
     "<base target=\"_blank\">" +
     "<style>body{margin:0;padding:20px;font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;" +
     "font-size:16px;line-height:1.7;color:#1a1a2e;background:#fff;word-break:break-word}" +
-    "img{max-width:100%;height:auto}table{max-width:100%}a{color:#2563eb}</style>" +
+    "img{max-width:100%;height:auto}table{max-width:100%}a{color:#2563eb}" +
+    mobileCss + "</style>" +
     `</head><body>${bodyHtml}</body></html>`;
 }
 
@@ -1233,9 +1240,13 @@ export function renderViewPage(row) {
     ? parsed.html
     : `<pre style="white-space:pre-wrap;font-family:inherit">${htmlEscape(
         parsed.text || "(متن قابل خواندنی در این ایمیل پیدا نشد)")}</pre>`;
-  const blocked = srcdocDocument(blockRemoteImages(bodyHtml));
-  const original = srcdocDocument(bodyHtml);
-  const hasRemoteImages = blocked !== original;
+  const docs = {
+    desktopBlocked: srcdocDocument(blockRemoteImages(bodyHtml), false),
+    desktopOriginal: srcdocDocument(bodyHtml, false),
+    mobileBlocked: srcdocDocument(blockRemoteImages(bodyHtml), true),
+    mobileOriginal: srcdocDocument(bodyHtml, true),
+  };
+  const hasRemoteImages = docs.desktopBlocked !== docs.desktopOriginal;
   const attachments = parsed.attachments.length
     ? `<div class="attachments"><h3>📎 پیوست‌ها</h3><ul>${parsed.attachments.map((a) =>
         `<li>${htmlEscape(a.name)} <span>(${humanSize(a.size)}, ${htmlEscape(a.contentType)})</span></li>`).join("")}</ul>` +
@@ -1253,7 +1264,8 @@ export function renderViewPage(row) {
   *{box-sizing:border-box}
   body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
     background:linear-gradient(135deg,#0f0c29,#302b63 55%,#24243e);color:#f5f5fa;padding:20px 14px 40px}
-  .wrap{max-width:860px;margin:0 auto}
+  .wrap{max-width:1100px;margin:0 auto;transition:max-width .35s ease}
+  .wrap.mobile{max-width:430px}
   .card{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:20px;
     backdrop-filter:blur(14px);box-shadow:0 24px 60px rgba(0,0,0,.45);overflow:hidden}
   .head{padding:26px 28px 18px;border-bottom:1px solid rgba(255,255,255,.12)}
@@ -1268,7 +1280,9 @@ export function renderViewPage(row) {
     color:#fff;padding:9px 18px;border-radius:999px;font-size:14px;font-family:inherit;transition:.2s}
   button:hover{background:rgba(255,255,255,.22)}
   button.primary{background:linear-gradient(90deg,#667eea,#764ba2);border:none}
-  iframe{display:block;width:100%;height:70vh;border:0;background:#fff}
+  iframe{display:block;width:100%;height:72vh;border:0;background:#fff}
+  .wrap.mobile iframe{height:76vh}
+  button.active{background:linear-gradient(90deg,#667eea,#764ba2);border:none}
   .attachments{padding:18px 28px;border-top:1px solid rgba(255,255,255,.12);font-size:14px;color:#cfcfe8}
   .attachments h3{margin:0 0 10px;color:#fff;font-size:16px}
   .attachments ul{margin:0;padding-inline-start:20px}
@@ -1289,6 +1303,8 @@ export function renderViewPage(row) {
       </div>
     </div>
     <div class="toolbar">
+      <button id="mobileBtn">📱 حالت گوشی</button>
+      <button id="desktopBtn">🖥 حالت دسکتاپ</button>
       ${hasRemoteImages ? '<button class="primary" id="imgBtn">🖼 نمایش عکس‌های ایمیل</button>' : ""}
       <button id="fullBtn">⛶ تمام‌صفحه</button>
     </div>
@@ -1298,13 +1314,31 @@ export function renderViewPage(row) {
   <div class="foot">این لینک خصوصی است و بعد از ۳۰ روز منقضی می‌شود؛ آن را با کسی به اشتراک نگذار.</div>
 </div>
 <script>
-  var blocked = ${json(blocked)};
-  var original = ${json(original)};
+  var docs = {
+    desktopBlocked: ${json(docs.desktopBlocked)},
+    desktopOriginal: ${json(docs.desktopOriginal)},
+    mobileBlocked: ${json(docs.mobileBlocked)},
+    mobileOriginal: ${json(docs.mobileOriginal)}
+  };
   var frame = document.getElementById("mail");
-  frame.srcdoc = blocked;
+  var wrap = document.querySelector(".wrap");
+  var mobileBtn = document.getElementById("mobileBtn");
+  var desktopBtn = document.getElementById("desktopBtn");
+  var mode = window.innerWidth <= 640 ? "mobile" : "desktop";
+  var showImages = false;
+  function render() {
+    frame.srcdoc = docs[mode + (showImages ? "Original" : "Blocked")];
+    wrap.classList.toggle("mobile", mode === "mobile");
+    mobileBtn.classList.toggle("active", mode === "mobile");
+    desktopBtn.classList.toggle("active", mode === "desktop");
+  }
+  mobileBtn.addEventListener("click", function () { mode = "mobile"; render(); });
+  desktopBtn.addEventListener("click", function () { mode = "desktop"; render(); });
+  render();
   var imgBtn = document.getElementById("imgBtn");
   if (imgBtn) imgBtn.addEventListener("click", function () {
-    frame.srcdoc = original;
+    showImages = true;
+    render();
     imgBtn.textContent = "✅ عکس‌ها نمایش داده شدند";
     imgBtn.disabled = true;
   });

@@ -215,4 +215,5 @@ test("browser view url signature matches main.py", async () => {
   assert.ok(page.includes("data-blocked-src"));
   assert.ok(page.includes('sandbox="allow-popups'));
   assert.ok(page.includes("۲۵ آذر ۱۴۰۵"));
+  assert.ok(page.includes("حالت گوشی") && page.includes("حالت دسکتاپ"));
 });
