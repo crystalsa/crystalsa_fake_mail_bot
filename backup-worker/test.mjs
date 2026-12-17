@@ -6,7 +6,8 @@ import {
   decodeEncodedWords, emailHtmlToRich, faDatetimeLine, formatEmailRich, faDigits, failoverDecision, formatEmail, htmlEscape,
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
-  validLocalPart, emailKeyboard, sanitizeFilename,
+  validLocalPart, emailKeyboard, sanitizeFilename, blockRemoteImages,
+  truncateText,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -210,7 +211,7 @@ test("email HTML to rich HTML", () => {
   assert.ok(out.includes('<a href="https://example.com">لینک</a>'));
   assert.ok(!out.includes("javascript:"));
   assert.ok(!out.includes("alert"));
-  assert.ok(out.includes('<a href="https://tracker.example/p.gif">🖼 لوگو</a>'));
+  assert.ok(out.includes('<a href="https://tracker.example/p.gif">🖼️ لوگو</a>'));
   assert.ok(!out.includes("<img"));
   assert.equal(emailHtmlToRich(""), "");
   assert.equal(emailHtmlToRich("<p>بدون بستن <b>بولد"), "<p>بدون بستن <b>بولد</b></p>");
@@ -257,4 +258,36 @@ test("emailKeyboard star/attachment rows", async () => {
   assert.equal(sanitizeFilename("../../etc/passwd"), ".._.._etc_passwd");
   assert.equal(sanitizeFilename("a\\b.pdf"), "a_b.pdf");
   assert.equal(sanitizeFilename(""), "attachment");
+});
+
+test("blockRemoteImages: srcset, poster, meta refresh, css url", () => {
+  const out = blockRemoteImages(
+    '<img srcset="https://x/a.png 1x, https://x/b.png 2x">' +
+    '<source srcset="https://x/c.png"><source src="https://x/v.mp4">' +
+    '<video poster="https://x/p.jpg"></video>' +
+    '<meta http-equiv="refresh" content="0;url=https://evil.example">' +
+    '<style>.a{background:url(https://x/bg.png)}</style>' +
+    '<div style="background:url(\'https://x/d.png\')"></div>' +
+    '<img src="data:image/png;base64,AA">');
+  assert.ok(!out.includes(' srcset="https://'));
+  assert.ok(out.includes("data-blocked-srcset"));
+  assert.ok(out.includes("data-blocked-poster"));
+  assert.ok(!out.includes("refresh"));
+  assert.ok(!out.includes("url(https://"));
+  assert.ok(out.includes("background:none"));
+  assert.ok(out.includes('src="data:image/png;base64,AA"')); // data: kept
+});
+
+test("chunkText/truncateText never split entity or surrogate", () => {
+  const chunks = chunkText("x".repeat(3897) + "&amp;" + "y".repeat(100));
+  assert.ok(chunks[0].endsWith("x") && chunks[1].startsWith("&amp;"));
+  const emoji = chunkText("x".repeat(3899) + "\u{1F600}" + "y".repeat(100));
+  assert.equal(emoji[0].length, 3899);
+  assert.ok(emoji[1].startsWith("\u{1F600}"));
+  assert.equal(truncateText("ab\u{1F600}cd", 3), "ab…");
+  assert.equal(truncateText("short", 10), "short");
+});
+
+test("invalid numeric entities do not crash rich conversion", () => {
+  assert.equal(emailHtmlToRich("<p>&#999999999; &#xD800; ok</p>"), "<p> ok</p>");
 });

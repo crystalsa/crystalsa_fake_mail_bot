@@ -288,7 +288,7 @@ class TestPaginationAndDeleteWord(unittest.TestCase):
         self.assertIn('<a href="https://example.com">لینک</a>', out)
         self.assertNotIn("javascript:", out)
         self.assertNotIn("alert", out)
-        self.assertIn('<a href="https://tracker.example/p.gif">🖼 لوگو</a>', out)
+        self.assertIn('<a href="https://tracker.example/p.gif">🖼️ لوگو</a>', out)
         self.assertNotIn("<img", out)
         self.assertEqual(main.email_html_to_rich(""), "")
         self.assertEqual(main.email_html_to_rich("<p>بدون بستن <b>بولد"),
@@ -341,3 +341,18 @@ class NewFeaturesTest(unittest.TestCase):
         entries = main.merge_inbox_addresses(
             [], [{"recipient": "a@b.ir", "c": 3, "m": 9, "u": 2}])
         self.assertEqual(entries[0]["unread"], 2)
+
+class AuditFixesTest(unittest.TestCase):
+    def test_rich_void_tags_do_not_swallow_body(self):
+        out = main.email_html_to_rich(
+            '<html><head><meta charset="utf-8"><link rel="x"></head>'
+            '<body><p>سلام دنیا</p></body></html>')
+        self.assertEqual(out, "<p>سلام دنیا</p>")
+
+    def test_chunk_never_cuts_entity(self):
+        chunks = main.chunk_text("x" * 3898 + "&amp;" + "y" * 500)
+        self.assertTrue(chunks[1].startswith("&amp;"))
+
+    def test_negative_callback_rejected(self):
+        self.assertEqual(main.decode_callback("y:-1:abc"), ("unknown", ()))
+        self.assertEqual(main.decode_callback("d:-1"), ("unknown", ()))

@@ -34,6 +34,28 @@ export function htmlEscape(text) {
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** Surrogate-safe truncation with … when cut. */
+export function truncateText(text, max) {
+  let s = String(text ?? "");
+  if (s.length <= max) return s;
+  s = s.slice(0, max);
+  const last = s.charCodeAt(s.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) s = s.slice(0, -1);
+  return s + "…";
+}
+
+function safeCut(text, cut) {
+  // Never split a surrogate pair or an HTML entity (&...;).
+  if (cut > 0) {
+    const last = text.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  }
+  const amp = text.lastIndexOf("&", cut - 1);
+  const semi = text.lastIndexOf(";", cut - 1);
+  if (amp > semi && cut - amp <= 12 && amp > 0) cut = amp;
+  return Math.max(1, cut);
+}
+
 export function chunkText(text, limit = MAX_TG_LEN) {
   text = String(text ?? "");
   if (text.length <= limit) return [text];
@@ -41,9 +63,11 @@ export function chunkText(text, limit = MAX_TG_LEN) {
   let rest = text;
   while (rest.length > limit) {
     let cut = rest.lastIndexOf("\n", limit);
-    if (cut < limit / 3) cut = limit;
+    const atNewline = cut >= limit / 3;
+    if (!atNewline) cut = limit;
+    cut = safeCut(rest, cut);
     chunks.push(rest.slice(0, cut));
-    rest = cut === limit ? rest.slice(cut) : rest.slice(cut).replace(/^\n+/, "");
+    rest = rest.slice(cut).replace(/^\n+/, "");
   }
   if (rest) chunks.push(rest);
   return chunks;
@@ -58,7 +82,7 @@ export function stripHtml(htmlText) {
   text = text
     .replace(/&nbsp;/gi, " ").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#(\d+);/g, (_, n) => safeCodePoint(Number(n)))
     .replace(/&amp;/gi, "&");
   return text.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -88,12 +112,18 @@ function richHref(value) {
   return /^(https?:\/\/|mailto:|tel:)/i.test(href) ? href : "";
 }
 
+function safeCodePoint(n) {
+  // Invalid code points (out of range / surrogates) are dropped, never crash.
+  return Number.isInteger(n) && n >= 0 && n <= 0x10ffff &&
+    !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : "";
+}
+
 function decodeEntities(text) {
   return String(text)
     .replace(/&nbsp;/gi, " ").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => safeCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => safeCodePoint(Number(n)))
     .replace(/&amp;/gi, "&");
 }
 
@@ -160,7 +190,7 @@ export function emailHtmlToRich(htmlText) {
     else if (tag === "img") {
       const src = richHref(attr.src);
       const alt = String(attr.alt || "").trim();
-      const label = "🖼 " + (alt || "تصویر");
+      const label = "🖼️ " + (alt || "تصویر");
       if (src) out.push(`<a href="${htmlEscape(src).replace(/"/g, "&quot;")}">${htmlEscape(label)}</a>`);
       else if (alt) out.push(htmlEscape(label));
     } else if (tag === "a") {
@@ -622,7 +652,8 @@ async function tgEdit(cfg, chatId, messageId, text, keyboard) {
   if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
   try {
     return await telegramCall(cfg, "editMessageText", payload);
-  } catch (_) {
+  } catch (err) {
+    if (/not modified/i.test(String(err?.message || err))) return null;
     return tgSend(cfg, chatId, text, keyboard);
   }
 }
@@ -776,7 +807,7 @@ async function recordBotMessage(env, chatId, sent, emailId) {
 function mainKeyboard() {
   return [
     [{ text: "📧 ساخت ایمیل جدید", callback_data: CB.CREATE }],
-    [{ text: "🗑 ایمیل‌های من (حذف)", callback_data: CB.LIST }],
+    [{ text: "🗑️ ایمیل‌های من (حذف)", callback_data: CB.LIST }],
     [{ text: "📥 صندوق ورودی", callback_data: CB.INBOX }],
     [{ text: "🔎 جست‌وجو", callback_data: CB.SEARCH },
      { text: "⭐ ستاره‌دارها", callback_data: CB.STARRED }],
@@ -939,7 +970,7 @@ async function showMyEmails(cfg, chatId, messageId) {
   const rows = [];
   for (const { zi, rule } of items.slice(0, 50)) {
     const data = cbDeleteAsk(zi, String(rule.id));
-    if (callbackOk(data)) rows.push([{ text: "🗑 " + ruleAddress(rule), callback_data: data }]);
+    if (callbackOk(data)) rows.push([{ text: "🗑️ " + ruleAddress(rule), callback_data: data }]);
   }
   rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
   await tgEdit(cfg, chatId, messageId,
@@ -1014,8 +1045,8 @@ async function showInbox(env, cfg, chatId, messageId) {
 function emailButtonText(r) {
   const icon = Number(r.is_read) ? "✉️" : "🔵";
   const star = Number(r.is_starred) ? " ⭐" : "";
-  return `${icon}${star} ${String(r.subject || "(بدون موضوع)").slice(0, 40)} — ` +
-    String(r.sender || "").slice(0, 30);
+  return `${icon}${star} ${truncateText(r.subject || "(بدون موضوع)", 32)} — ` +
+    truncateText(r.sender || "", 22);
 }
 
 /** Email buttons + disabled «۳ از ۱۰» indicator + prev/next + back rows. */
@@ -1023,8 +1054,10 @@ function pagedEmailRows(rowsDb, page, totalPages, navCallback, backRows) {
   const rows = rowsDb.map((r) => [{ text: emailButtonText(r), callback_data: cbView(r.id) }]);
   rows.push([{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, disabled: {} }]);
   const nav = [];
-  if (page > 1) nav.push({ text: "⬅️ صفحه قبل", callback_data: navCallback(page - 1) });
-  if (page < totalPages) nav.push({ text: "صفحه بعد ➡️", callback_data: navCallback(page + 1) });
+  if (page > 1 && callbackOk(navCallback(page - 1)))
+    nav.push({ text: "⬅️ صفحه قبل", callback_data: navCallback(page - 1) });
+  if (page < totalPages && callbackOk(navCallback(page + 1)))
+    nav.push({ text: "صفحه بعد ➡️", callback_data: navCallback(page + 1) });
   if (nav.length) rows.push(nav);
   rows.push(...backRows);
   return rows;
@@ -1082,7 +1115,7 @@ function likePattern(query) {
 }
 
 async function showSearchResults(env, cfg, chatId, messageId, page = 1) {
-  const query = String((await getStateValue(env, "last_search")) || "").trim();
+  const query = truncateText(String((await getStateValue(env, "last_search")) || "").trim(), 100).replace(/…$/, "");
   const send = (text, rows) => messageId
     ? tgEdit(cfg, chatId, messageId, text, rows)
     : tgSend(cfg, chatId, text, rows);
@@ -1216,36 +1249,41 @@ async function showEmail(env, cfg, chatId, emailId) {
     await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).", backKeyboard());
     return;
   }
-  // Mark read (best-effort; never block showing the email).
-  env.DB.prepare("UPDATE emails SET is_read = 1 WHERE id = ?")
+  // Mark read (best-effort; awaited so the Worker does not cancel it).
+  await env.DB.prepare("UPDATE emails SET is_read = 1 WHERE id = ?")
     .bind(Number(emailId)).run().catch(() => {});
   const parsed = parseEmail(row.raw_text || "");
   const keyboard = await emailKeyboard(cfg, emailId,
     Number(row.is_starred) === 1, parsed.attachments.length > 0);
-  const rich = formatEmailRich(row, parsed);
-  if (rich) {
-    try {
+  try {
+    const rich = formatEmailRich(row, parsed);
+    if (rich) {
       const sent = await tgSendRich(cfg, chatId, rich, keyboard);
       await recordBotMessage(env, chatId, sent, emailId);
       return;
-    } catch (_) { /* fall back to the classic chunked message below */ }
-  }
+    }
+  } catch (_) { /* fall back to the classic chunked message below */ }
   const chunks = chunkText(formatEmail(row, parsed));
-  for (let i = 0; i < chunks.length; i++) {
-    const sent = await tgSend(cfg, chatId, chunks[i],
-      i === chunks.length - 1 ? keyboard : undefined);
+  const shown = chunks.slice(0, 10);
+  for (let i = 0; i < shown.length; i++) {
+    let text = shown[i];
+    if (i === shown.length - 1 && chunks.length > shown.length) {
+      text += "\n\n… ادامه ایمیل در «🌐 مشاهده در مرورگر» است.";
+    }
+    const sent = await tgSend(cfg, chatId, text,
+      i === shown.length - 1 ? keyboard : undefined);
     await recordBotMessage(env, chatId, sent, emailId);
   }
 }
 
 async function notifyNewEmail(env, cfg, row) {
   const parsed = parseEmail(row.raw_text || "");
-  const subject = parsed.subject || row.subject || "(بدون موضوع)";
+  const subject = truncateText(parsed.subject || row.subject || "(بدون موضوع)", 200);
   const text = "📩 <b>ایمیل جدید</b>\n" +
-    `از: <code>${htmlEscape(row.sender || parsed.sender)}</code>\n` +
-    `به: <code>${htmlEscape(row.recipient || parsed.recipient)}</code>\n` +
-    `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(parsed.preview)}`;
-  const keyboard = [[{ text: "👁 مشاهده محتوا", callback_data: cbView(row.id) }],
+    `از: <code>${htmlEscape(truncateText(row.sender || parsed.sender, 100))}</code>\n` +
+    `به: <code>${htmlEscape(truncateText(row.recipient || parsed.recipient, 100))}</code>\n` +
+    `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(truncateText(parsed.preview, 200))}`;
+  const keyboard = [[{ text: "👁️ مشاهده محتوا", callback_data: cbView(row.id) }],
     [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, row.id) }]];
   if (parsed.attachments.length) {
     keyboard.push([{ text: "📎 دانلود پیوست‌ها", callback_data: cbAttachments(row.id) }]);
@@ -1329,7 +1367,9 @@ async function sendAttachments(env, cfg, chatId, emailId) {
   }
   let sent = 0, skipped = 0, failed = 0;
   for (const att of attachments.slice(0, MAX_ATTACHMENTS)) {
-    if (att.data.length > MAX_ATTACHMENT_BYTES) { skipped++; continue; }
+    if (!att.data.length || att.data.length > MAX_ATTACHMENT_BYTES) {
+      skipped++; continue;
+    }
     try {
       await tgSendDocument(cfg, chatId, att);
       sent++;
@@ -1367,9 +1407,9 @@ async function askDeleteEmailByReply(env, cfg, chatId, replyMessageId) {
       backKeyboard());
     return;
   }
-  const text = "🗑 این ایمیل حذف شود؟\n" +
-    `موضوع: <b>${htmlEscape(row.subject || "(بدون موضوع)")}</b>\n` +
-    `از: <code>${htmlEscape(row.sender || "")}</code>`;
+  const text = "🗑️ این ایمیل حذف شود؟\n" +
+    `موضوع: <b>${htmlEscape(truncateText(row.subject || "(بدون موضوع)", 200))}</b>\n` +
+    `از: <code>${htmlEscape(truncateText(row.sender || "", 100))}</code>`;
   await tgSend(cfg, chatId, text, [[
     { text: "✅ بله، حذف شود", callback_data: cbDeleteEmail(row.id) },
     { text: "❌ نه", callback_data: CB.CANCEL },
@@ -1408,6 +1448,7 @@ async function handleUpdate(env, cfg, update) {
     if (Number(msg.from?.id || 0) !== cfg.ownerId) return; // owner only
     const chatId = msg.chat?.id;
     if (isDeleteWord(msg.text)) {
+      await clearPending(env).catch(() => {});
       const replyId = msg.reply_to_message?.message_id;
       if (replyId) await askDeleteEmailByReply(env, cfg, chatId, replyId);
       else {
@@ -1427,7 +1468,8 @@ async function handleUpdate(env, cfg, update) {
         if (pending && age >= 0 && age < 600) {
           await clearPending(env);
           if (pending === "search") {
-            await setBotState(env, "last_search", text);
+            await setBotState(env, "last_search",
+              truncateText(text, 100).replace(/…$/, ""));
             await showSearchResults(env, cfg, chatId, null, 1);
             return;
           }
@@ -1592,16 +1634,40 @@ export async function emailKeyboard(cfg, emailId, starred = false, hasAttachment
   return rows;
 }
 
-function blockRemoteImages(htmlText) {
-  return String(htmlText).replace(
+export function blockRemoteImages(htmlText) {
+  let html = String(htmlText);
+  // Meta refresh would navigate the frame away: drop the tag entirely.
+  html = html.replace(/<meta\b[^>]*>/gi, (tag) =>
+    /http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh\b)/i.test(tag) ? "" : tag);
+  const blockAttr = (attr) => (whole, before, dq, sq, bare) => {
+    const value = dq ?? sq ?? bare ?? "";
+    if (/^(data:|cid:)/i.test(value.trim())) return whole;
+    return `${before} data-blocked-${attr}="${htmlEscape(value).replace(/"/g, "&quot;")}"`;
+  };
+  html = html.replace(
     /<img\b([^>]*?)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
     (whole, before, dq, sq, bare) => {
       const src = dq ?? sq ?? bare ?? "";
       if (/^(data:|cid:)/i.test(src)) return whole;
       return `<img${before} data-blocked-src="${htmlEscape(src).replace(/"/g, "&quot;")}"`;
     });
+  for (const [tag, attr] of [["img", "srcset"], ["source", "srcset"],
+                             ["source", "src"], ["video", "poster"]]) {
+    const re = new RegExp(
+      `(<${tag}\\b[^>]*?)\\s${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "gi");
+    html = html.replace(re, blockAttr(attr));
+  }
+  // External url(...) in <style> blocks and inline style attributes.
+  const killUrls = (css) => css.replace(
+    /url\(\s*(['"]?)(?!data:)[^)]*\)/gi, "none");
+  html = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
+    (_, open, css, close) => open + killUrls(css) + close);
+  html = html.replace(/\bstyle\s*=\s*"([^"]*)"/gi,
+    (whole, css) => `style="${killUrls(css)}"`);
+  html = html.replace(/\bstyle\s*=\s*'([^']*)'/gi,
+    (whole, css) => `style='${killUrls(css)}'`);
+  return html;
 }
-
 function srcdocDocument(bodyHtml, mobile) {
   const mobileCss = mobile
     ? "body{padding:14px;font-size:15px}" +
@@ -1693,8 +1759,8 @@ export function renderViewPage(row) {
     </div>
     <div class="toolbar">
       <button id="mobileBtn">📱 حالت گوشی</button>
-      <button id="desktopBtn">🖥 حالت دسکتاپ</button>
-      ${hasRemoteImages ? '<button class="primary" id="imgBtn">🖼 نمایش عکس‌های ایمیل</button>' : ""}
+      <button id="desktopBtn">🖥️ حالت دسکتاپ</button>
+      ${hasRemoteImages ? '<button class="primary" id="imgBtn">🖼️ نمایش عکس‌های ایمیل</button>' : ""}
       <button id="fullBtn">⛶ تمام‌صفحه</button>
     </div>
     <iframe id="mail" sandbox="allow-popups allow-popups-to-escape-sandbox" title="متن ایمیل"></iframe>

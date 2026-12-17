@@ -67,6 +67,11 @@ def chunk_text(text, limit=MAX_TG_LEN):
         cut = rest.rfind("\n", 0, limit)
         if cut < limit // 3:
             cut = limit
+            # Never cut inside an HTML entity (&amp; etc.): Telegram
+            # would reject the whole message for bad parse.
+            amp = rest.rfind("&", max(0, cut - 12), cut)
+            if amp != -1 and ";" not in rest[amp:cut]:
+                cut = amp
         chunks.append(rest[:cut])
         rest = rest[cut:].lstrip("\n") if cut != limit else rest[cut:]
     if rest:
@@ -103,7 +108,8 @@ _RICH_BLOCK = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
                "figure", "figcaption", "footer"}
 _RICH_AS_P = {"div", "section", "article", "header", "main", "center",
               "address", "fieldset"}
-_RICH_VOID = {"br", "hr", "img"}
+_RICH_VOID = {"br", "hr", "img", "meta", "link", "input", "source",
+              "embed", "area", "base", "col", "track", "wbr"}
 
 
 def _rich_href(value):
@@ -155,7 +161,7 @@ class _RichConverter(HTMLParser):
         elif tag == "img":
             src = _rich_href(attr.get("src"))
             alt = attr.get("alt", "").strip()
-            label = "🖼 " + (alt or "تصویر")
+            label = "🖼️ " + (alt or "تصویر")
             if src:
                 self.out.append('<a href="%s">%s</a>' % (
                     html.escape(src, quote=True), html_escape(label)))
@@ -499,15 +505,16 @@ def decode_callback(data):
             return "toggle_star", (int(parts[1]),)
         if head == "att" and len(parts) == 2:
             return "attachments", (int(parts[1]),)
-        if head == "cr" and len(parts) == 2:
+        if head == "cr" and len(parts) == 2 and int(parts[1]) >= 0:
             return "create_random", (int(parts[1]),)
-        if head == "cn" and len(parts) == 2:
+        if head == "cn" and len(parts) == 2 and int(parts[1]) >= 0:
             return "create_custom", (int(parts[1]),)
-        if head == "d" and len(parts) == 2:
+        if head == "d" and len(parts) == 2 and int(parts[1]) >= 0:
             return "domain", (int(parts[1]),)
         if head == "v" and len(parts) == 2:
             return "view", (int(parts[1]),)
-        if head in ("x", "y") and len(parts) == 3 and parts[2]:
+        if head in ("x", "y") and len(parts) == 3 and parts[2] \
+                and int(parts[1]) >= 0:
             return ("delete_ask" if head == "x" else "delete_yes"), (int(parts[1]), parts[2])
         if head == "a" and len(parts) == 2 and valid_address(parts[1]):
             return "address_inbox", (parts[1].strip().lower(), 1)
@@ -725,13 +732,16 @@ class Telegram:
             payload["reply_markup"] = {"inline_keyboard": keyboard}
         try:
             return self.call("editMessageText", payload)
-        except ApiError:
+        except ApiError as e:
+            if "not modified" in str(e).lower():
+                return None  # double-tap: screen already shows this
             return self.send(chat_id, text, keyboard)
 
     def send_document(self, chat_id, filename, data, content_type=None):
         """Multipart sendDocument (stdlib only)."""
         boundary = "----museBoundary7MA4YWxkTrZu0gW"
-        safe_name = str(filename or "attachment").replace('"', "").replace("\\", "/").split("/")[-1] or "attachment"
+        safe_name = re.sub(r'[\x00-\x1f\x7f"\\/]', "_",
+                           str(filename or "attachment"))[:120] or "attachment"
         head = ("--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%s\r\n"
                 "--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
                 "Content-Type: %s\r\n\r\n"
@@ -813,7 +823,7 @@ class Cloudflare:
 def main_keyboard():
     return [
         [{"text": "📧 ساخت ایمیل جدید", "callback_data": CB_CREATE}],
-        [{"text": "🗑 ایمیل‌های من (حذف)", "callback_data": CB_LIST}],
+        [{"text": "🗑️ ایمیل‌های من (حذف)", "callback_data": CB_LIST}],
         [{"text": "📥 صندوق ورودی", "callback_data": CB_INBOX}],
         [{"text": "🔎 جست‌وجو", "callback_data": CB_SEARCH},
          {"text": "⭐ ستاره‌دارها", "callback_data": CB_STARRED}],
@@ -851,9 +861,13 @@ def is_bot_rule(rule, worker_name):
     return False
 
 
+def _clip(text, limit):
+    text = str(text or "")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
 def email_list_label(row):
-    subject = (row.get("subject") or "(بدون موضوع)")[:40]
-    sender = (row.get("sender") or "")[:30]
+    subject = _clip(row.get("subject") or "(بدون موضوع)", 32)
+    sender = _clip(row.get("sender") or "", 22)
     icon = "✉️" if row.get("is_read") else "🔵"
     star = "⭐ " if row.get("is_starred") else ""
     return "%s %s%s — %s" % (icon, star, subject, sender)
@@ -1132,7 +1146,7 @@ class Bot:
         for zi, _domain, rule in items[:50]:
             data = cb_delete_ask(zi, str(rule["id"]))
             if callback_ok(data):
-                rows.append([{"text": "🗑 " + rule_address(rule), "callback_data": data}])
+                rows.append([{"text": "🗑️ " + rule_address(rule), "callback_data": data}])
         rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
         self.tg.edit(chat_id, message_id,
                      "ایمیل‌های تو (%d):\nبرای حذف، روی هرکدام بزن:" % len(items), rows)
@@ -1464,6 +1478,10 @@ class Bot:
             except Exception:
                 pass  # fall back to the classic chunked message below
         chunks = chunk_text(self.format_email(rows_db[0]))
+        if len(chunks) > 10:
+            chunks = chunks[:10]
+            chunks[-1] += ("\n\n… ادامه ایمیل طولانی است؛ "
+                           "نسخه کامل را با «🌐 مشاهده در مرورگر» ببین.")
         for i, chunk in enumerate(chunks):
             kb = keyboard if i == len(chunks) - 1 else None
             sent = self.tg.send(chat_id, chunk, kb)
@@ -1474,10 +1492,11 @@ class Bot:
         subject = parsed["subject"] or row.get("subject") or "(بدون موضوع)"
         text = ("📩 <b>ایمیل جدید</b>\n"
                 "از: <code>%s</code>\nبه: <code>%s</code>\nموضوع: <b>%s</b>\n\n%s"
-                % (html_escape(row.get("sender") or parsed["sender"]),
-                   html_escape(row.get("recipient") or parsed["recipient"]),
-                   html_escape(subject), html_escape(parsed["preview"])))
-        keyboard = [[{"text": "👁 مشاهده محتوا", "callback_data": cb_view(row["id"])}],
+                % (html_escape(_clip(row.get("sender") or parsed["sender"], 100)),
+                   html_escape(_clip(row.get("recipient") or parsed["recipient"], 100)),
+                   html_escape(_clip(subject, 200)),
+                   html_escape(_clip(parsed["preview"], 500))))
+        keyboard = [[{"text": "👁️ مشاهده محتوا", "callback_data": cb_view(row["id"])}],
                     [{"text": "🌐 مشاهده در مرورگر",
                       "url": view_url(self.cfg, row["id"])}]]
         if parsed["attachments"]:
@@ -1508,9 +1527,9 @@ class Bot:
                          "برای حذف، روی پیام ایمیل ریپلای کن و بنویس: حذف",
                          back_keyboard())
             return
-        text = ("🗑 این ایمیل حذف شود؟\nموضوع: <b>%s</b>\nاز: <code>%s</code>"
-                % (html_escape(row.get("subject") or "(بدون موضوع)"),
-                   html_escape(row.get("sender") or "")))
+        text = ("🗑️ این ایمیل حذف شود؟\nموضوع: <b>%s</b>\nاز: <code>%s</code>"
+                % (html_escape(_clip(row.get("subject") or "(بدون موضوع)", 200)),
+                   html_escape(_clip(row.get("sender") or "", 100))))
         keyboard = [[{"text": "✅ بله، حذف شود",
                       "callback_data": cb_delete_email(row["id"])},
                      {"text": "❌ نه", "callback_data": CB_CANCEL}]]
@@ -1590,7 +1609,13 @@ class Bot:
     def handle_message(self, msg):
         chat_id = (msg.get("chat") or {}).get("id")
         text = (msg.get("text") or "").strip()
+        if not text:
+            return  # photo/sticker/etc: keep any pending input alive
         if is_delete_word(text):
+            try:
+                self.set_bot_state("pending_action", "")
+            except Exception:
+                pass
             reply = msg.get("reply_to_message") or {}
             if reply.get("message_id"):
                 self.ask_delete_email_by_reply(chat_id, reply["message_id"])
@@ -1618,6 +1643,10 @@ class Bot:
         message_id = (cb.get("message") or {}).get("message_id")
         action, args = decode_callback(cb.get("data"))
         if action == CB_HOME or action == CB_CANCEL:
+            try:
+                self.set_bot_state("pending_action", "")
+            except Exception:
+                pass
             self.show_home(chat_id, message_id)
         elif action == CB_CREATE:
             self.show_domains(chat_id, message_id)
