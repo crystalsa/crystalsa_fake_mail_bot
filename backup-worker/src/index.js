@@ -63,6 +63,149 @@ export function stripHtml(htmlText) {
   return text.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// ------------------------------------------------------- rich messages
+// Bot API 10.1+ Rich Messages: email HTML is converted to the allowlisted
+// Rich HTML tag set (no CSS, no scripts). External images are NOT embedded
+// (they would auto-load from the sender's server = tracking); they become
+// tappable links instead. Anything Telegram rejects falls back to the
+// classic chunked message in showEmail. Mirrors main.py.
+
+export const RICH_MAX_LEN = 30000;
+const RICH_SKIP = new Set(["script", "style", "head", "title", "meta", "link",
+  "noscript", "iframe", "form", "input", "button", "select", "textarea",
+  "svg", "object", "embed", "video", "audio", "source"]);
+const RICH_INLINE = new Set(["b", "strong", "i", "em", "u", "ins", "s",
+  "strike", "del", "code", "mark", "sub", "sup"]);
+const RICH_BLOCK = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "ul",
+  "ol", "li", "blockquote", "pre", "table", "thead", "tbody", "tfoot", "tr",
+  "th", "td", "caption", "details", "summary", "figure", "figcaption", "footer"]);
+const RICH_AS_P = new Set(["div", "section", "article", "header", "main",
+  "center", "address", "fieldset"]);
+const RICH_VOID = new Set(["br", "hr", "img", "meta", "link", "input", "source"]);
+
+function richHref(value) {
+  const href = String(value || "").trim();
+  return /^(https?:\/\/|mailto:|tel:)/i.test(href) ? href : "";
+}
+
+function decodeEntities(text) {
+  return String(text)
+    .replace(/&nbsp;/gi, " ").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&amp;/gi, "&");
+}
+
+export function emailHtmlToRich(htmlText) {
+  if (!htmlText) return "";
+  const out = [];
+  const stack = [];
+  let skipDepth = 0;
+  let blocks = 0;
+  const closeTo = (tag) => {
+    if (!stack.includes(tag)) return;
+    while (stack.length) {
+      const top = stack.pop();
+      out.push(`</${top}>`);
+      if (top === tag) break;
+    }
+  };
+  const open = (tag, attrs = "") => {
+    if (RICH_BLOCK.has(tag) && tag !== "li") closeTo("p");
+    if (RICH_BLOCK.has(tag)) blocks++;
+    out.push(`<${tag}${attrs}>`);
+    stack.push(tag);
+  };
+  const tokenRe = /<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>|[^<]+|</g;
+  let m;
+  while ((m = tokenRe.exec(String(htmlText))) !== null) {
+    const tok = m[0];
+    if (tok.startsWith("<!--")) continue;
+    if (!tok.startsWith("<") || tok === "<") {
+      if (skipDepth) continue;
+      let data = decodeEntities(tok);
+      if (!stack.includes("pre")) data = data.replace(/\s+/g, " ");
+      if (data.trim() || (stack.includes("pre") && data)) out.push(htmlEscape(data));
+      continue;
+    }
+    const tagMatch = tok.match(/^<(\/?)([a-zA-Z0-9]+)([\s\S]*?)\/?>$/);
+    if (!tagMatch) continue;
+    const closing = tagMatch[1] === "/";
+    let tag = tagMatch[2].toLowerCase();
+    const attrText = tagMatch[3] || "";
+    const attr = {};
+    for (const am of attrText.matchAll(/([a-zA-Z-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+      attr[am[1].toLowerCase()] = decodeEntities(am[2] ?? am[3] ?? am[4] ?? "");
+    }
+    if (closing) {
+      if (skipDepth) {
+        if (!RICH_VOID.has(tag)) skipDepth--;
+        continue;
+      }
+      if (RICH_AS_P.has(tag)) tag = "p";
+      if (tag === "a" && stack.includes("a-unwrap")) {
+        while (stack.length && stack.pop() !== "a-unwrap") { /* pop */ }
+        continue;
+      }
+      if (RICH_INLINE.has(tag) || RICH_BLOCK.has(tag) || tag === "a") closeTo(tag);
+      continue;
+    }
+    if (skipDepth || RICH_SKIP.has(tag)) {
+      if (!RICH_VOID.has(tag)) skipDepth++;
+      continue;
+    }
+    if (tag === "br") out.push("<br>");
+    else if (tag === "hr") { closeTo("p"); out.push("<hr/>"); blocks++; }
+    else if (tag === "img") {
+      const src = richHref(attr.src);
+      const alt = String(attr.alt || "").trim();
+      const label = "🖼 " + (alt || "تصویر");
+      if (src) out.push(`<a href="${htmlEscape(src).replace(/"/g, "&quot;")}">${htmlEscape(label)}</a>`);
+      else if (alt) out.push(htmlEscape(label));
+    } else if (tag === "a") {
+      const href = richHref(attr.href);
+      if (href) open("a", ` href="${htmlEscape(href).replace(/"/g, "&quot;")}"`);
+      else stack.push("a-unwrap");
+    } else if (RICH_AS_P.has(tag)) {
+      open("p");
+    } else if (RICH_INLINE.has(tag) || RICH_BLOCK.has(tag)) {
+      let extra = "";
+      if (tag === "td" || tag === "th") {
+        for (const name of ["colspan", "rowspan"]) {
+          if (/^\d+$/.test(attr[name] || "")) extra += ` ${name}="${attr[name]}"`;
+        }
+        if (["left", "center", "right"].includes(attr.align)) extra += ` align="${attr.align}"`;
+      } else if (tag === "ol") {
+        if (/^\d+$/.test(attr.start || "")) extra += ` start="${attr.start}"`;
+        if (["1", "a", "A", "i", "I"].includes(attr.type)) extra += ` type="${attr.type}"`;
+        if ("reversed" in attr) extra += " reversed";
+      } else if (tag === "li" && /^-?\d+$/.test(attr.value || "")) {
+        extra += ` value="${attr.value}"`;
+      }
+      open(tag, extra);
+    }
+    // unknown tags (span, font, small, ...): unwrap, keep the text
+  }
+  while (stack.length) {
+    const top = stack.pop();
+    if (top !== "a-unwrap") out.push(`</${top}>`);
+  }
+  if (blocks > 450) return "";
+  return out.join("")
+    .replace(/<p>\s*<\/p>/g, "")
+    .replace(/(<br>\s*){3,}/g, "<br><br>")
+    .trim();
+}
+
+export function plainTextToRich(text) {
+  return String(text || "").trim().split(/\n\s*\n/)
+    .map((para) => para.trim())
+    .filter(Boolean)
+    .map((para) => `<p>${htmlEscape(para).replace(/\n/g, "<br>")}</p>`)
+    .join("");
+}
+
 export function humanSize(n) {
   n = Number(n) || 0;
   for (const unit of ["B", "KB", "MB", "GB"]) {
@@ -356,7 +499,7 @@ function walkParts(headers, body, out) {
 }
 
 export function parseEmail(rawText) {
-  const result = { subject: "", sender: "", recipient: "", date: "", text: "", attachments: [], preview: "" };
+  const result = { subject: "", sender: "", recipient: "", date: "", text: "", html: "", attachments: [], preview: "" };
   if (!rawText) return result;
   try {
     const { headers, body } = splitHeadersBody(rawText);
@@ -367,6 +510,7 @@ export function parseEmail(rawText) {
     const out = { plain: [], html: [], attachments: [] };
     walkParts(headers, body, out);
     result.attachments = out.attachments;
+    result.html = out.html.join("\n");
     let text = out.plain.filter(Boolean).join("\n").trim();
     if (!text && out.html.length) text = stripHtml(out.html.join("\n"));
     result.text = text;
@@ -422,6 +566,15 @@ function tgSend(cfg, chatId, text, keyboard) {
   const payload = { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true };
   if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
   return telegramCall(cfg, "sendMessage", payload);
+}
+
+function tgSendRich(cfg, chatId, richHtml, keyboard) {
+  const payload = {
+    chat_id: chatId,
+    rich_message: { html: richHtml, is_rtl: true, skip_entity_detection: true },
+  };
+  if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
+  return telegramCall(cfg, "sendRichMessage", payload);
 }
 
 async function tgEdit(cfg, chatId, messageId, text, keyboard) {
@@ -740,8 +893,8 @@ async function showAddressInbox(env, cfg, chatId, messageId, address, page = 1) 
     callback_data: cbView(r.id),
   }]);
   // Disabled-looking page indicator: alone in its own row, centered.
-  // Telegram has no truly disabled inline button; 'noop' just answers.
-  rows.push([{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, callback_data: CB.NOOP }]);
+  // Bot API 10.3+ DisabledButton: truly disabled, no callback.
+  rows.push([{ text: `${faDigits(page)} از ${faDigits(totalPages)}`, disabled: {} }]);
   const nav = [];
   if (page > 1) {
     const data = cbAddressPage(page - 1, addr);
@@ -781,6 +934,33 @@ export function formatEmail(row) {
   return text;
 }
 
+export function formatEmailRich(row) {
+  const parsed = parseEmail(row.raw_text || "");
+  const subject = parsed.subject || row.subject || "(بدون موضوع)";
+  const sender = parsed.sender || row.sender || "";
+  const recipient = parsed.recipient || row.recipient || "";
+  const faLine = faDatetimeLine(row.received_at);
+  const meta = [`از: <code>${htmlEscape(sender)}</code>`,
+    `به: <code>${htmlEscape(recipient)}</code>`,
+    `زمان: ${htmlEscape(row.received_at || "")}`];
+  if (faLine) meta.push(htmlEscape(faLine));
+  const parts = [`<h2>✉️ ${htmlEscape(subject)}</h2>`,
+    `<p>${meta.join("<br>")}</p>`, "<hr/>"];
+  let body = emailHtmlToRich(parsed.html);
+  if (!body) {
+    body = plainTextToRich(parsed.text || "(متن قابل خواندنی در این ایمیل پیدا نشد)");
+  }
+  parts.push(body);
+  if (parsed.attachments.length) {
+    const items = parsed.attachments.map((a) =>
+      `<li>${htmlEscape(a.name)} (${humanSize(a.size)}, ${htmlEscape(a.contentType)})</li>`).join("");
+    parts.push(`<hr/><p>📎 <b>پیوست‌ها:</b></p><ul>${items}</ul>` +
+      "<footer>پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ نسخه کامل در جیمیلِ فورواردشده است.</footer>");
+  }
+  const rich = parts.join("");
+  return rich.length <= RICH_MAX_LEN ? rich : "";
+}
+
 async function showEmail(env, cfg, chatId, emailId) {
   let row;
   try {
@@ -795,6 +975,14 @@ async function showEmail(env, cfg, chatId, emailId) {
   if (!row) {
     await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).", backKeyboard());
     return;
+  }
+  const rich = formatEmailRich(row);
+  if (rich) {
+    try {
+      const sent = await tgSendRich(cfg, chatId, rich, backKeyboard());
+      await recordBotMessage(env, chatId, sent, emailId);
+      return;
+    } catch (_) { /* fall back to the classic chunked message below */ }
   }
   const chunks = chunkText(formatEmail(row));
   for (let i = 0; i < chunks.length; i++) {

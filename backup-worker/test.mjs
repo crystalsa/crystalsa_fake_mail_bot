@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   cbAddress, cbAddressPage, cbDeleteEmail, chunkText, decodeCallback,
-  decodeEncodedWords, faDatetimeLine, faDigits, failoverDecision, formatEmail, htmlEscape,
+  decodeEncodedWords, emailHtmlToRich, faDatetimeLine, formatEmailRich, faDigits, failoverDecision, formatEmail, htmlEscape,
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, ruleAddress, validAddress,
 } from "./src/index.js";
@@ -183,4 +183,23 @@ test("fa datetime line (Jalali, Tehran)", () => {
     "📅 شنبه ۱ فروردین ۱۴۰۵ - ساعت ۰۰:۰۰ تهران");
   assert.equal(faDatetimeLine("bad"), "");
   assert.equal(faDatetimeLine(""), "");
+});
+
+test("email HTML to rich HTML", () => {
+  const out = emailHtmlToRich(
+    "<html><head><style>x{}</style><script>alert(1)</" + "script></head>" +
+    '<body><h1>سلام</h1><p>متن <b>مهم</b> و <a href="https://example.com">لینک</a> و ' +
+    '<a href="javascript:evil()">بد</a></p><div>خط دوم</div>' +
+    '<img src="https://tracker.example/p.gif" alt="لوگو"></body></html>');
+  assert.ok(out.includes("<h1>سلام</h1>"));
+  assert.ok(out.includes('<a href="https://example.com">لینک</a>'));
+  assert.ok(!out.includes("javascript:"));
+  assert.ok(!out.includes("alert"));
+  assert.ok(out.includes('<a href="https://tracker.example/p.gif">🖼 لوگو</a>'));
+  assert.ok(!out.includes("<img"));
+  assert.equal(emailHtmlToRich(""), "");
+  assert.equal(emailHtmlToRich("<p>بدون بستن <b>بولد"), "<p>بدون بستن <b>بولد</b></p>");
+  const raw = "From: a@b.c\r\nSubject: T\r\nContent-Type: text/html\r\n\r\n<p>بدنه</p>";
+  assert.ok(formatEmailRich({ raw_text: raw, received_at: "2026-12-16T18:03:00Z" })
+    .includes("۲۵ آذر ۱۴۰۵"));
 });

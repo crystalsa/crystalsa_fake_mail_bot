@@ -276,3 +276,20 @@ class TestPaginationAndDeleteWord(unittest.TestCase):
                          "📅 شنبه ۱ فروردین ۱۴۰۵ - ساعت ۰۰:۰۰ تهران")
         self.assertEqual(main.fa_datetime_line("bad"), "")
         self.assertEqual(main.fa_datetime_line(""), "")
+
+    def test_email_html_to_rich(self):
+        out = main.email_html_to_rich(
+            '<html><head><style>x{}</style><script>alert(1)</script></head>'
+            '<body><h1>سلام</h1><p>متن <b>مهم</b> و '
+            '<a href="https://example.com">لینک</a> و '
+            '<a href="javascript:evil()">بد</a></p><div>خط دوم</div>'
+            '<img src="https://tracker.example/p.gif" alt="لوگو"></body></html>')
+        self.assertIn("<h1>سلام</h1>", out)
+        self.assertIn('<a href="https://example.com">لینک</a>', out)
+        self.assertNotIn("javascript:", out)
+        self.assertNotIn("alert", out)
+        self.assertIn('<a href="https://tracker.example/p.gif">🖼 لوگو</a>', out)
+        self.assertNotIn("<img", out)
+        self.assertEqual(main.email_html_to_rich(""), "")
+        self.assertEqual(main.email_html_to_rich("<p>بدون بستن <b>بولد"),
+                         "<p>بدون بستن <b>بولد</b></p>")

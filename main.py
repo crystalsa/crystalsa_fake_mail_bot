@@ -15,6 +15,7 @@ crystalsa-email-telegram-bot
 """
 import datetime
 import html
+from html.parser import HTMLParser
 import json
 import os
 import random
@@ -81,6 +82,175 @@ def strip_html(html_text):
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
+# ------------------------------------------------------- rich messages
+# Bot API 10.1+ Rich Messages: email HTML is converted to the allowlisted
+# Rich HTML tag set (no CSS, no scripts). External images are NOT embedded
+# (they would auto-load from the sender's server = tracking); they become
+# tappable links instead. Anything Telegram rejects falls back to the
+# classic chunked message in show_email.
+
+RICH_MAX_LEN = 30000
+_RICH_SKIP = {"script", "style", "head", "title", "meta", "link", "noscript",
+              "iframe", "form", "input", "button", "select", "textarea",
+              "svg", "object", "embed", "video", "audio", "source"}
+_RICH_INLINE = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
+                "code", "mark", "sub", "sup"}
+_RICH_BLOCK = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+               "blockquote", "pre", "table", "thead", "tbody", "tfoot",
+               "tr", "th", "td", "caption", "details", "summary",
+               "figure", "figcaption", "footer"}
+_RICH_AS_P = {"div", "section", "article", "header", "main", "center",
+              "address", "fieldset"}
+_RICH_VOID = {"br", "hr", "img"}
+
+
+def _rich_href(value):
+    href = str(value or "").strip()
+    if re.match(r"(?i)^(https?://|mailto:|tel:)", href):
+        return href
+    return ""
+
+
+class _RichConverter(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self.stack = []
+        self.skip_depth = 0
+        self.blocks = 0
+
+    def _close_to(self, tag):
+        if tag not in self.stack:
+            return
+        while self.stack:
+            top = self.stack.pop()
+            self.out.append("</%s>" % top)
+            if top == tag:
+                break
+
+    def _open(self, tag, attrs=""):
+        # A block cannot live inside <p>: close an open paragraph first.
+        if tag in _RICH_BLOCK and "p" in self.stack and tag != "li":
+            self._close_to("p")
+        if tag in _RICH_BLOCK:
+            self.blocks += 1
+        self.out.append("<%s%s>" % (tag, attrs))
+        self.stack.append(tag)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attr = {k.lower(): (v or "") for k, v in attrs}
+        if self.skip_depth or tag in _RICH_SKIP:
+            if tag not in _RICH_VOID:
+                self.skip_depth += 1
+            return
+        if tag == "br":
+            self.out.append("<br>")
+        elif tag == "hr":
+            self._close_to("p")
+            self.out.append("<hr/>")
+            self.blocks += 1
+        elif tag == "img":
+            src = _rich_href(attr.get("src"))
+            alt = attr.get("alt", "").strip()
+            label = "🖼 " + (alt or "تصویر")
+            if src:
+                self.out.append('<a href="%s">%s</a>' % (
+                    html.escape(src, quote=True), html_escape(label)))
+            elif alt:
+                self.out.append(html_escape(label))
+        elif tag == "a":
+            href = _rich_href(attr.get("href"))
+            if href:
+                self._open("a", ' href="%s"' % html.escape(href, quote=True))
+            else:
+                self.stack.append("a-unwrap")
+        elif tag in _RICH_AS_P:
+            self._open("p")
+            self.stack[-1] = "p"
+        elif tag in _RICH_INLINE or tag in _RICH_BLOCK:
+            extra = ""
+            if tag in ("td", "th"):
+                for name in ("colspan", "rowspan"):
+                    if attr.get(name, "").isdigit():
+                        extra += ' %s="%s"' % (name, attr[name])
+                if attr.get("align") in ("left", "center", "right"):
+                    extra += ' align="%s"' % attr["align"]
+            elif tag == "ol":
+                if attr.get("start", "").isdigit():
+                    extra += ' start="%s"' % attr["start"]
+                if attr.get("type") in ("1", "a", "A", "i", "I"):
+                    extra += ' type="%s"' % attr["type"]
+                if "reversed" in attr:
+                    extra += " reversed"
+            elif tag == "li" and attr.get("value", "").lstrip("-").isdigit():
+                extra += ' value="%s"' % attr["value"]
+            self._open(tag, extra)
+        # unknown tags (span, font, small, ...): unwrap, keep the text
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag.lower() not in _RICH_VOID and not self.skip_depth:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self.skip_depth:
+            if tag not in _RICH_VOID:
+                self.skip_depth -= 1
+            return
+        if tag in _RICH_AS_P:
+            tag = "p"
+        if tag == "a" and "a-unwrap" in self.stack:
+            while self.stack:
+                if self.stack.pop() == "a-unwrap":
+                    break
+            return
+        if tag in _RICH_INLINE or tag in _RICH_BLOCK or tag == "a":
+            self._close_to(tag)
+
+    def handle_data(self, data):
+        if self.skip_depth:
+            return
+        if "pre" not in self.stack:
+            data = re.sub(r"\s+", " ", data)
+        if data.strip() or ("pre" in self.stack and data):
+            self.out.append(html_escape(data))
+
+    def result(self):
+        while self.stack:
+            top = self.stack.pop()
+            if top != "a-unwrap":
+                self.out.append("</%s>" % top)
+        text = "".join(self.out)
+        text = re.sub(r"<p>\s*</p>", "", text)
+        text = re.sub(r"(<br>\s*){3,}", "<br><br>", text)
+        return text.strip()
+
+
+def email_html_to_rich(html_text):
+    """Convert an email's HTML body to Rich HTML; '' when nothing usable."""
+    if not html_text:
+        return ""
+    conv = _RichConverter()
+    try:
+        conv.feed(str(html_text))
+        conv.close()
+    except Exception:
+        return ""
+    if conv.blocks > 450:
+        return ""
+    return conv.result()
+
+
+def plain_text_to_rich(text):
+    paras = []
+    for para in re.split(r"\n\s*\n", str(text or "").strip()):
+        para = para.strip()
+        if para:
+            paras.append("<p>%s</p>" % html_escape(para).replace("\n", "<br>"))
+    return "".join(paras)
+
 
 def _part_text(part):
     try:
@@ -100,7 +270,7 @@ def parse_email(raw_text):
     attachments=[{name,size,content_type}], preview). Never raises.
     """
     result = {"subject": "", "sender": "", "recipient": "", "date": "",
-              "text": "", "attachments": [], "preview": ""}
+              "text": "", "html": "", "attachments": [], "preview": ""}
     if not raw_text:
         return result
     try:
@@ -142,6 +312,7 @@ def parse_email(raw_text):
                 html_body.append(_part_text(part))
         except Exception:
             continue
+    result["html"] = "\n".join(html_body)
     body = "\n".join(p for p in plain if p).strip()
     if not body and html_body:
         body = strip_html("\n".join(html_body))
@@ -493,6 +664,14 @@ class Telegram:
         if keyboard is not None:
             payload["reply_markup"] = {"inline_keyboard": keyboard}
         return self.call("sendMessage", payload)
+
+    def send_rich(self, chat_id, rich_html, keyboard=None):
+        payload = {"chat_id": chat_id,
+                   "rich_message": {"html": rich_html, "is_rtl": True,
+                                    "skip_entity_detection": True}}
+        if keyboard is not None:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        return self.call("sendRichMessage", payload)
 
     def edit(self, chat_id, message_id, text, keyboard=None):
         payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
@@ -879,9 +1058,9 @@ class Bot:
             rows.append([{"text": "✉️ %s — %s" % (subject, sender),
                           "callback_data": cb_view(r["id"])}])
         # Disabled-looking page indicator: alone in its own row, centered.
-        # Telegram has no truly disabled inline button; 'noop' just answers.
+        # Bot API 10.3+ DisabledButton: truly disabled, no callback.
         rows.append([{"text": "%s از %s" % (fa_digits(page), fa_digits(total_pages)),
-                      "callback_data": CB_NOOP}])
+                          "disabled": {}}])
         nav = []
         if page > 1:
             data = cb_address_page(page - 1, address)
@@ -924,6 +1103,37 @@ class Bot:
             text += "\n".join(lines)
         return text
 
+    def format_email_rich(self, row):
+        """Rich HTML for sendRichMessage, or '' to fall back to plain chunks."""
+        parsed = parse_email(row.get("raw_text") or "")
+        subject = parsed["subject"] or row.get("subject") or "(بدون موضوع)"
+        sender = parsed["sender"] or row.get("sender") or ""
+        recipient = parsed["recipient"] or row.get("recipient") or ""
+        fa_line = fa_datetime_line(row.get("received_at"))
+        meta = ["از: <code>%s</code>" % html_escape(sender),
+                "به: <code>%s</code>" % html_escape(recipient),
+                "زمان: %s" % html_escape(row.get("received_at") or "")]
+        if fa_line:
+            meta.append(html_escape(fa_line))
+        parts = ["<h2>✉️ %s</h2>" % html_escape(subject),
+                 "<p>%s</p>" % "<br>".join(meta), "<hr/>"]
+        body = email_html_to_rich(parsed.get("html"))
+        if not body:
+            body = plain_text_to_rich(
+                parsed["text"] or "(متن قابل خواندنی در این ایمیل پیدا نشد)")
+        parts.append(body)
+        if parsed["attachments"]:
+            items = "".join(
+                "<li>%s (%s, %s)</li>" % (html_escape(a["name"]),
+                                          human_size(a["size"]),
+                                          html_escape(a["content_type"]))
+                for a in parsed["attachments"])
+            parts.append("<hr/><p>📎 <b>پیوست‌ها:</b></p><ul>%s</ul>"
+                         "<footer>پیوست‌ها در تلگرام نمایش داده نمی‌شوند؛ "
+                         "نسخه کامل در جیمیلِ فورواردشده است.</footer>" % items)
+        rich = "".join(parts)
+        return rich if len(rich) <= RICH_MAX_LEN else ""
+
     def show_email(self, chat_id, email_id):
         try:
             rows_db = self.cf.d1_query(
@@ -937,6 +1147,14 @@ class Bot:
             self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
                          back_keyboard())
             return
+        rich = self.format_email_rich(rows_db[0])
+        if rich:
+            try:
+                sent = self.tg.send_rich(chat_id, rich, back_keyboard())
+                self.record_bot_message(chat_id, sent, email_id)
+                return
+            except Exception:
+                pass  # fall back to the classic chunked message below
         chunks = chunk_text(self.format_email(rows_db[0]))
         for i, chunk in enumerate(chunks):
             kb = back_keyboard() if i == len(chunks) - 1 else None
