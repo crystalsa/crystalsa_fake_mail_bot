@@ -475,7 +475,7 @@ CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP = \
     "home", "create", "list", "inbox", "cancel", "noop"
 CB_SEARCH, CB_STARRED = "search", "starred"
 CB_WISP_OK = "wisp_ok"
-WISPBYTE_PANEL_URL = "https://wispbyte.com/"
+WISPBYTE_PANEL_URL = "https://wispbyte.com/client"
 WISPBYTE_CYCLE_DAYS = 14
 
 def wispbyte_days_left(anchor, now):

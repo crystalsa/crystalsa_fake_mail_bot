@@ -1680,7 +1680,7 @@ async function maybeSendWispbyteReminder(env, cfg, state) {
   const today = tehranDate(now);
   if (state.wispbyte_last_reminder === today) return;
   await tgSend(cfg, cfg.ownerId, WISPBYTE_REMINDERS[daysLeft], [
-    [{ text: "🌐 ورود به پنل Wispbyte", url: "https://wispbyte.com/" }],
+    [{ text: "🌐 ورود به پنل Wispbyte", url: "https://wispbyte.com/client" }],
     [{ text: "✅ وارد پنل شدم", callback_data: "wisp_ok" }],
   ]);
   await setBotState(env, "wispbyte_last_reminder", today);
