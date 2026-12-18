@@ -45,7 +45,8 @@ export default {
     // real mail is never lost during setup/migration.
     try {
       const row = await env.DB.prepare(
-        "SELECT 1 AS x FROM addresses WHERE lower(address) = lower(?)"
+        "SELECT 1 AS x FROM addresses WHERE lower(address) = lower(?) " +
+        "AND (expires_at IS NULL OR expires_at > unixepoch())"
       ).bind(recipient).first();
       if (!row) {
         const table = await env.DB.prepare(

@@ -8,6 +8,7 @@ import {
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
   validLocalPart, emailKeyboard, sanitizeFilename, blockRemoteImages,
   truncateText, wispbyteDaysLeft, extractOtpCode, senderKey,
+  parsePendingCustomName,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -330,4 +331,98 @@ test("extractOtpCode english, persian, none, year", () => {
   assert.deepEqual(decodeCallback("blk:7"), { action: "toggle_block", args: [7] });
   assert.equal(senderKey("Shop <NoReply@Example.COM>"), "noreply@example.com");
   assert.equal(senderKey("plain@example.com"), "plain@example.com");
+});
+
+test("expiry, bulk, read-all and stats callbacks", () => {
+  assert.deepEqual(decodeCallback("exp:1:0"),
+    { action: "expiry_random", args: [1, 0] });
+  assert.deepEqual(decodeCallback("exp:0:720"),
+    { action: "expiry_random", args: [0, 720] });
+  assert.deepEqual(decodeCallback("expc:1:24"),
+    { action: "expiry_custom", args: [1, 24] });
+  assert.equal(decodeCallback("exp:0:5").action, "unknown");
+  assert.deepEqual(decodeCallback("bulkdel:Shop@Crystalsa.IR"),
+    { action: "bulk_delete_ask", args: ["shop@crystalsa.ir"] });
+  assert.deepEqual(decodeCallback("bulkdely:a@b.ir"),
+    { action: "bulk_delete_yes", args: ["a@b.ir"] });
+  assert.deepEqual(decodeCallback("readall:a@b.ir"),
+    { action: "read_all", args: ["a@b.ir"] });
+  assert.equal(decodeCallback("bulkdel:not-an-address").action, "unknown");
+  assert.deepEqual(decodeCallback("stats"), { action: "stats", args: [] });
+});
+
+test("parsePendingCustomName: domain lock and 600s expiry", () => {
+  const now = 1_800_000_000;
+  assert.equal(parsePendingCustomName(`shop|1|${now - 599}`, 1, now), "shop");
+  assert.equal(parsePendingCustomName(`shop|1|${now - 600}`, 1, now), "");
+  assert.equal(parsePendingCustomName(`shop|1|${now}`, 0, now), "");
+  assert.equal(parsePendingCustomName(`shop|1|${now + 5}`, 1, now), "");
+  assert.equal(parsePendingCustomName("shop", 1, now), ""); // legacy format
+  assert.equal(parsePendingCustomName(`-bad|0|${now}`, 0, now), "");
+  assert.equal(parsePendingCustomName(`shop|x|${now}`, 0, now), "");
+  assert.equal(parsePendingCustomName("", 0, now), "");
+  assert.equal(parsePendingCustomName(null, 0, now), "");
+});
+
+function mockDb({ state = {}, addressCount = 0, recipients = [] } = {}) {
+  const queries = [];
+  const inserts = [];
+  const db = {
+    prepare(sql) {
+      queries.push(sql);
+      let binds = [];
+      const stmt = {
+        bind(...args) { binds = args; return stmt; },
+        async run() {
+          if (sql.startsWith("INSERT INTO bot_state")) state[binds[0]] = binds[1];
+          if (sql.startsWith("INSERT OR IGNORE INTO addresses")) inserts.push(binds[0]);
+          return { meta: { changes: 1 } };
+        },
+        async first() {
+          if (sql.includes("FROM bot_state")) {
+            return binds[0] in state ? { value: state[binds[0]] } : null;
+          }
+          if (sql.includes("COUNT(*) AS c FROM addresses")) return { c: addressCount };
+          return null;
+        },
+        async all() {
+          if (sql.startsWith("PRAGMA")) return { results: [{ name: "expires_at" }] };
+          if (sql.includes("DISTINCT lower(recipient)")) {
+            return { results: recipients.map((r) => ({ r })) };
+          }
+          return { results: [] };
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts) {
+      const out = [];
+      for (const stmt of stmts) out.push(await stmt.run());
+      return out;
+    },
+  };
+  return { env: { DB: db }, state, queries, inserts };
+}
+
+test("ensureAddresses: imported flag stops resurrection", async () => {
+  // Flag set + empty table: no re-import of old recipients.
+  let mod = await import("./src/index.js?ensure=flag-set");
+  let m = mockDb({ state: { addresses_imported: "1" }, recipients: ["old@x.ir"] });
+  await mod.ensureAddresses(m.env, { domains: [] });
+  assert.deepEqual(m.inserts, []);
+  assert.ok(!m.queries.some((q) => q.includes("DISTINCT")));
+
+  // No flag + non-empty table: set flag, no import.
+  mod = await import("./src/index.js?ensure=nonempty");
+  m = mockDb({ addressCount: 2, recipients: ["old@x.ir"] });
+  await mod.ensureAddresses(m.env, { domains: [] });
+  assert.equal(m.state.addresses_imported, "1");
+  assert.deepEqual(m.inserts, []);
+
+  // No flag + empty table: one-time import, then flag set.
+  mod = await import("./src/index.js?ensure=import");
+  m = mockDb({ recipients: ["old@x.ir"] });
+  await mod.ensureAddresses(m.env, { domains: [] });
+  assert.deepEqual(m.inserts, ["old@x.ir"]);
+  assert.equal(m.state.addresses_imported, "1");
 });

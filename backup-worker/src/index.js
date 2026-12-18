@@ -250,7 +250,8 @@ export function humanSize(n) {
 // Callback data format is identical to main.py so buttons sent by either
 // instance keep working on the other.
 export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox",
-  CANCEL: "cancel", NOOP: "noop", SEARCH: "search", STARRED: "starred" };
+  CANCEL: "cancel", NOOP: "noop", SEARCH: "search", STARRED: "starred",
+  STATS: "stats" };
 export const cbDomain = (i) => `d:${Number(i)}`;
 export const cbView = (id) => `v:${Number(id)}`;
 export const cbDeleteAsk = (address) => `x:${String(address).trim().toLowerCase()}`;
@@ -268,6 +269,9 @@ export const cbSearchPage = (page) => `qp:${Number(page)}`;
 export const cbListPage = (page) => `lp:${Number(page)}`;
 export const cbInboxPage = (page) => `ip:${Number(page)}`;
 export const cbBlock = (id) => `blk:${Number(id)}`;
+export const EXPIRY_HOURS = [0, 1, 24, 720];
+export const cbExpiry = (i, hours) => `exp:${Number(i)}:${Number(hours)}`;
+export const cbExpiryCustom = (i, hours) => `expc:${Number(i)}:${Number(hours)}`;
 
 export const INBOX_PAGE_SIZE = 5;
 export const ADDRESS_PAGE_SIZE = 10;
@@ -406,7 +410,7 @@ export function decodeCallback(data) {
     const parts = String(data ?? "").split(":");
     const head = parts[0];
     if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL, CB.NOOP,
-         CB.SEARCH, CB.STARRED, "wisp_ok"].includes(head) && parts.length === 1) {
+         CB.SEARCH, CB.STARRED, CB.STATS, "wisp_ok"].includes(head) && parts.length === 1) {
       return { action: head, args: [] };
     }
     if (head === "d" && parts.length === 2 && /^\d+$/.test(parts[1])) {
@@ -451,6 +455,17 @@ export function decodeCallback(data) {
     if ((head === "cr" || head === "cn") && parts.length === 2 && /^\d+$/.test(parts[1])) {
       return { action: head === "cr" ? "create_random" : "create_custom",
                args: [Number(parts[1])] };
+    }
+    if ((head === "exp" || head === "expc") && parts.length === 3 &&
+        /^\d+$/.test(parts[1]) && EXPIRY_HOURS.includes(Number(parts[2]))) {
+      return { action: head === "exp" ? "expiry_random" : "expiry_custom",
+               args: [Number(parts[1]), Number(parts[2])] };
+    }
+    if ((head === "bulkdel" || head === "bulkdely" || head === "readall") &&
+        parts.length === 2 && validAddress(parts[1])) {
+      return { action: head === "bulkdel" ? "bulk_delete_ask"
+               : head === "bulkdely" ? "bulk_delete_yes" : "read_all",
+               args: [parts[1].trim().toLowerCase()] };
     }
   } catch (_) { /* fall through */ }
   return { action: "unknown", args: [] };
@@ -814,16 +829,30 @@ export function ensureAddresses(env, cfg) {
         "CREATE TABLE IF NOT EXISTS addresses " +
         "(address TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '')"
       ).run();
+      const { results: cols } = await env.DB.prepare(
+        "PRAGMA table_info(addresses)").all();
+      if (!(cols || []).some((c) => String(c.name) === "expires_at")) {
+        await env.DB.prepare(
+          "ALTER TABLE addresses ADD COLUMN expires_at INTEGER").run();
+      }
+      await ensureBotState(env);
+      const imported = await getStateValue(env, "addresses_imported");
+      if (imported !== null && String(imported) !== "") return;
       const row = await env.DB.prepare(
         "SELECT COUNT(*) AS c FROM addresses").first();
-      if (Number(row?.c || 0) > 0) return;
+      if (Number(row?.c || 0) > 0) {
+        await setBotState(env, "addresses_imported", "1");
+        return;
+      }
       const found = new Set();
+      let migrationFailed = false;
       try {
         for (const { rule } of await collectMyRules(cfg)) {
           const address = ruleAddress(rule).trim().toLowerCase();
           if (validAddress(address)) found.add(address);
         }
       } catch (err) {
+        migrationFailed = true;
         console.error("addresses migration (rules) failed:", err.message || err);
       }
       try {
@@ -833,6 +862,7 @@ export function ensureAddresses(env, cfg) {
           if (validAddress(r.r)) found.add(String(r.r).trim().toLowerCase());
         }
       } catch (err) {
+        migrationFailed = true;
         console.error("addresses migration (recipients) failed:", err.message || err);
       }
       const now = new Date().toISOString();
@@ -842,6 +872,12 @@ export function ensureAddresses(env, cfg) {
           env.DB.prepare(
             "INSERT OR IGNORE INTO addresses (address, created_at) VALUES (?, ?)")
             .bind(address, now)));
+      }
+      // Only mark the one-time import done after it actually ran, so an
+      // intentionally empty table never resurrects deleted addresses,
+      // while a failed migration can still retry in a fresh isolate.
+      if (!migrationFailed) {
+        await setBotState(env, "addresses_imported", "1");
       }
     })().catch((err) => { addressesReady = null; throw err; });
   }
@@ -855,10 +891,14 @@ async function addressExists(env, address) {
   return !!row;
 }
 
-async function insertAddress(env, address) {
+async function insertAddress(env, address, expiresAt = null) {
   await env.DB.prepare(
-    "INSERT INTO addresses (address, created_at) VALUES (?, ?)")
-    .bind(address, new Date().toISOString()).run();
+    "INSERT INTO addresses (address, created_at, expires_at) VALUES (?, ?, ?)")
+    .bind(address, new Date().toISOString(), expiresAt).run();
+}
+
+function expiryTimestamp(hours) {
+  return hours > 0 ? Math.floor(Date.now() / 1000) + hours * 3600 : null;
 }
 
 // Blocked senders: mail from them is dropped by the email Worker
@@ -905,6 +945,27 @@ async function clearPending(env) {
   await setBotState(env, "pending_at", 0);
 }
 
+/** pending_custom_name = "name|domainIndex|unixTs"; valid for 600s and
+ * only for the domain it was entered for. Returns the name or "". */
+export function parsePendingCustomName(value, domainIndex, now) {
+  const parts = String(value ?? "").split("|");
+  if (parts.length !== 3) return "";
+  const [rawName, rawDomain, rawTs] = parts;
+  const name = rawName.trim().toLowerCase();
+  const ts = Number(rawTs);
+  const age = Number(now) - ts;
+  if (!validLocalPart(name)) return "";
+  if (!/^\d+$/.test(rawDomain.trim()) ||
+      Number(rawDomain) !== Number(domainIndex)) return "";
+  if (!Number.isFinite(ts) || age < 0 || age >= 600) return "";
+  return name;
+}
+
+async function clearPendingCustomName(env) {
+  await ensureBotState(env);
+  await setBotState(env, "pending_custom_name", "");
+}
+
 async function ensureBotMessages(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS bot_messages (" +
@@ -939,6 +1000,7 @@ function mainKeyboard() {
     [{ text: "🗑️ ایمیل‌های من (حذف)", callback_data: CB.LIST }],
     [{ text: "🔎 جست‌وجو", callback_data: CB.SEARCH },
      { text: "⭐ ستاره‌دارها", callback_data: CB.STARRED }],
+    [{ text: "📊 آمار", callback_data: CB.STATS }],
   ];
 }
 
@@ -993,16 +1055,39 @@ async function promptCustomName(env, cfg, chatId, messageId, domainIndex) {
     CUSTOM_NAME_RULES, backKeyboard());
 }
 
-async function sendCreatedMessage(cfg, chatId, address) {
+async function showExpiryChoice(cfg, chatId, messageId, domainIndex, custom) {
+  if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
+    await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
+    return;
+  }
+  const cb = custom ? cbExpiryCustom : cbExpiry;
+  const rows = [
+    [{ text: "♾️ بدون انقضا", callback_data: cb(domainIndex, 0) }],
+    [{ text: "⏳ یک ساعت", callback_data: cb(domainIndex, 1) },
+     { text: "📅 یک روز", callback_data: cb(domainIndex, 24) },
+     { text: "🗓️ یک ماه", callback_data: cb(domainIndex, 720) }],
+    [{ text: "⬅️ بازگشت", callback_data: CB.CREATE }],
+  ];
+  const text = "⏳ این آدرس کی منقضی شود؟\n" +
+    "پیش‌فرض «بدون انقضا» است؛ آدرس منقضی‌شده خودکار حذف می‌شود.";
+  if (messageId) await tgEdit(cfg, chatId, messageId, text, rows);
+  else await tgSend(cfg, chatId, text, rows);
+}
+
+async function sendCreatedMessage(cfg, chatId, address, expiresAt = null) {
   const keyboard = [
     [{ text: "📋 کپی ایمیل", copy_text: { text: address } }],
     [{ text: "📧 ساخت یکی دیگر", callback_data: CB.CREATE },
      { text: "⬅️ بازگشت", callback_data: CB.HOME }],
   ];
-  await tgSend(cfg, chatId,
-    `✅ ایمیل جدید ساخته شد:\n\n<code>${htmlEscape(address)}</code>\n\n` +
-    "روی آدرس بزن تا کپی شود. هر ایمیلی به این آدرس بیاید، " +
-    "همین‌جا در تلگرام به تو اطلاع داده می‌شود.", keyboard);
+  let text = `✅ ایمیل جدید ساخته شد:\n\n<code>${htmlEscape(address)}</code>\n\n`;
+  if (expiresAt) {
+    const line = faDatetimeLine(new Date(expiresAt * 1000).toISOString());
+    text += `⏳ انقضا: ${line.replace(/^📅 /, "")}\n\n`;
+  }
+  text += "روی آدرس بزن تا کپی شود. هر ایمیلی به این آدرس بیاید، " +
+    "همین‌جا در تلگرام به تو اطلاع داده می‌شود.";
+  await tgSend(cfg, chatId, text, keyboard);
 }
 
 async function handleCustomName(env, cfg, chatId, domainIndex, rawName) {
@@ -1029,17 +1114,56 @@ async function handleCustomName(env, cfg, chatId, domainIndex, rawName) {
         "یک اسم دیگر بفرست:", backKeyboard());
       return;
     }
-    await insertAddress(env, address);
   } catch (err) {
     await tgSend(cfg, chatId,
       `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(err.message || "خطای نامشخص"))}</code>`,
       backKeyboard());
     return;
   }
-  await sendCreatedMessage(cfg, chatId, address);
+  await ensureBotState(env);
+  await setBotState(env, "pending_custom_name",
+    `${name}|${domainIndex}|${Math.floor(Date.now() / 1000)}`);
+  await showExpiryChoice(cfg, chatId, null, domainIndex, true);
 }
 
-async function createEmail(env, cfg, chatId, domainIndex) {
+async function createCustomEmail(env, cfg, chatId, domainIndex, hours) {
+  if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
+    await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
+    return;
+  }
+  const [domain] = cfg.domains[domainIndex];
+  const stored = await getStateValue(env, "pending_custom_name");
+  const name = parsePendingCustomName(
+    stored, domainIndex, Math.floor(Date.now() / 1000));
+  // One-shot: consume it whatever happens next, so an old expiry button
+  // cannot replay the creation later.
+  await clearPendingCustomName(env).catch(() => {});
+  if (!name) {
+    await tgSend(cfg, chatId,
+      "⚠️ اسم دلخواه پیدا نشد؛ از اول شروع کن.", backKeyboard());
+    return;
+  }
+  const address = `${name}@${domain}`;
+  const expiresAt = expiryTimestamp(hours);
+  try {
+    await ensureAddresses(env, cfg);
+    if (await addressExists(env, address)) {
+      await tgSend(cfg, chatId,
+        `⚠️ این آدرس قبلاً ساخته شده است: <code>${htmlEscape(address)}</code>`,
+        backKeyboard());
+      return;
+    }
+    await insertAddress(env, address, expiresAt);
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ ساخت ایمیل ناموفق بود.\n<code>${htmlEscape(String(err.message || "خطای نامشخص"))}</code>`,
+      backKeyboard());
+    return;
+  }
+  await sendCreatedMessage(cfg, chatId, address, expiresAt);
+}
+
+async function createEmail(env, cfg, chatId, domainIndex, hours = 0) {
   if (!(domainIndex >= 0 && domainIndex < cfg.domains.length)) {
     await tgSend(cfg, chatId, "⚠️ دامنه نامعتبر است.", backKeyboard());
     return;
@@ -1051,13 +1175,13 @@ async function createEmail(env, cfg, chatId, domainIndex) {
     try {
       await ensureAddresses(env, cfg);
       if (await addressExists(env, address)) continue; // taken -> new name
-      await insertAddress(env, address);
+      await insertAddress(env, address, expiryTimestamp(hours));
     } catch (err) {
       lastError = err;
       if (String(err.message || err).toLowerCase().includes("unique")) continue;
       break;
     }
-    await sendCreatedMessage(cfg, chatId, address);
+    await sendCreatedMessage(cfg, chatId, address, expiryTimestamp(hours));
     return;
   }
   await tgSend(cfg, chatId,
@@ -1096,7 +1220,7 @@ async function showMyEmails(env, cfg, chatId, messageId, page = 1) {
     total = Number(countRow?.c || 0);
     const pg0 = paginate(total, page, ADDRESS_PAGE_SIZE);
     const { results } = await env.DB.prepare(
-      "SELECT address FROM addresses ORDER BY address LIMIT ? OFFSET ?")
+      "SELECT address, expires_at FROM addresses ORDER BY address LIMIT ? OFFSET ?")
       .bind(ADDRESS_PAGE_SIZE, pg0.offset).all();
     rowsDb = results || [];
     page = pg0.page;
@@ -1115,7 +1239,10 @@ async function showMyEmails(env, cfg, chatId, messageId, page = 1) {
   const rows = [];
   for (const r of rowsDb) {
     const data = cbDeleteAsk(r.address);
-    if (callbackOk(data)) rows.push([{ text: "🗑️ " + r.address, callback_data: data }]);
+    if (callbackOk(data)) {
+      const label = "🗑️ " + r.address + (r.expires_at ? " ⏳" : "");
+      rows.push([{ text: label, callback_data: data }]);
+    }
   }
   rows.push(...pageNavRows(page, totalPages, cbListPage));
   rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
@@ -1238,12 +1365,123 @@ async function showAddressInbox(env, cfg, chatId, messageId, address, page = 1) 
       backRows);
     return;
   }
+  const bulkRows = [];
+  if (total > 0 && callbackOk(`bulkdel:${addr}`)) {
+    bulkRows.push([
+      { text: "🧺 حذف همه ایمیل‌ها", callback_data: `bulkdel:${addr}` },
+      { text: "✉️ خوانده‌شده همه", callback_data: `readall:${addr}` },
+    ]);
+  }
   const rows = pagedEmailRows(rowsDb, page, totalPages,
-    (p) => cbAddressPage(p, addr), backRows);
+    (p) => cbAddressPage(p, addr), [...bulkRows, ...backRows]);
   const text = !rowsDb.length
     ? `📬 <code>${htmlEscape(addr)}</code>\nبرای این آدرس هنوز ایمیلی نیامده است.`
     : `📬 <code>${htmlEscape(addr)}</code>\n${faDigits(total)} ایمیل — برای خواندن روی هرکدام بزن:`;
   await tgEdit(cfg, chatId, messageId, text, rows);
+}
+
+async function askBulkDelete(env, cfg, chatId, messageId, address) {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM emails WHERE lower(recipient) = lower(?)")
+    .bind(address).first();
+  const total = Number(row?.c || 0);
+  const rows = [[
+    { text: "✅ بله، همه حذف شوند", callback_data: `bulkdely:${address}` },
+    { text: "❌ نه", callback_data: cbAddress(address) },
+  ]];
+  await tgEdit(cfg, chatId, messageId,
+    `🧺 همه ${faDigits(total)} ایمیل آدرس <code>${htmlEscape(address)}</code> حذف شود؟\n` +
+    "نسخه‌های فورواردشده در جیمیل می‌مانند.", rows);
+}
+
+async function doBulkDelete(env, cfg, chatId, messageId, address) {
+  try {
+    await ensureBotMessages(env).catch(() => {});
+    await env.DB.prepare(
+      "DELETE FROM bot_messages WHERE email_id IN " +
+      "(SELECT id FROM emails WHERE lower(recipient) = lower(?))")
+      .bind(address).run().catch(() => {});
+    const res = await env.DB.prepare(
+      "DELETE FROM emails WHERE lower(recipient) = lower(?)")
+      .bind(address).run();
+    const n = Number(res?.meta?.changes || 0);
+    await tgEdit(cfg, chatId, messageId,
+      `🧺 ${faDigits(n)} ایمیل آدرس <code>${htmlEscape(address)}</code> حذف شد.`,
+      backKeyboard());
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ حذف همه ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+  }
+}
+
+async function readAll(env, cfg, chatId, messageId, address) {
+  try {
+    const res = await env.DB.prepare(
+      "UPDATE emails SET is_read = 1 WHERE lower(recipient) = lower(?) " +
+      "AND is_read = 0").bind(address).run();
+    const n = Number(res?.meta?.changes || 0);
+    await tgEdit(cfg, chatId, messageId,
+      `✉️ ${faDigits(n)} ایمیل آدرس <code>${htmlEscape(address)}</code> خوانده‌شده شد.`,
+      [[{ text: "📥 صندوق این آدرس", callback_data: cbAddress(address) }],
+       [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]]);
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+  }
+}
+
+async function showStats(env, cfg, chatId, messageId) {
+  try {
+    await ensureAddresses(env, cfg);
+    const one = async (sql, ...binds) => {
+      const row = await env.DB.prepare(sql).bind(...binds).first();
+      return Number(row?.c || 0);
+    };
+    const total = await one("SELECT COUNT(*) AS c FROM emails");
+    const unread = await one("SELECT COUNT(*) AS c FROM emails WHERE is_read = 0");
+    const starred = await one("SELECT COUNT(*) AS c FROM emails WHERE is_starred = 1");
+    const addresses = await one("SELECT COUNT(*) AS c FROM addresses");
+    const today = await one(
+      "SELECT COUNT(*) AS c FROM emails WHERE received_at >= datetime('now', '-1 day')");
+    const week = await one(
+      "SELECT COUNT(*) AS c FROM emails WHERE received_at >= datetime('now', '-7 days')");
+    const month = await one(
+      "SELECT COUNT(*) AS c FROM emails WHERE received_at >= datetime('now', '-30 days')");
+    const { results: domains } = await env.DB.prepare(
+      "SELECT substr(recipient, instr(recipient, '@') + 1) AS d, COUNT(*) AS c " +
+      "FROM emails GROUP BY d ORDER BY c DESC LIMIT 10").all();
+    const { results: senders } = await env.DB.prepare(
+      "SELECT lower(sender) AS sender, COUNT(*) AS c FROM emails " +
+      "GROUP BY lower(sender) " +
+      "ORDER BY c DESC LIMIT 5").all();
+    let text = "📊 آمار ربات ایمیل\n\n" +
+      `✉️ کل ایمیل‌ها: ${faDigits(total)}\n` +
+      `🔵 خوانده‌نشده: ${faDigits(unread)}\n` +
+      `⭐ ستاره‌دار: ${faDigits(starred)}\n` +
+      `📬 آدرس‌ها: ${faDigits(addresses)}\n\n` +
+      `🕐 ۲۴ ساعت اخیر: ${faDigits(today)}\n` +
+      `📅 ۷ روز اخیر: ${faDigits(week)}\n` +
+      `🗓️ ۳۰ روز اخیر: ${faDigits(month)}`;
+    if ((domains || []).length) {
+      text += "\n\n🌐 به تفکیک دامنه:";
+      for (const r of domains) {
+        text += `\n• <code>${htmlEscape(r.d || "")}</code>: ${faDigits(r.c)}`;
+      }
+    }
+    if ((senders || []).length) {
+      text += "\n\n👤 فرستنده‌های برتر:";
+      for (const r of senders) {
+        text += `\n• <code>${htmlEscape(truncateText(r.sender || "", 40))}</code>: ${faDigits(r.c)}`;
+      }
+    }
+    await tgEdit(cfg, chatId, messageId, text, backKeyboard());
+  } catch (err) {
+    await tgEdit(cfg, chatId, messageId,
+      `⚠️ گرفتن آمار ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,
+      backKeyboard());
+  }
 }
 
 async function promptSearch(env, cfg, chatId, messageId) {
@@ -1698,11 +1936,21 @@ async function handleUpdate(env, cfg, update) {
     try {
       if (action === CB.HOME || action === CB.CANCEL) {
         await clearPending(env).catch(() => {});
+        await clearPendingCustomName(env).catch(() => {});
         await showHome(cfg, chatId, messageId);
       }
-      else if (action === CB.CREATE) await showDomains(cfg, chatId, messageId);
+      else if (action === CB.CREATE) {
+        await clearPendingCustomName(env).catch(() => {});
+        await showDomains(cfg, chatId, messageId);
+      }
       else if (action === "domain") await showDomainChoice(cfg, chatId, messageId, args[0]);
-      else if (action === "create_random") await createEmail(env, cfg, chatId, args[0]);
+      else if (action === "create_random") await showExpiryChoice(cfg, chatId, messageId, args[0], false);
+      else if (action === "expiry_random") await createEmail(env, cfg, chatId, args[0], args[1]);
+      else if (action === "expiry_custom") await createCustomEmail(env, cfg, chatId, args[0], args[1]);
+      else if (action === CB.STATS) await showStats(env, cfg, chatId, messageId);
+      else if (action === "bulk_delete_ask") await askBulkDelete(env, cfg, chatId, messageId, args[0]);
+      else if (action === "bulk_delete_yes") await doBulkDelete(env, cfg, chatId, messageId, args[0]);
+      else if (action === "read_all") await readAll(env, cfg, chatId, messageId, args[0]);
       else if (action === "create_custom") await promptCustomName(env, cfg, chatId, messageId, args[0]);
       else if (action === CB.SEARCH) await promptSearch(env, cfg, chatId, messageId);
       else if (action === "search_page") await showSearchResults(env, cfg, chatId, messageId, args[0]);
@@ -1850,11 +2098,44 @@ async function runCron(env) {
       console.error("ensureWebhook failed:", err.message || err));
   }
   const freshState = await getBotState(env);
-  await notifyPendingEmails(env, cfg, freshState);
+  // Periodic checks first: a notification that keeps failing must not
+  // starve the reminder / cleanup / expiry checks on every cron run.
   await maybeSendWispbyteReminder(env, cfg, freshState).catch((err) =>
     console.error("wispbyte reminder failed:", err.message || err));
   await maybeCleanupOldMail(env, freshState).catch((err) =>
     console.error("cleanup failed:", err.message || err));
+  await maybeExpireAddresses(env, cfg, freshState).catch((err) =>
+    console.error("expiry failed:", err.message || err));
+  await notifyPendingEmails(env, cfg, freshState);
+}
+
+/** Hourly: delete expired addresses and tell the owner. Only the
+ * active instance runs it; last_expiry_check (unix) dedupes. */
+async function maybeExpireAddresses(env, cfg, state) {
+  if (state.active_mode !== "worker") return; // primary handles it itself
+  const now = Math.floor(Date.now() / 1000);
+  if (now - (Number(state.last_expiry_check) || 0) < 3600) return;
+  await ensureAddresses(env, cfg);
+  const { results } = await env.DB.prepare(
+    "SELECT address FROM addresses WHERE expires_at IS NOT NULL " +
+    "AND expires_at <= ? ORDER BY address LIMIT 50").bind(now).all();
+  const expired = (results || []).map((r) => String(r.address));
+  if (expired.length) {
+    const results = await env.DB.batch(expired.map((address) =>
+      env.DB.prepare(
+        "DELETE FROM addresses WHERE address = ? " +
+        "AND expires_at IS NOT NULL AND expires_at <= ?")
+        .bind(address, now)));
+    const deleted = (results || []).reduce(
+      (sum, r) => sum + Number(r?.meta?.changes || 0), 0);
+    if (deleted > 0) {
+      const list = expired.map((a) => `• <code>${htmlEscape(a)}</code>`).join("\n");
+      await tgSend(cfg, cfg.ownerId,
+        `⏳ ${faDigits(deleted)} آدرس منقضی‌شده حذف شد:\n` + list,
+        mainKeyboard());
+    }
+  }
+  await setBotState(env, "last_expiry_check", now);
 }
 
 /** Daily cleanup: delete non-starred mail older than 30 days plus its
@@ -1868,7 +2149,7 @@ async function maybeCleanupOldMail(env, state) {
   await ensureEmailColumns(env);
   await env.DB.prepare(
     "DELETE FROM emails WHERE is_starred = 0 " +
-    "AND received_at < datetime('now', '-30 days')").run();
+    "AND date(received_at) < date('now', '-30 days')").run();
   await ensureBotMessages(env).catch(() => {});
   await env.DB.prepare(
     "DELETE FROM bot_messages WHERE email_id NOT IN (SELECT id FROM emails)"

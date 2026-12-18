@@ -474,7 +474,8 @@ def merge_inbox_addresses(rule_addresses, recipient_rows):
 
 CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP = \
     "home", "create", "list", "inbox", "cancel", "noop"
-CB_SEARCH, CB_STARRED = "search", "starred"
+CB_SEARCH, CB_STARRED, CB_STATS = "search", "starred", "stats"
+EXPIRY_HOURS = (0, 1, 24, 720)
 CB_WISP_OK = "wisp_ok"
 WISPBYTE_PANEL_URL = "https://wispbyte.com/client"
 WISPBYTE_CYCLE_DAYS = 14
@@ -524,7 +525,8 @@ def decode_callback(data):
         parts = str(data or "").split(":")
         head = parts[0]
         if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP,
-                    CB_SEARCH, CB_STARRED, CB_WISP_OK) and len(parts) == 1:
+                    CB_SEARCH, CB_STARRED, CB_STATS, CB_WISP_OK) \
+                and len(parts) == 1:
             return head, ()
         if head == "lp" and len(parts) == 2 and int(parts[1]) >= 1:
             return "list_page", (int(parts[1]),)
@@ -540,6 +542,13 @@ def decode_callback(data):
             return "attachments", (int(parts[1]),)
         if head == "blk" and len(parts) == 2:
             return "toggle_block", (int(parts[1]),)
+        if head in ("exp", "expc") and len(parts) == 3 \
+                and int(parts[1]) >= 0 and int(parts[2]) in EXPIRY_HOURS:
+            return ("create_expiry" if head == "exp"
+                    else "create_custom_expiry"), (int(parts[1]), int(parts[2]))
+        if head in ("bulkdel", "bulkdely", "readall") and len(parts) == 2 \
+                and valid_address(parts[1]):
+            return head, (parts[1].strip().lower(),)
         if head == "cr" and len(parts) == 2 and int(parts[1]) >= 0:
             return "create_random", (int(parts[1]),)
         if head == "cn" and len(parts) == 2 and int(parts[1]) >= 0:
@@ -888,6 +897,7 @@ def main_keyboard():
         [{"text": "🗑️ ایمیل‌های من (حذف)", "callback_data": CB_LIST}],
         [{"text": "🔎 جست‌وجو", "callback_data": CB_SEARCH},
          {"text": "⭐ ستاره‌دارها", "callback_data": CB_STARRED}],
+        [{"text": "📊 آمار", "callback_data": CB_STATS}],
     ]
 
 
@@ -1022,8 +1032,16 @@ class Bot:
         self.cf.d1_query(
             "CREATE TABLE IF NOT EXISTS addresses "
             "(address TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '')")
+        cols = {str(r.get("name")) for r in
+                self.cf.d1_query("PRAGMA table_info(addresses)")}
+        if "expires_at" not in cols:
+            self.cf.d1_query(
+                "ALTER TABLE addresses ADD COLUMN expires_at INTEGER")
+        if self.get_bot_state().get("addresses_imported"):
+            return
         rows = self.cf.d1_query("SELECT COUNT(*) AS c FROM addresses")
         if rows and int(rows[0].get("c") or 0) > 0:
+            self.set_bot_state("addresses_imported", "1")
             return
         found = set()
         try:
@@ -1046,6 +1064,7 @@ class Bot:
                 "INSERT OR IGNORE INTO addresses (address, created_at) "
                 "VALUES (?, ?)",
                 [addr, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+        self.set_bot_state("addresses_imported", "1")
 
     def address_exists(self, address):
         rows = self.cf.d1_query(
@@ -1180,6 +1199,25 @@ class Bot:
                      "آندرلاین؛ بین ۲ تا ۳۰ کاراکتر.\nمثال: <code>shop</code>"
                      % html_escape(domain), back_keyboard())
 
+    def show_expiry_choice(self, chat_id, message_id, domain_index, custom):
+        prefix = "expc" if custom else "exp"
+        rows = [
+            [{"text": "♾️ بدون انقضا",
+              "callback_data": "%s:%d:0" % (prefix, domain_index)}],
+            [{"text": "⏳ یک ساعت",
+              "callback_data": "%s:%d:1" % (prefix, domain_index)},
+             {"text": "📅 یک روز",
+              "callback_data": "%s:%d:24" % (prefix, domain_index)},
+             {"text": "🗓️ یک ماه",
+              "callback_data": "%s:%d:720" % (prefix, domain_index)}],
+            [{"text": "⬅️ بازگشت", "callback_data": CB_CREATE}],
+        ]
+        text = "⏳ انقضای آدرس چقدر باشد؟\nپیش‌فرض: بدون انقضا ♾️"
+        if message_id:
+            self.tg.edit(chat_id, message_id, text, rows)
+        else:
+            self.tg.send(chat_id, text, rows)
+
     def create_custom_email(self, chat_id, domain_index, name):
         domain, zone_id = self.cfg.domains[domain_index]
         name = str(name or "").strip().lower()
@@ -1199,9 +1237,12 @@ class Bot:
                          "اسم دیگری بفرست:" % html_escape(address),
                          back_keyboard())
             return
-        self.create_email(chat_id, domain_index, fixed_address=address)
+        self.set_bot_state("pending_custom_name",
+                           "%s|%d|%d" % (name, domain_index, int(time.time())))
+        self.show_expiry_choice(chat_id, None, domain_index, custom=True)
 
-    def create_email(self, chat_id, domain_index, fixed_address=None):
+    def create_email(self, chat_id, domain_index, fixed_address=None,
+                     expiry_hours=0):
         if not (0 <= domain_index < len(self.cfg.domains)):
             self.tg.send(chat_id, "⚠️ دامنه نامعتبر است.", back_keyboard())
             return
@@ -1215,10 +1256,14 @@ class Bot:
                     if fixed_address:
                         raise ApiError("این آدرس قبلاً ساخته شده است")
                     continue  # random name taken -> try another
+                expires_at = (int(time.time()) + expiry_hours * 3600
+                              if expiry_hours else None)
                 self.cf.d1_query(
-                    "INSERT INTO addresses (address, created_at) VALUES (?, ?)",
+                    "INSERT INTO addresses (address, created_at, expires_at) "
+                    "VALUES (?, ?, ?)",
                     [address,
-                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     expires_at])
             except Exception as e:
                 last_error = e
                 break
@@ -1227,11 +1272,17 @@ class Bot:
                 [{"text": "📧 ساخت یکی دیگر", "callback_data": CB_CREATE},
                  {"text": "⬅️ بازگشت", "callback_data": CB_HOME}],
             ]
+            expiry_line = ""
+            if expiry_hours:
+                iso = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ",
+                    time.gmtime(time.time() + expiry_hours * 3600))
+                expiry_line = "\n⏳ انقضا: %s" % fa_datetime_line(iso)
             self.tg.send(chat_id,
-                         "✅ ایمیل جدید ساخته شد:\n\n<code>%s</code>\n\n"
+                         "✅ ایمیل جدید ساخته شد:\n\n<code>%s</code>%s\n\n"
                          "روی آدرس بزن تا کپی شود. هر ایمیلی به این آدرس بیاید، "
                          "همین‌جا در تلگرام به تو اطلاع داده می‌شود."
-                         % html_escape(address), keyboard)
+                         % (html_escape(address), expiry_line), keyboard)
             return
         self.tg.send(chat_id,
                      "⚠️ ساخت ایمیل ناموفق بود.\n<code>%s</code>\n"
@@ -1255,7 +1306,7 @@ class Bot:
             total = int(count_rows[0].get("c") or 0) if count_rows else 0
             page, total_pages, offset = paginate(total, page, ADDRESS_PAGE_SIZE)
             items = self.cf.d1_query(
-                "SELECT address FROM addresses ORDER BY address "
+                "SELECT address, expires_at FROM addresses ORDER BY address "
                 "LIMIT ? OFFSET ?", [ADDRESS_PAGE_SIZE, offset])
         except Exception as e:
             self.tg.edit(chat_id, message_id,
@@ -1272,7 +1323,10 @@ class Bot:
             address = str(item.get("address") or "")
             data = cb_delete_ask(address)
             if callback_ok(data):
-                rows.append([{"text": "🗑️ " + address, "callback_data": data}])
+                label = "🗑️ " + address
+                if item.get("expires_at"):
+                    label += " ⏳"
+                rows.append([{"text": label, "callback_data": data}])
         rows.extend(page_nav_rows(page, total_pages, "lp"))
         rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
         self.tg.edit(chat_id, message_id,
@@ -1386,6 +1440,12 @@ class Bot:
                 nav.append({"text": "صفحه بعد ➡️", "callback_data": data})
         if nav:
             rows.append(nav)
+        if total and callback_ok("bulkdel:" + address):
+            rows.append([
+                {"text": "🧺 حذف همه ایمیل‌ها",
+                 "callback_data": "bulkdel:" + address},
+                {"text": "✉️ خوانده‌شده همه",
+                 "callback_data": "readall:" + address}])
         rows.extend(back_rows)
         if not rows_db:
             text = ("📬 <code>%s</code>\nبرای این آدرس هنوز ایمیلی نیامده است."
@@ -1570,7 +1630,7 @@ class Bot:
         rows = [[{"text": "🌐 مشاهده در مرورگر",
                   "url": view_url(self.cfg, email_id)}]]
         if otp:
-            rows.append([{"text": "📋 کپی کد تایید %s" % otp,
+            rows.append([{"text": "📋 کپی کد تایید",
                           "copy_text": {"text": otp}}])
         if recipient:
             rows.append([{"text": "📋 کپی آدرس من",
@@ -1647,7 +1707,7 @@ class Bot:
                     [{"text": "🌐 مشاهده در مرورگر",
                       "url": view_url(self.cfg, row["id"])}]]
         if otp:
-            keyboard.append([{"text": "📋 کپی کد تایید %s" % otp,
+            keyboard.append([{"text": "📋 کپی کد تایید",
                               "copy_text": {"text": otp}}])
         recipient_addr = str(row.get("recipient") or parsed["recipient"] or "")
         if recipient_addr:
@@ -1765,13 +1825,127 @@ class Bot:
                 return
             self.cf.d1_query(
                 "DELETE FROM emails WHERE is_starred = 0 "
-                "AND received_at < datetime('now', '-30 days')")
+                "AND date(received_at) < date('now', '-30 days')")
             self.cf.d1_query(
                 "DELETE FROM bot_messages WHERE email_id NOT IN "
                 "(SELECT id FROM emails)")
             self.set_bot_state("last_cleanup", today)
         except Exception as e:
             print("auto cleanup failed: %s" % e)
+
+    def ask_bulk_delete(self, chat_id, message_id, address):
+        rows_db = self.cf.d1_query(
+            "SELECT COUNT(*) AS c FROM emails "
+            "WHERE lower(recipient) = lower(?)", [address])
+        total = int(rows_db[0].get("c") or 0) if rows_db else 0
+        keyboard = [[{"text": "✅ بله، همه حذف شوند",
+                      "callback_data": "bulkdely:" + address},
+                     {"text": "❌ نه", "callback_data": CB_INBOX}]]
+        self.tg.edit(chat_id, message_id,
+                     "🧺 هر %s ایمیل <code>%s</code> حذف شود؟\n"
+                     "این کار برگشت ندارد."
+                     % (fa_digits(total), html_escape(address)), keyboard)
+
+    def do_bulk_delete(self, chat_id, message_id, address):
+        try:
+            self.cf.d1_query(
+                "DELETE FROM bot_messages WHERE email_id IN "
+                "(SELECT id FROM emails WHERE lower(recipient) = lower(?))",
+                [address])
+            self.cf.d1_query(
+                "DELETE FROM emails WHERE lower(recipient) = lower(?)",
+                [address])
+            self.tg.edit(chat_id, message_id,
+                         "✅ همه ایمیل‌های <code>%s</code> حذف شدند. 🧺"
+                         % html_escape(address), back_keyboard())
+        except Exception as e:
+            self.tg.edit(chat_id, message_id,
+                         "⚠️ حذف ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+
+    def mark_all_read(self, chat_id, message_id, address):
+        try:
+            self.cf.d1_query(
+                "UPDATE emails SET is_read = 1 "
+                "WHERE lower(recipient) = lower(?)", [address])
+            self.tg.edit(chat_id, message_id,
+                         "✅ همه ایمیل‌های <code>%s</code> خوانده‌شده شدند. ✉️"
+                         % html_escape(address), back_keyboard())
+        except Exception as e:
+            self.tg.edit(chat_id, message_id,
+                         "⚠️ ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+
+    def show_stats(self, chat_id, message_id):
+        try:
+            self.ensure_addresses()
+            one = lambda sql, p=None: int(
+                (self.cf.d1_query(sql, p or []) or [{}])[0].get("c") or 0)
+            total = one("SELECT COUNT(*) AS c FROM emails")
+            unread = one("SELECT COUNT(*) AS c FROM emails WHERE is_read = 0")
+            starred = one("SELECT COUNT(*) AS c FROM emails WHERE is_starred = 1")
+            addrs = one("SELECT COUNT(*) AS c FROM addresses")
+            today = one("SELECT COUNT(*) AS c FROM emails WHERE "
+                        "received_at >= datetime('now', '-1 day')")
+            week = one("SELECT COUNT(*) AS c FROM emails WHERE "
+                       "received_at >= datetime('now', '-7 days')")
+            month = one("SELECT COUNT(*) AS c FROM emails WHERE "
+                        "received_at >= datetime('now', '-30 days')")
+            domains = self.cf.d1_query(
+                "SELECT substr(recipient, instr(recipient, '@') + 1) AS d, "
+                "COUNT(*) AS c FROM emails GROUP BY d ORDER BY c DESC LIMIT 10")
+            senders = self.cf.d1_query(
+                "SELECT lower(sender) AS sender, COUNT(*) AS c FROM emails "
+                "GROUP BY lower(sender) ORDER BY c DESC LIMIT 5")
+        except Exception as e:
+            self.tg.edit(chat_id, message_id,
+                         "⚠️ گرفتن آمار ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+            return
+        lines = ["📊 <b>آمار ربات ایمیل</b>", "",
+                 "✉️ کل ایمیل‌ها: %s" % fa_digits(total),
+                 "🔵 خوانده‌نشده: %s" % fa_digits(unread),
+                 "⭐ ستاره‌دار: %s" % fa_digits(starred),
+                 "📬 آدرس‌های فعال: %s" % fa_digits(addrs), "",
+                 "📅 ۲۴ ساعت اخیر: %s | ۷ روز اخیر: %s | ۳۰ روز اخیر: %s"
+                 % (fa_digits(today), fa_digits(week), fa_digits(month))]
+        if domains:
+            lines += ["", "🌐 به تفکیک دامنه:"]
+            lines += ["• <code>%s</code>: %s"
+                      % (html_escape(r.get("d") or ""), fa_digits(r.get("c") or 0))
+                      for r in domains]
+        if senders:
+            lines += ["", "👤 فرستنده‌های برتر:"]
+            lines += ["• <code>%s</code>: %s"
+                      % (html_escape(_clip(r.get("sender") or "", 40)),
+                         fa_digits(r.get("c") or 0)) for r in senders]
+        self.tg.edit(chat_id, message_id, "\n".join(lines), back_keyboard())
+
+    def check_expired_addresses(self, state):
+        """Hourly: delete expired addresses and tell the owner."""
+        try:
+            last = float(state.get("last_expiry_check") or 0)
+            if time.time() - last < 3600:
+                return
+            self.ensure_addresses()
+            rows = self.cf.d1_query(
+                "SELECT address FROM addresses WHERE expires_at IS NOT NULL "
+                "AND expires_at <= ? LIMIT 50", [int(time.time())])
+            self.set_bot_state("last_expiry_check", int(time.time()))
+            if not rows:
+                return
+            for r in rows:
+                self.cf.d1_query(
+                    "DELETE FROM addresses WHERE address = ?",
+                    [r.get("address")])
+            listing = "\n".join("• <code>%s</code>"
+                                 % html_escape(r.get("address") or "")
+                                 for r in rows)
+            self.tg.send(self.cfg.owner_id,
+                         "⏳ آدرس‌های منقضی‌شده حذف شدند:\n%s" % listing,
+                         back_keyboard())
+        except Exception as e:
+            print("expiry check failed: %s" % e)
 
     def check_wispbyte_reminder(self, state):
         """Remind inside the bot 2 days, 1 day and on the last day
@@ -1842,6 +2016,7 @@ class Bot:
             return  # backup Worker is active and responsible for notifying
         self.check_wispbyte_reminder(state)
         self.check_auto_cleanup(state)
+        self.check_expired_addresses(state)
         rows_db = self.cf.d1_query(
             "SELECT id, received_at, sender, recipient, subject, raw_text "
             "FROM emails WHERE id > ? ORDER BY id ASC LIMIT 20", [self.last_seen_id])
@@ -1913,7 +2088,34 @@ class Bot:
         elif action == "domain":
             self.show_create_choice(chat_id, message_id, args[0])
         elif action == "create_random":
-            self.create_email(chat_id, args[0])
+            self.show_expiry_choice(chat_id, message_id, args[0], custom=False)
+        elif action == "create_expiry":
+            self.create_email(chat_id, args[0], expiry_hours=args[1])
+        elif action == "create_custom_expiry":
+            raw = self.get_bot_state().get("pending_custom_name") or ""
+            parts = raw.split("|")
+            name = parts[0] if parts else ""
+            fresh = len(parts) == 3 and parts[1].isdigit() \
+                and int(parts[1]) == args[0] and parts[2].isdigit() \
+                and time.time() - int(parts[2]) < 600
+            domain = self.cfg.domains[args[0]][0] \
+                if 0 <= args[0] < len(self.cfg.domains) else ""
+            self.set_bot_state("pending_custom_name", "")
+            if name and domain and fresh and valid_local_part(name):
+                self.create_email(chat_id, args[0],
+                                  fixed_address="%s@%s" % (name, domain),
+                                  expiry_hours=args[1])
+            else:
+                self.tg.send(chat_id, "⚠️ اسم دلخواه پیدا نشد؛ دوباره بساز.",
+                             back_keyboard())
+        elif action == "bulkdel":
+            self.ask_bulk_delete(chat_id, message_id, args[0])
+        elif action == "bulkdely":
+            self.do_bulk_delete(chat_id, message_id, args[0])
+        elif action == "readall":
+            self.mark_all_read(chat_id, message_id, args[0])
+        elif action == CB_STATS:
+            self.show_stats(chat_id, message_id)
         elif action == "create_custom":
             self.ask_custom_name(chat_id, message_id, args[0])
         elif action == CB_SEARCH:
