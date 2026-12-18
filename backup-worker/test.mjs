@@ -7,7 +7,7 @@ import {
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
   validLocalPart, emailKeyboard, sanitizeFilename, blockRemoteImages,
-  truncateText,
+  truncateText, wispbyteDaysLeft,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -294,4 +294,17 @@ test("chunkText/truncateText never split entity or surrogate", () => {
 
 test("invalid numeric entities do not crash rich conversion", () => {
   assert.equal(emailHtmlToRich("<p>&#999999999; &#xD800; ok</p>"), "<p> ok</p>");
+});
+
+test("wispbyteDaysLeft cycle days", () => {
+  const anchor = 1_700_000_000;
+  const day = 86400;
+  assert.equal(wispbyteDaysLeft(anchor, anchor + 5 * day), 9);   // normal day
+  assert.equal(wispbyteDaysLeft(anchor, anchor + 12 * day), 2);  // two days left
+  assert.equal(wispbyteDaysLeft(anchor, anchor + 13 * day), 1);  // one day left
+  assert.equal(wispbyteDaysLeft(anchor, anchor + 14 * day), 0);  // last day
+  assert.equal(wispbyteDaysLeft(anchor, anchor + 26 * day), 2);  // next cycle
+  assert.equal(wispbyteDaysLeft("", anchor), null);
+  assert.equal(wispbyteDaysLeft(null, anchor), null);
+  assert.deepEqual(decodeCallback("wisp_ok"), { action: "wisp_ok", args: [] });
 });

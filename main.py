@@ -474,6 +474,34 @@ def merge_inbox_addresses(rule_addresses, recipient_rows):
 CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP = \
     "home", "create", "list", "inbox", "cancel", "noop"
 CB_SEARCH, CB_STARRED = "search", "starred"
+CB_WISP_OK = "wisp_ok"
+WISPBYTE_PANEL_URL = "https://wispbyte.com/"
+WISPBYTE_CYCLE_DAYS = 14
+
+def wispbyte_days_left(anchor, now):
+    """Days left before the free host sleeps, or None outside the
+    reminder window. Cycle is 14 days from anchor; reminders fire
+    with 2, 1 and 0 days left (cycle days 12, 13, 14)."""
+    try:
+        anchor = float(anchor); now = float(now)
+    except (TypeError, ValueError):
+        return None
+    if anchor <= 0 or now < anchor:
+        return None
+    elapsed_days = int((now - anchor) // 86400)
+    pos = elapsed_days % WISPBYTE_CYCLE_DAYS
+    if pos == 12:
+        return 2
+    if pos == 13:
+        return 1
+    if pos == 0 and elapsed_days > 0:
+        return 0
+    return None
+
+def tehran_date_str(now=None):
+    tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
+    dt = datetime.datetime.fromtimestamp(now or time.time(), tz)
+    return dt.strftime("%Y-%m-%d")
 
 _RESERVED_LOCAL = {"postmaster", "abuse", "admin", "webmaster", "hostmaster"}
 _LOCAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,28}[a-z0-9]$")
@@ -495,7 +523,7 @@ def decode_callback(data):
         parts = str(data or "").split(":")
         head = parts[0]
         if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP,
-                    CB_SEARCH, CB_STARRED) and len(parts) == 1:
+                    CB_SEARCH, CB_STARRED, CB_WISP_OK) and len(parts) == 1:
             return head, ()
         if head == "lp" and len(parts) == 2 and int(parts[1]) >= 1:
             return "list_page", (int(parts[1]),)
@@ -1628,6 +1656,48 @@ class Bot:
                      "نسخه فورواردشده در جیمیل باقی می‌ماند.",
                      back_keyboard())
 
+    def check_wispbyte_reminder(self, state):
+        """Remind inside the bot 2 days, 1 day and on the last day
+        before the free Wispbyte server sleeps (14-day panel login).
+        Shared dedupe key so primary/backup never double-send."""
+        try:
+            days_left = wispbyte_days_left(state.get("wispbyte_anchor"),
+                                           time.time())
+            if days_left is None:
+                return
+            today = tehran_date_str()
+            if state.get("wispbyte_last_reminder") == today:
+                return
+            texts = {
+                2: ("⏰ یادآوری Wispbyte\n"
+                    "دو روز تا خوابیدن سرور اصلی مانده است.\n"
+                    "برای روشن ماندنش یک بار وارد پنل شو 👇"),
+                1: ("⚠️ یادآوری Wispbyte\n"
+                    "یک روز تا خوابیدن سرور اصلی مانده است.\n"
+                    "امروز یا فردا حتماً وارد پنل شو 👇"),
+                0: ("🚨 یادآوری Wispbyte\n"
+                    "امروز آخرین روز است؛ اگر وارد پنل نشوی سرور اصلی "
+                    "می‌خوابد و ربات روی پشتیبان می‌رود.\n"
+                    "همین حالا وارد پنل شو 👇"),
+            }
+            keyboard = [
+                [{"text": "🌐 ورود به پنل Wispbyte",
+                  "url": WISPBYTE_PANEL_URL}],
+                [{"text": "✅ وارد پنل شدم", "callback_data": CB_WISP_OK}],
+            ]
+            self.tg.send(self.cfg.owner_id, texts[days_left], keyboard)
+            self.set_bot_state("wispbyte_last_reminder", today)
+        except Exception as e:
+            print("wispbyte reminder failed: %s" % e)
+
+    def wispbyte_logged_in(self, chat_id):
+        self.set_bot_state("wispbyte_anchor", int(time.time()))
+        self.set_bot_state("wispbyte_last_reminder", "")
+        self.tg.send(chat_id,
+                     "✅ ثبت شد؛ چرخه ۱۴ روزه از امروز دوباره شروع شد و "
+                     "یادآوری بعدی ۱۲ روز دیگر می‌آید. 😴➡️🔔",
+                     back_keyboard())
+
     def poll_inbox_once(self):
         self.ensure_bot_state_table()
         state = self.get_bot_state()
@@ -1653,6 +1723,7 @@ class Bot:
             self.set_bot_state("last_notified_id", merged)
         if not should_notify(state.get("active_mode")):
             return  # backup Worker is active and responsible for notifying
+        self.check_wispbyte_reminder(state)
         rows_db = self.cf.d1_query(
             "SELECT id, received_at, sender, recipient, subject, raw_text "
             "FROM emails WHERE id > ? ORDER BY id ASC LIMIT 20", [self.last_seen_id])
@@ -1758,6 +1829,8 @@ class Bot:
             self.show_email(chat_id, args[0])
         elif action == "delete_email":
             self.delete_email(chat_id, message_id, args[0])
+        elif action == CB_WISP_OK:
+            self.wispbyte_logged_in(chat_id)
         elif action == CB_NOOP:
             pass  # page indicator: answer only, change nothing
 

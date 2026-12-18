@@ -360,7 +360,7 @@ export function decodeCallback(data) {
     const parts = String(data ?? "").split(":");
     const head = parts[0];
     if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL, CB.NOOP,
-         CB.SEARCH, CB.STARRED].includes(head) && parts.length === 1) {
+         CB.SEARCH, CB.STARRED, "wisp_ok"].includes(head) && parts.length === 1) {
       return { action: head, args: [] };
     }
     if (head === "d" && parts.length === 2 && /^\d+$/.test(parts[1])) {
@@ -1591,6 +1591,13 @@ async function handleUpdate(env, cfg, update) {
       else if (action === "address_inbox") await showAddressInbox(env, cfg, chatId, messageId, args[0], args[1]);
       else if (action === "view") await showEmail(env, cfg, chatId, args[0]);
       else if (action === "delete_email") await deleteEmail(env, cfg, chatId, messageId, args[0]);
+      else if (action === "wisp_ok") {
+        await setBotState(env, "wispbyte_anchor", Math.floor(Date.now() / 1000));
+        await setBotState(env, "wispbyte_last_reminder", "");
+        await tgSend(cfg, chatId,
+          "✅ ثبت شد؛ چرخه ۱۴ روزه از امروز دوباره شروع شد و یادآوری " +
+          "بعدی ۱۲ روز دیگر می‌آید. 😴➡️🔔", backKeyboard());
+      }
       else if (action === CB.NOOP) { /* page indicator: answer only */ }
     } finally {
       await answer();
@@ -1632,6 +1639,53 @@ async function notifyPendingEmails(env, cfg, state) {
   }
 }
 
+// -------------------------------------------------- Wispbyte reminder
+// Free server sleeps if the panel is not visited for 14 days. Shared
+// state: wispbyte_anchor (cycle start, unix) and wispbyte_last_reminder
+// (Tehran date YYYY-MM-DD of the last reminder sent). Reminders go out
+// on cycle days 12, 13 and 14 (2 / 1 / 0 days left), at most one per
+// Tehran day; only the active instance sends (primary, or this backup
+// while it is in charge), and the shared dedupe key prevents doubles.
+
+export function wispbyteDaysLeft(anchor, now) {
+  const a = Number(anchor);
+  const n = Number(now);
+  if (!Number.isFinite(a) || a <= 0 || !Number.isFinite(n) || n < a) return null;
+  const elapsedDays = Math.floor((n - a) / 86400);
+  const mod = elapsedDays % 14;
+  if (mod === 0 && elapsedDays > 0) return 0; // day 14: last day
+  return 14 - mod;
+}
+
+function tehranDate(nowSeconds) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Tehran", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date(nowSeconds * 1000));
+}
+
+const WISPBYTE_REMINDERS = {
+  2: "⏰ یادآوری Wispbyte\nدو روز تا خوابیدن سرور اصلی مانده است.\n" +
+     "برای روشن ماندنش یک بار وارد پنل شو 👇",
+  1: "⚠️ یادآوری Wispbyte\nیک روز تا خوابیدن سرور اصلی مانده است.\n" +
+     "امروز یا فردا حتماً وارد پنل شو 👇",
+  0: "🚨 یادآوری Wispbyte\nامروز آخرین روز است؛ اگر وارد پنل نشوی سرور " +
+     "اصلی می‌خوابد و ربات روی پشتیبان می‌رود.\nهمین حالا وارد پنل شو 👇",
+};
+
+async function maybeSendWispbyteReminder(env, cfg, state) {
+  if (state.active_mode !== "worker") return; // primary sends its own
+  const now = Math.floor(Date.now() / 1000);
+  const daysLeft = wispbyteDaysLeft(state.wispbyte_anchor, now);
+  if (daysLeft === null || !(daysLeft in WISPBYTE_REMINDERS)) return;
+  const today = tehranDate(now);
+  if (state.wispbyte_last_reminder === today) return;
+  await tgSend(cfg, cfg.ownerId, WISPBYTE_REMINDERS[daysLeft], [
+    [{ text: "🌐 ورود به پنل Wispbyte", url: "https://wispbyte.com/" }],
+    [{ text: "✅ وارد پنل شدم", callback_data: "wisp_ok" }],
+  ]);
+  await setBotState(env, "wispbyte_last_reminder", today);
+}
+
 async function runCron(env) {
   const cfg = getConfig(env);
   await ensureEmailColumns(env).catch((err) =>
@@ -1668,6 +1722,8 @@ async function runCron(env) {
   }
   const freshState = await getBotState(env);
   await notifyPendingEmails(env, cfg, freshState);
+  await maybeSendWispbyteReminder(env, cfg, freshState).catch((err) =>
+    console.error("wispbyte reminder failed:", err.message || err));
 }
 
 // ------------------------------------------------------------------- entry
