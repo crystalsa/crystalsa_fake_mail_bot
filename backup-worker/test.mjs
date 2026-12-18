@@ -7,7 +7,7 @@ import {
   isBotRule, isDeleteWord, mergeInboxAddresses, mergeLastNotified, paginate,
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
   validLocalPart, emailKeyboard, sanitizeFilename, blockRemoteImages,
-  truncateText, wispbyteDaysLeft,
+  truncateText, wispbyteDaysLeft, extractOtpCode, senderKey,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -253,12 +253,21 @@ test("emailKeyboard star/attachment rows", async () => {
   const cfg = { botToken: "TESTTOKEN", backupWorkerUrl: "https://example.workers.dev" };
   const plain = await emailKeyboard(cfg, 5, false, false);
   assert.deepEqual(plain.map((r) => r[0].text),
-    ["🌐 مشاهده در مرورگر", "⭐ ستاره‌دار کن", "⬅️ بازگشت"]);
+    ["🌐 مشاهده در مرورگر", "⭐ ستاره‌دار کن", "🚫 مسدود کردن فرستنده", "⬅️ بازگشت"]);
   assert.equal(plain[1][0].callback_data, "star:5");
   const full = await emailKeyboard(cfg, 5, true, true);
   assert.deepEqual(full.map((r) => r[0].text),
-    ["🌐 مشاهده در مرورگر", "☆ حذف ستاره", "📎 دانلود پیوست‌ها", "⬅️ بازگشت"]);
-  assert.equal(full[2][0].callback_data, "att:5");
+    ["🌐 مشاهده در مرورگر", "☆ حذف ستاره", "🚫 مسدود کردن فرستنده",
+     "📎 دانلود پیوست‌ها", "⬅️ بازگشت"]);
+  assert.equal(full[3][0].callback_data, "att:5");
+  const rich = await emailKeyboard(cfg, 5, false, false, "123456",
+    "shop@crystalsa.ir", true);
+  assert.deepEqual(rich.map((r) => r[0].text),
+    ["🌐 مشاهده در مرورگر", "📋 کپی کد تایید", "📋 کپی آدرس من",
+     "⭐ ستاره‌دار کن", "✅ رفع مسدودی فرستنده", "⬅️ بازگشت"]);
+  assert.equal(rich[1][0].copy_text.text, "123456");
+  assert.equal(rich[2][0].copy_text.text, "shop@crystalsa.ir");
+  assert.equal(rich[4][0].callback_data, "blk:5");
   assert.equal(sanitizeFilename("../../etc/passwd"), ".._.._etc_passwd");
   assert.equal(sanitizeFilename("a\\b.pdf"), "a_b.pdf");
   assert.equal(sanitizeFilename(""), "attachment");
@@ -307,4 +316,18 @@ test("wispbyteDaysLeft cycle days", () => {
   assert.equal(wispbyteDaysLeft("", anchor), null);
   assert.equal(wispbyteDaysLeft(null, anchor), null);
   assert.deepEqual(decodeCallback("wisp_ok"), { action: "wisp_ok", args: [] });
+});
+
+test("extractOtpCode english, persian, none, year", () => {
+  assert.equal(extractOtpCode("Your verification code is 482913", ""), "482913");
+  assert.equal(extractOtpCode("", "Your OTP: 7712. Do not share."), "7712");
+  assert.equal(extractOtpCode("کد تایید شما", "کد تایید: ۴۸۲۹۱۳"), "482913");
+  assert.equal(extractOtpCode("رمز یکبار مصرف ۹۹۱۱", ""), "9911");
+  assert.equal(extractOtpCode("123456 is your code", ""), "123456");
+  assert.equal(extractOtpCode("Meeting notes", "See you at the office tomorrow."), "");
+  assert.equal(extractOtpCode("Report 2026", "Annual report for 2026 is ready."), "");
+  assert.equal(extractOtpCode("Order shipped", "Tracking number 123456789012"), "");
+  assert.deepEqual(decodeCallback("blk:7"), { action: "toggle_block", args: [7] });
+  assert.equal(senderKey("Shop <NoReply@Example.COM>"), "noreply@example.com");
+  assert.equal(senderKey("plain@example.com"), "plain@example.com");
 });

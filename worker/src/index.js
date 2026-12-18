@@ -58,6 +58,18 @@ export default {
         err && err.message ? err.message : String(err));
     }
 
+    // Blocked senders (owner-managed in the bot): drop silently before
+    // store/forward. Missing table or D1 error -> fail-open, keep mail.
+    try {
+      const blocked = await env.DB.prepare(
+        "SELECT 1 AS x FROM blocked_senders WHERE sender = ?"
+      ).bind(String(sender).trim().toLowerCase()).first();
+      if (blocked) return;
+    } catch (err) {
+      console.error("blocked_senders check failed (keeping mail):",
+        err && err.message ? err.message : String(err));
+    }
+
     // 1) Store in D1 (independent of forwarding).
     let storeError = null;
     try {

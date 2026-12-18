@@ -352,6 +352,7 @@ def cb_address_page(page, address):
 def cb_delete_email(email_id): return "del:%d" % int(email_id)
 def cb_star(email_id):         return "star:%d" % int(email_id)
 def cb_attachments(email_id):  return "att:%d" % int(email_id)
+def cb_block(email_id):        return "blk:%d" % int(email_id)
 def cb_create_random(index):   return "cr:%d" % int(index)
 def cb_create_custom(index):   return "cn:%d" % int(index)
 
@@ -537,6 +538,8 @@ def decode_callback(data):
             return "toggle_star", (int(parts[1]),)
         if head == "att" and len(parts) == 2:
             return "attachments", (int(parts[1]),)
+        if head == "blk" and len(parts) == 2:
+            return "toggle_block", (int(parts[1]),)
         if head == "cr" and len(parts) == 2 and int(parts[1]) >= 0:
             return "create_random", (int(parts[1]),)
         if head == "cn" and len(parts) == 2 and int(parts[1]) >= 0:
@@ -570,6 +573,32 @@ def callback_ok(data):
 #   heartbeat_at     unix seconds of the primary's last heartbeat
 #   active_mode      'primary' | 'worker'
 #   last_notified_id last email id already notified to the owner
+
+_OTP_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_OTP_KEYWORDS = ("code", "otp", "verification", "verify", "passcode",
+                 "کد", "تایید", "تأیید", "رمز یکبار", "رمز یک‌بار")
+
+def extract_otp_code(subject, text):
+    """Verification code from subject/body, or ''. Keyword-nearby
+    4-8 digit numbers first, then a standalone 6-digit number."""
+    hay = ("%s\n%s" % (subject or "", (text or "")[:2000])).translate(_OTP_DIGIT_MAP)
+    low = hay.lower()
+    for kw in _OTP_KEYWORDS:
+        start = 0
+        while True:
+            i = low.find(kw, start)
+            if i == -1:
+                break
+            window = hay[max(0, i - 30):i + len(kw) + 40]
+            for m in re.finditer(r"(?<!\d)(\d{4,8})(?!\d)", window):
+                code = m.group(1)
+                if len(code) == 4 and 1900 <= int(code) <= 2099:
+                    continue
+                return code
+            start = i + len(kw)
+    for m in re.finditer(r"(?<!\d)(\d{6})(?!\d)", hay[:500]):
+        return m.group(1)
+    return ""
 
 def heartbeat_age(heartbeat_at, now):
     """Seconds since heartbeat; None/invalid heartbeat -> infinity (stale)."""
@@ -1536,11 +1565,21 @@ class Bot:
         rich = "".join(parts)
         return rich if len(rich) <= RICH_MAX_LEN else ""
 
-    def email_keyboard(self, email_id, starred=False, has_attachments=False):
+    def email_keyboard(self, email_id, starred=False, has_attachments=False,
+                       recipient="", otp="", blocked=False):
         rows = [[{"text": "🌐 مشاهده در مرورگر",
-                  "url": view_url(self.cfg, email_id)}],
-                [{"text": "☆ حذف ستاره" if starred else "⭐ ستاره‌دار کن",
-                  "callback_data": cb_star(email_id)}]]
+                  "url": view_url(self.cfg, email_id)}]]
+        if otp:
+            rows.append([{"text": "📋 کپی کد تایید %s" % otp,
+                          "copy_text": {"text": otp}}])
+        if recipient:
+            rows.append([{"text": "📋 کپی آدرس من",
+                          "copy_text": {"text": recipient}}])
+        rows.append([{"text": "☆ حذف ستاره" if starred else "⭐ ستاره‌دار کن",
+                      "callback_data": cb_star(email_id)},
+                     {"text": "✅ رفع مسدودی فرستنده" if blocked
+                              else "🚫 مسدود کردن فرستنده",
+                      "callback_data": cb_block(email_id)}])
         if has_attachments:
             rows.append([{"text": "📎 دانلود پیوست‌ها",
                           "callback_data": cb_attachments(email_id)}])
@@ -1565,9 +1604,15 @@ class Bot:
                              [int(email_id)])
         except Exception:
             pass
-        has_att = bool(parse_email(rows_db[0].get("raw_text") or "")["attachments"])
-        keyboard = self.email_keyboard(email_id, bool(rows_db[0].get("is_starred")),
-                                       has_att)
+        parsed = parse_email(rows_db[0].get("raw_text") or "")
+        has_att = bool(parsed["attachments"])
+        recipient = str(rows_db[0].get("recipient") or parsed["recipient"] or "")
+        otp = extract_otp_code(parsed["subject"] or rows_db[0].get("subject"),
+                               parsed["text"])
+        keyboard = self.email_keyboard(
+            email_id, bool(rows_db[0].get("is_starred")), has_att,
+            recipient=recipient, otp=otp,
+            blocked=self.is_sender_blocked(rows_db[0].get("sender")))
         rich = self.format_email_rich(rows_db[0])
         if rich:
             try:
@@ -1595,9 +1640,19 @@ class Bot:
                    html_escape(_clip(row.get("recipient") or parsed["recipient"], 100)),
                    html_escape(_clip(subject, 200)),
                    html_escape(_clip(parsed["preview"], 500))))
+        otp = extract_otp_code(subject, parsed["text"])
+        if otp:
+            text += "\n\n🔢 کد تایید: <code>%s</code>" % otp
         keyboard = [[{"text": "👁️ مشاهده محتوا", "callback_data": cb_view(row["id"])}],
                     [{"text": "🌐 مشاهده در مرورگر",
                       "url": view_url(self.cfg, row["id"])}]]
+        if otp:
+            keyboard.append([{"text": "📋 کپی کد تایید %s" % otp,
+                              "copy_text": {"text": otp}}])
+        recipient_addr = str(row.get("recipient") or parsed["recipient"] or "")
+        if recipient_addr:
+            keyboard.append([{"text": "📋 کپی آدرس من",
+                              "copy_text": {"text": recipient_addr}}])
         if parsed["attachments"]:
             keyboard.append([{"text": "📎 دانلود پیوست‌ها",
                               "callback_data": cb_attachments(row["id"])}])
@@ -1655,6 +1710,68 @@ class Bot:
                      "✅ ایمیل حذف شد.\n"
                      "نسخه فورواردشده در جیمیل باقی می‌ماند.",
                      back_keyboard())
+
+    def ensure_blocked_table(self):
+        self.cf.d1_query(
+            "CREATE TABLE IF NOT EXISTS blocked_senders "
+            "(sender TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '')")
+
+    def is_sender_blocked(self, sender):
+        try:
+            self.ensure_blocked_table()
+            rows = self.cf.d1_query(
+                "SELECT 1 AS x FROM blocked_senders "
+                "WHERE lower(sender) = lower(?)", [str(sender or "")])
+            return bool(rows)
+        except Exception:
+            return False
+
+    def toggle_block(self, chat_id, email_id):
+        try:
+            self.ensure_blocked_table()
+            rows = self.cf.d1_query(
+                "SELECT sender FROM emails WHERE id = ?", [int(email_id)])
+            if not rows:
+                self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد.", back_keyboard())
+                return
+            sender = str(rows[0].get("sender") or "").strip()
+            m = re.search(r"<([^>]+)>", sender)
+            if m:
+                sender = m.group(1).strip()  # bare address, matches mail worker
+            if self.is_sender_blocked(sender):
+                self.cf.d1_query(
+                    "DELETE FROM blocked_senders WHERE lower(sender) = lower(?)",
+                    [sender])
+                text = ("✅ مسدودی برداشته شد؛ ایمیل‌های <code>%s</code> "
+                        "دوباره می‌رسند." % html_escape(_clip(sender, 100)))
+            else:
+                self.cf.d1_query(
+                    "INSERT OR IGNORE INTO blocked_senders (sender, created_at) "
+                    "VALUES (?, ?)",
+                    [sender.lower(),
+                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+                text = ("🚫 فرستنده <code>%s</code> مسدود شد؛ ایمیل‌های "
+                        "بعدی‌اش دیگر نمی‌رسند." % html_escape(_clip(sender, 100)))
+            self.tg.send(chat_id, text, back_keyboard())
+        except Exception as e:
+            self.tg.send(chat_id, "⚠️ ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)), back_keyboard())
+
+    def check_auto_cleanup(self, state):
+        """Daily: drop non-starred mail older than 30 days."""
+        try:
+            today = tehran_date_str()
+            if state.get("last_cleanup") == today:
+                return
+            self.cf.d1_query(
+                "DELETE FROM emails WHERE is_starred = 0 "
+                "AND received_at < datetime('now', '-30 days')")
+            self.cf.d1_query(
+                "DELETE FROM bot_messages WHERE email_id NOT IN "
+                "(SELECT id FROM emails)")
+            self.set_bot_state("last_cleanup", today)
+        except Exception as e:
+            print("auto cleanup failed: %s" % e)
 
     def check_wispbyte_reminder(self, state):
         """Remind inside the bot 2 days, 1 day and on the last day
@@ -1724,6 +1841,7 @@ class Bot:
         if not should_notify(state.get("active_mode")):
             return  # backup Worker is active and responsible for notifying
         self.check_wispbyte_reminder(state)
+        self.check_auto_cleanup(state)
         rows_db = self.cf.d1_query(
             "SELECT id, received_at, sender, recipient, subject, raw_text "
             "FROM emails WHERE id > ? ORDER BY id ASC LIMIT 20", [self.last_seen_id])
@@ -1811,6 +1929,8 @@ class Bot:
             self.toggle_star(chat_id, args[0])
         elif action == "attachments":
             self.send_attachments(chat_id, args[0])
+        elif action == "toggle_block":
+            self.toggle_block(chat_id, args[0])
         elif action == CB_LIST:
             self.show_my_emails(chat_id, message_id)
         elif action == "list_page":

@@ -267,12 +267,58 @@ export const cbStarredPage = (page) => `sp:${Number(page)}`;
 export const cbSearchPage = (page) => `qp:${Number(page)}`;
 export const cbListPage = (page) => `lp:${Number(page)}`;
 export const cbInboxPage = (page) => `ip:${Number(page)}`;
+export const cbBlock = (id) => `blk:${Number(id)}`;
 
 export const INBOX_PAGE_SIZE = 5;
 export const ADDRESS_PAGE_SIZE = 10;
 
 export function faDigits(value) {
   return String(value).replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+}
+
+/** Extract a verification code from subject/body, or "" if none.
+ * Persian/Arabic digits are normalized. A 4-8 digit number near a
+ * keyword (code/otp/verification/کد/تایید/...) wins; otherwise a
+ * standalone 6-digit number in the subject or start of the body.
+ * Year-like numbers (1900-2099 alone) and long phone-like runs are
+ * rejected. Pure helper, mirrored in main.py. */
+export function extractOtpCode(subject, text) {
+  const norm = (s) => String(s ?? "")
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  const subj = norm(subject);
+  const body = norm(text);
+  const isYear = (code) => code.length === 4 &&
+    Number(code) >= 1900 && Number(code) <= 2099;
+  const keywords = ["code", "otp", "verification", "verify", "passcode",
+    "کد", "تایید", "تأیید", "رمز یکبار", "رمز یک‌بار"];
+  for (const hay of [subj, body]) {
+    const lower = hay.toLowerCase();
+    for (const kw of keywords) {
+      let idx = lower.indexOf(kw);
+      while (idx !== -1) {
+        const window = hay.slice(Math.max(0, idx - 40), idx + kw.length + 40);
+        for (const m of window.matchAll(/(?<!\d)(\d{4,8})(?!\d)/g)) {
+          if (!isYear(m[1])) return m[1];
+        }
+        idx = lower.indexOf(kw, idx + kw.length);
+      }
+    }
+  }
+  for (const hay of [subj, body.slice(0, 500)]) {
+    for (const m of hay.matchAll(/(?<!\d)(\d{6})(?!\d)/g)) {
+      return m[1];
+    }
+  }
+  return "";
+}
+
+/** Normalize a sender header to the bare lowercase address used as the
+ * blocked_senders key (message.from in the email Worker is bare). */
+export function senderKey(sender) {
+  const s = String(sender ?? "").trim();
+  const m = s.match(/<([^<>\s]+@[^<>\s]+)>/);
+  return (m ? m[1] : s).trim().toLowerCase();
 }
 
 /** '2026-12-16T18:03:00Z' -> '📅 چهارشنبه ۲۶ آذر ۱۴۰۵ - ساعت ۲۱:۳۳ تهران' ('' if unparsable). */
@@ -398,6 +444,9 @@ export function decodeCallback(data) {
     }
     if (head === "att" && parts.length === 2 && /^\d+$/.test(parts[1])) {
       return { action: "attachments", args: [Number(parts[1])] };
+    }
+    if (head === "blk" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "toggle_block", args: [Number(parts[1])] };
     }
     if ((head === "cr" || head === "cn") && parts.length === 2 && /^\d+$/.test(parts[1])) {
       return { action: head === "cr" ? "create_random" : "create_custom",
@@ -810,6 +859,31 @@ async function insertAddress(env, address) {
   await env.DB.prepare(
     "INSERT INTO addresses (address, created_at) VALUES (?, ?)")
     .bind(address, new Date().toISOString()).run();
+}
+
+// Blocked senders: mail from them is dropped by the email Worker
+// before store/forward. Table created once per isolate (cached).
+let blockedSendersReady = null;
+export function ensureBlockedSenders(env) {
+  if (!blockedSendersReady) {
+    blockedSendersReady = env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS blocked_senders " +
+      "(sender TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '')"
+    ).run().catch((err) => { blockedSendersReady = null; throw err; });
+  }
+  return blockedSendersReady;
+}
+
+async function isSenderBlocked(env, sender) {
+  try {
+    await ensureBlockedSenders(env);
+    const row = await env.DB.prepare(
+      "SELECT 1 AS x FROM blocked_senders WHERE sender = ?")
+      .bind(senderKey(sender)).first();
+    return !!row;
+  } catch (_) {
+    return false; // fail-open: never hide the button state on D1 errors
+  }
 }
 
 async function getStateValue(env, key) {
@@ -1322,8 +1396,12 @@ async function showEmail(env, cfg, chatId, emailId) {
   await env.DB.prepare("UPDATE emails SET is_read = 1 WHERE id = ?")
     .bind(Number(emailId)).run().catch(() => {});
   const parsed = parseEmail(row.raw_text || "");
+  const otp = extractOtpCode(parsed.subject || row.subject, parsed.text);
+  const recipient = String(row.recipient || parsed.recipient || "").trim();
+  const blocked = await isSenderBlocked(env, row.sender || parsed.sender);
   const keyboard = await emailKeyboard(cfg, emailId,
-    Number(row.is_starred) === 1, parsed.attachments.length > 0);
+    Number(row.is_starred) === 1, parsed.attachments.length > 0,
+    otp, recipient, blocked);
   try {
     const rich = formatEmailRich(row, parsed);
     if (rich) {
@@ -1348,12 +1426,22 @@ async function showEmail(env, cfg, chatId, emailId) {
 async function notifyNewEmail(env, cfg, row) {
   const parsed = parseEmail(row.raw_text || "");
   const subject = truncateText(parsed.subject || row.subject || "(بدون موضوع)", 200);
+  const otp = extractOtpCode(parsed.subject || row.subject, parsed.text);
   const text = "📩 <b>ایمیل جدید</b>\n" +
     `از: <code>${htmlEscape(truncateText(row.sender || parsed.sender, 100))}</code>\n` +
     `به: <code>${htmlEscape(truncateText(row.recipient || parsed.recipient, 100))}</code>\n` +
-    `موضوع: <b>${htmlEscape(subject)}</b>\n\n${htmlEscape(truncateText(parsed.preview, 200))}`;
+    `موضوع: <b>${htmlEscape(subject)}</b>\n` +
+    (otp ? `🔢 کد تایید: <code>${otp}</code>\n` : "") +
+    `\n${htmlEscape(truncateText(parsed.preview, 200))}`;
   const keyboard = [[{ text: "👁️ مشاهده محتوا", callback_data: cbView(row.id) }],
     [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, row.id) }]];
+  if (otp) {
+    keyboard.push([{ text: "📋 کپی کد تایید", copy_text: { text: otp } }]);
+  }
+  const recipientAddr = String(row.recipient || parsed.recipient || "").trim();
+  if (validAddress(recipientAddr)) {
+    keyboard.push([{ text: "📋 کپی آدرس من", copy_text: { text: recipientAddr } }]);
+  }
   if (parsed.attachments.length) {
     keyboard.push([{ text: "📎 دانلود پیوست‌ها", callback_data: cbAttachments(row.id) }]);
   }
@@ -1385,6 +1473,46 @@ async function toggleStar(env, cfg, chatId, emailId) {
     .bind(starred, Number(emailId)).run();
   await tgSend(cfg, chatId,
     starred ? "⭐ ایمیل ستاره‌دار شد." : "☆ ستاره ایمیل برداشته شد.", backKeyboard());
+}
+
+async function toggleBlock(env, cfg, chatId, emailId) {
+  let row;
+  try {
+    row = await env.DB.prepare("SELECT sender FROM emails WHERE id = ?")
+      .bind(Number(emailId)).first();
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ خطا:\n<code>${htmlEscape(err.message || err)}</code>`, backKeyboard());
+    return;
+  }
+  if (!row) {
+    await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
+      backKeyboard());
+    return;
+  }
+  const sender = senderKey(row.sender);
+  if (!sender) {
+    await tgSend(cfg, chatId, "⚠️ فرستنده این ایمیل مشخص نیست.", backKeyboard());
+    return;
+  }
+  await ensureBlockedSenders(env);
+  const existing = await env.DB.prepare(
+    "SELECT 1 AS x FROM blocked_senders WHERE sender = ?").bind(sender).first();
+  if (existing) {
+    await env.DB.prepare("DELETE FROM blocked_senders WHERE sender = ?")
+      .bind(sender).run();
+    await tgSend(cfg, chatId,
+      `✅ رفع مسدودی شد:\n<code>${htmlEscape(sender)}</code>\n` +
+      "ایمیل‌های بعدی این فرستنده دوباره می‌رسند. 📬", backKeyboard());
+  } else {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO blocked_senders (sender, created_at) VALUES (?, ?)")
+      .bind(sender, new Date().toISOString()).run();
+    await tgSend(cfg, chatId,
+      `🚫 فرستنده مسدود شد:\n<code>${htmlEscape(sender)}</code>\n` +
+      "ایمیل‌های بعدی این فرستنده خودکار رد می‌شوند و اعلانی نمی‌آید. 🔕",
+      backKeyboard());
+  }
 }
 
 const MAX_ATTACHMENTS = 10;
@@ -1582,6 +1710,7 @@ async function handleUpdate(env, cfg, update) {
       else if (action === "starred_page") await showStarred(env, cfg, chatId, messageId, args[0]);
       else if (action === "toggle_star") await toggleStar(env, cfg, chatId, args[0]);
       else if (action === "attachments") await sendAttachments(env, cfg, chatId, args[0]);
+      else if (action === "toggle_block") await toggleBlock(env, cfg, chatId, args[0]);
       else if (action === CB.LIST) await showMyEmails(env, cfg, chatId, messageId);
       else if (action === "list_page") await showMyEmails(env, cfg, chatId, messageId, args[0]);
       else if (action === "delete_ask") await askDelete(cfg, chatId, messageId, args[0]);
@@ -1724,6 +1853,27 @@ async function runCron(env) {
   await notifyPendingEmails(env, cfg, freshState);
   await maybeSendWispbyteReminder(env, cfg, freshState).catch((err) =>
     console.error("wispbyte reminder failed:", err.message || err));
+  await maybeCleanupOldMail(env, freshState).catch((err) =>
+    console.error("cleanup failed:", err.message || err));
+}
+
+/** Daily cleanup: delete non-starred mail older than 30 days plus its
+ * bot_messages rows. Only the active instance runs it (primary, or
+ * this backup while in charge); the shared last_cleanup Tehran-date
+ * key dedupes across instances. */
+async function maybeCleanupOldMail(env, state) {
+  if (state.active_mode !== "worker") return; // primary cleans up itself
+  const today = tehranDate(Math.floor(Date.now() / 1000));
+  if (state.last_cleanup === today) return;
+  await ensureEmailColumns(env);
+  await env.DB.prepare(
+    "DELETE FROM emails WHERE is_starred = 0 " +
+    "AND received_at < datetime('now', '-30 days')").run();
+  await ensureBotMessages(env).catch(() => {});
+  await env.DB.prepare(
+    "DELETE FROM bot_messages WHERE email_id NOT IN (SELECT id FROM emails)"
+  ).run().catch(() => {});
+  await setBotState(env, "last_cleanup", today);
 }
 
 // ------------------------------------------------------------------- entry
@@ -1752,12 +1902,22 @@ export async function viewUrl(cfg, emailId, exp) {
   return `${cfg.backupWorkerUrl}/view/${Number(emailId)}?exp=${expires}&sig=${sig}`;
 }
 
-export async function emailKeyboard(cfg, emailId, starred = false, hasAttachments = false) {
+export async function emailKeyboard(cfg, emailId, starred = false,
+    hasAttachments = false, otp = "", recipient = "", blocked = false) {
   const rows = [
     [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, emailId) }],
-    [{ text: starred ? "☆ حذف ستاره" : "⭐ ستاره‌دار کن",
-       callback_data: cbStar(emailId) }],
   ];
+  if (otp) {
+    rows.push([{ text: "📋 کپی کد تایید", copy_text: { text: String(otp) } }]);
+  }
+  if (recipient && validAddress(recipient)) {
+    rows.push([{ text: "📋 کپی آدرس من",
+                 copy_text: { text: String(recipient).trim() } }]);
+  }
+  rows.push([{ text: starred ? "☆ حذف ستاره" : "⭐ ستاره‌دار کن",
+               callback_data: cbStar(emailId) }]);
+  rows.push([{ text: blocked ? "✅ رفع مسدودی فرستنده" : "🚫 مسدود کردن فرستنده",
+               callback_data: cbBlock(emailId) }]);
   if (hasAttachments) {
     rows.push([{ text: "📎 دانلود پیوست‌ها", callback_data: cbAttachments(emailId) }]);
   }
