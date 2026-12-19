@@ -304,9 +304,17 @@ export const CB = {
   userToggle: (id, desired) => `user:t:${id}` + (desired === undefined ? "" : `:${desired}`),
   userManual: (id, desired) => `user:am:${id}` + (desired === undefined ? "" : `:${desired}`),
   userDel: (id) => `user:d:${id}`, userDelYes: (id) => `user:dy:${id}`,
+  userDelKeep: (id) => `user:dyk:${id}`,
+  userStats: (id) => `ustats:${id}`,
+  userCapMsg: (id) => `user:capm:${id}`, userCapToken: (id) => `user:capt:${id}`,
   selectList: (p) => `selmodel:${p}`, selectModel: (id) => `sel:${id}`,
   retry: (id) => `retry:${id}`, mediaSwitch: (id) => `media:go:${id}`,
   mediaCancel: (id) => `media:cancel:${id}`,
+  pfDel: (id) => `pf:del:${id}`, pfLearn: (desired) => `pf:learn:${desired}`,
+  pfNow: "pf:now", pfClear: "pf:clear", pfClearYes: "pf:cleary",
+  ansRegen: (id) => `ans:regen:${id}`, ansCont: (id) => `ans:cont:${id}`,
+  ansCopy: (id) => `ans:copy:${id}`, ansModels: (id) => `ans:models:${id}`,
+  ansModel: (rid, mid) => `ans:model:${rid}:${mid}`,
 };
 
 export function callbackBytes(data) {
@@ -604,6 +612,184 @@ export function usageTokens(usage) {
     (Number(usage.prompt_tokens) || 0) + (Number(usage.completion_tokens) || 0);
 }
 
+// ------------------------------------------------- phase 3: usage / caps
+// Tehran is fixed UTC+3:30 (no DST); daily caps/stats use Tehran days.
+export const TEHRAN_OFFSET_SEC = 3 * 3600 + 30 * 60;
+
+export function tehranDay(tsSec) {
+  return new Date((Number(tsSec) + TEHRAN_OFFSET_SEC) * 1000)
+    .toISOString().slice(0, 10);
+}
+
+/** Unix second of Tehran midnight starting the day containing tsSec. */
+export function tehranDayStartTs(tsSec) {
+  const shifted = Number(tsSec) + TEHRAN_OFFSET_SEC;
+  return Math.floor(shifted / 86400) * 86400 - TEHRAN_OFFSET_SEC;
+}
+
+/** Text characters of a chat-completions messages array (media excluded). */
+export function promptChars(messages) {
+  let chars = 0;
+  for (const m of messages || []) {
+    if (typeof m.content === "string") chars += m.content.length;
+    else if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (typeof part === "string") chars += part.length;
+        else if (part?.type === "text") chars += String(part.text || "").length;
+      }
+    }
+  }
+  return chars;
+}
+
+/**
+ * Split provider usage into in/out. Provider split if present; total-only
+ * estimates input as promptChars/4 (clamped to the total); no usage at all
+ * estimates both sides. Estimated splits carry est=1.
+ */
+export function splitUsage(usage, promptCharCount = 0, answerCharCount = 0) {
+  const num = (v) => (v === undefined || v === null || v === "" ||
+    !Number.isFinite(Number(v)) ? null : Math.max(0, Math.round(Number(v))));
+  const pin = num(usage?.prompt_tokens ?? usage?.input_tokens);
+  const pout = num(usage?.completion_tokens ?? usage?.output_tokens);
+  const total = num(usage?.total_tokens);
+  if (pin !== null && pout !== null) {
+    return { tokens: total || pin + pout, tokensIn: pin, tokensOut: pout, est: 0 };
+  }
+  if (total) {
+    if (pin !== null) {
+      return { tokens: total, tokensIn: Math.min(pin, total),
+        tokensOut: Math.max(0, total - pin), est: 0 };
+    }
+    if (pout !== null) {
+      return { tokens: total, tokensIn: Math.max(0, total - pout),
+        tokensOut: Math.min(pout, total), est: 0 };
+    }
+    const estIn = Math.max(0, Math.min(total, Math.round(promptCharCount / 4)));
+    return { tokens: total, tokensIn: estIn, tokensOut: total - estIn, est: 1 };
+  }
+  if (pin !== null || pout !== null) {
+    const tokensIn = pin ?? Math.round(promptCharCount / 4);
+    const tokensOut = pout ?? Math.round(answerCharCount / 4);
+    return { tokens: tokensIn + tokensOut, tokensIn, tokensOut, est: 1 };
+  }
+  const tokensIn = Math.round(promptCharCount / 4);
+  const tokensOut = Math.round(answerCharCount / 4);
+  return { tokens: tokensIn + tokensOut, tokensIn, tokensOut, est: 1 };
+}
+
+/** Cap input: Persian/Arabic digits ok, integer >= 0 (0 = unlimited). */
+export function parseCapInput(text) {
+  const normalized = String(text ?? "")
+    .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d))
+    .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d))
+    .replace(/[,٬\s]/g, "");
+  if (!/^\d+$/.test(normalized)) return null;
+  const value = Number(normalized);
+  return Number.isSafeInteger(value) && value <= 999999999 ? value : null;
+}
+
+/**
+ * Pure cap decision. caps: {daily_msg_cap, daily_token_cap};
+ * used: {messages, tokens}. Returns null or {kind:'msg'|'token',cap,used}.
+ */
+export function capDecision(caps, used) {
+  const msgCap = Number(caps?.daily_msg_cap) || 0;
+  const tokenCap = Number(caps?.daily_token_cap) || 0;
+  if (msgCap > 0 && (Number(used?.messages) || 0) >= msgCap) {
+    return { kind: "msg", cap: msgCap, used: Number(used.messages) || 0 };
+  }
+  if (tokenCap > 0 && (Number(used?.tokens) || 0) >= tokenCap) {
+    return { kind: "token", cap: tokenCap, used: Number(used.tokens) || 0 };
+  }
+  return null;
+}
+
+export function capRemaining(cap, used) {
+  const c = Number(cap) || 0;
+  return c > 0 ? Math.max(0, c - (Number(used) || 0)) : null; // null = unlimited
+}
+
+export function capBlockText(block) {
+  const what = block.kind === "msg" ? "پیام" : "توکن";
+  return `⛔ سقف روزانه ${what} تو تمام شده است.\n\n` +
+    `سقف امروز: **${faNum(block.cap)}** · مصرف امروز: **${faNum(block.used)}**\n` +
+    "سقف ساعت ۰۰:۰۰ به وقت تهران بازنشانی می‌شود.";
+}
+
+export function capLine(label, cap, used) {
+  const c = Number(cap) || 0;
+  if (!c) return `${label}: **نامحدود** (مصرف امروز: ${faNum(used || 0)})`;
+  return `${label}: **${faNum(c)}** (مصرف امروز: ${faNum(used || 0)}، ` +
+    `باقی‌مانده: ${faNum(capRemaining(c, used))})`;
+}
+
+// ------------------------------------------------------- phase 3: profile
+
+export const PROFILE_LABELS = {
+  language: "زبان و لحن",
+  detail: "سطح جزئیات",
+  topics: "موضوع‌ها و پروژه‌ها",
+  level: "سطح دانش",
+  address: "نحوه خطاب",
+  format: "قالب پاسخ",
+  other: "سایر",
+};
+export const PROFILE_CATEGORIES = Object.keys(PROFILE_LABELS);
+export const LEARN_EVERY = 8;
+
+/** Parse the learning model's JSON array; anything invalid is dropped. */
+export function parseProfileItems(text) {
+  const raw = String(text ?? "");
+  const start = raw.indexOf("[");
+  const end = raw.lastIndexOf("]");
+  if (start < 0 || end <= start) return [];
+  let parsed;
+  try { parsed = JSON.parse(raw.slice(start, end + 1)); } catch { return []; }
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set();
+  const items = [];
+  for (const entry of parsed) {
+    const category = String(entry?.category || "").trim();
+    const item = String(entry?.item || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!PROFILE_CATEGORIES.includes(category) || !item) continue;
+    const key = `${category}\n${item}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ category, item });
+    if (items.length >= 12) break;
+  }
+  return items;
+}
+
+/** Compact system-prompt profile block, hard-capped at 1200 chars. */
+export function profileSystemText(items) {
+  if (!items?.length) return "";
+  const lines = ["پروفایل کاربر (ترجیح‌های یادگرفته‌شده از گفت‌وگوهای قبلی؛ در پاسخ رعایت کن):"];
+  for (const category of PROFILE_CATEGORIES) {
+    const group = items.filter((i) => i.category === category);
+    if (!group.length) continue;
+    lines.push(`- ${PROFILE_LABELS[category]}: ${group.map((i) => i.item).join("؛ ")}`);
+  }
+  let text = lines.join("\n");
+  if (text.length > 1200) text = truncateText(text, 1199);
+  return text;
+}
+
+/** Answer keyboard; copy uses copy_text when the answer fits 256 chars. */
+export function answerKeyboard(requestId, answerText) {
+  const copyBtn = String(answerText ?? "").length <= 256
+    ? { text: "📋 کپی متن", copy_text: { text: String(answerText ?? "") } }
+    : btn("📋 کپی متن", CB.ansCopy(requestId));
+  return kb([
+    [btn("🔁 پاسخ دوباره", CB.ansRegen(requestId)),
+     btn("▶️ ادامه بده", CB.ansCont(requestId))],
+    [copyBtn, btn("🤖 مدل دیگر جواب بده", CB.ansModels(requestId))],
+    [btn("🆕 گفت‌وگوی جدید", CB.newConv), btn("💬 گفت‌وگوها", CB.convList(0)),
+     btn("🏠 منو", CB.home)],
+  ]);
+}
+
 // ------------------------------------------------------------- media helpers
 
 const TEXT_EXTS = new Set(["txt", "md", "markdown", "json", "csv", "tsv", "log",
@@ -698,6 +884,8 @@ const SCHEMA = [
      enabled INTEGER DEFAULT 1, mode TEXT DEFAULT 'auto',
      selected_model_id INTEGER, allow_manual INTEGER DEFAULT 1,
      active_conversation_id INTEGER,
+     daily_msg_cap INTEGER DEFAULT 0, daily_token_cap INTEGER DEFAULT 0,
+     learning_enabled INTEGER DEFAULT 1,
      created_at INTEGER, last_seen_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS chat_providers (
      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, base_url TEXT,
@@ -720,6 +908,8 @@ const SCHEMA = [
      user_id INTEGER, role TEXT, content TEXT, media_kind TEXT DEFAULT '',
      media_file_id TEXT DEFAULT '', media_name TEXT DEFAULT '',
      model_name TEXT DEFAULT '', tokens INTEGER DEFAULT 0,
+     tokens_in INTEGER DEFAULT 0, tokens_out INTEGER DEFAULT 0,
+     tokens_est INTEGER DEFAULT 0,
      created_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS chat_pending (
      user_id INTEGER PRIMARY KEY, kind TEXT, data TEXT, expires_at INTEGER)`,
@@ -731,18 +921,45 @@ const SCHEMA = [
      update_id INTEGER PRIMARY KEY, status TEXT, claimed_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS chat_user_locks (
      user_id INTEGER PRIMARY KEY, token TEXT, expires_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_profile_items (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, category TEXT,
+     item TEXT, created_at INTEGER, updated_at INTEGER,
+     UNIQUE(user_id,category,item))`,
+  `CREATE TABLE IF NOT EXISTS chat_profile_state (
+     user_id INTEGER PRIMARY KEY, msgs_since INTEGER DEFAULT 0,
+     last_learned_at INTEGER DEFAULT 0, last_msg_id INTEGER DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS chat_usage (
+     user_id INTEGER, day TEXT, messages INTEGER DEFAULT 0,
+     tokens_in INTEGER DEFAULT 0, tokens_out INTEGER DEFAULT 0,
+     tokens_est INTEGER DEFAULT 0, PRIMARY KEY(user_id,day))`,
+  `CREATE TABLE IF NOT EXISTS chat_model_usage (
+     user_id INTEGER, day TEXT, model_name TEXT, messages INTEGER DEFAULT 0,
+     tokens INTEGER DEFAULT 0, PRIMARY KEY(user_id,day,model_name))`,
   `CREATE INDEX IF NOT EXISTS chat_messages_conv ON chat_messages(conversation_id, id)`,
   `CREATE INDEX IF NOT EXISTS chat_conversations_user ON chat_conversations(user_id, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS chat_usage_day ON chat_usage(day)`,
+  `CREATE INDEX IF NOT EXISTS chat_model_usage_day ON chat_model_usage(day)`,
+  `CREATE INDEX IF NOT EXISTS chat_profile_items_user ON chat_profile_items(user_id)`,
+];
+
+// Columns added after the first deploy; ALTER is a no-op error if present.
+const SCHEMA_ALTERS = [
+  "ALTER TABLE chat_users ADD COLUMN active_conversation_id INTEGER",
+  "ALTER TABLE chat_users ADD COLUMN daily_msg_cap INTEGER DEFAULT 0",
+  "ALTER TABLE chat_users ADD COLUMN daily_token_cap INTEGER DEFAULT 0",
+  "ALTER TABLE chat_users ADD COLUMN learning_enabled INTEGER DEFAULT 1",
+  "ALTER TABLE chat_messages ADD COLUMN tokens_in INTEGER DEFAULT 0",
+  "ALTER TABLE chat_messages ADD COLUMN tokens_out INTEGER DEFAULT 0",
+  "ALTER TABLE chat_messages ADD COLUMN tokens_est INTEGER DEFAULT 0",
 ];
 
 let schemaReady = false;
 async function ensureSchema(db) {
   if (schemaReady || !db) return;
   await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
-  try {
-    await db.prepare(
-      "ALTER TABLE chat_users ADD COLUMN active_conversation_id INTEGER").run();
-  } catch { /* column already exists */ }
+  for (const sql of SCHEMA_ALTERS) {
+    try { await db.prepare(sql).run(); } catch { /* column already exists */ }
+  }
   schemaReady = true;
 }
 
@@ -817,6 +1034,62 @@ async function listModels(cfg) {
             p.enabled AS provider_enabled
      FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id
      ORDER BY m.priority ASC, m.id ASC LIMIT 200`);
+}
+
+/** One D1 batch (one subrequest) for several statements: [[sql, ...params]]. */
+async function dbBatch(cfg, statements) {
+  return cfg.db.batch(statements.map(([sql, ...params]) =>
+    cfg.db.prepare(sql).bind(...params)));
+}
+
+/**
+ * Record one successful generation in Tehran-day usage tables (atomic
+ * upserts in one batch). countMessage=false for profile learning, whose
+ * tokens count but which is not a user message. tokens_est stores the
+ * estimated-token amount so stats can mark estimated totals.
+ */
+export async function recordUsage(cfg, userId, modelName, tokensIn, tokensOut,
+    est, { countMessage = true } = {}) {
+  const day = tehranDay(nowSec());
+  const msgs = countMessage ? 1 : 0;
+  const tin = Math.max(0, Math.round(Number(tokensIn) || 0));
+  const tout = Math.max(0, Math.round(Number(tokensOut) || 0));
+  await dbBatch(cfg, [
+    [`INSERT INTO chat_usage(user_id,day,messages,tokens_in,tokens_out,tokens_est)
+      VALUES(?,?,?,?,?,?)
+      ON CONFLICT(user_id,day) DO UPDATE SET
+        messages=messages+excluded.messages,
+        tokens_in=tokens_in+excluded.tokens_in,
+        tokens_out=tokens_out+excluded.tokens_out,
+        tokens_est=tokens_est+excluded.tokens_est`,
+     userId, day, msgs, tin, tout, est ? tin + tout : 0],
+    [`INSERT INTO chat_model_usage(user_id,day,model_name,messages,tokens)
+      VALUES(?,?,?,?,?)
+      ON CONFLICT(user_id,day,model_name) DO UPDATE SET
+        messages=messages+excluded.messages, tokens=tokens+excluded.tokens`,
+     userId, day, String(modelName || ""), msgs, tin + tout],
+  ]);
+}
+
+/** Fresh caps + today's usage in one query; null when generation may run. */
+export async function checkCaps(cfg, userId) {
+  const row = await dbFirst(cfg.db,
+    `SELECT u.daily_msg_cap, u.daily_token_cap,
+            COALESCE(g.messages,0) AS used_messages,
+            COALESCE(g.tokens_in,0)+COALESCE(g.tokens_out,0) AS used_tokens
+     FROM chat_users u
+     LEFT JOIN chat_usage g ON g.user_id=u.telegram_id AND g.day=?
+     WHERE u.telegram_id=?`, tehranDay(nowSec()), userId);
+  if (!row) return null;
+  return capDecision(row,
+    { messages: row.used_messages, tokens: row.used_tokens });
+}
+
+async function todayUsage(cfg, userId) {
+  const row = await dbFirst(cfg.db,
+    `SELECT messages, tokens_in, tokens_out, tokens_est FROM chat_usage
+     WHERE user_id=? AND day=?`, userId, tehranDay(nowSec()));
+  return row || { messages: 0, tokens_in: 0, tokens_out: 0, tokens_est: 0 };
 }
 
 // ----------------------------------------------------------------- telegram
@@ -939,10 +1212,187 @@ async function showHome(cfg, chatId, user, messageId = null) {
     mainMenu(user), messageId);
 }
 
-async function showPhase3(cfg, chatId, user, messageId, what) {
-  await showScreen(cfg, chatId,
-    `# ${what}\n\nاین بخش در مرحله ۳ اضافه می‌شود.`,
-    kb([homeRow()]), messageId);
+// ----------------------------------------------------- stats (phase 3)
+
+const estMark = (estTokens) => (Number(estTokens) > 0 ? " (شامل تخمینی)" : "");
+
+async function showUserStats(cfg, chatId, targetId, messageId, viewerIsOwner) {
+  const today = tehranDay(nowSec());
+  const weekStart = tehranDay(nowSec() - 6 * 86400);
+  const [usageRes, msgRes, modelsRes, userRes] = await dbBatch(cfg, [
+    [`SELECT
+        COALESCE(SUM(CASE WHEN day=? THEN messages ELSE 0 END),0) AS msgs_today,
+        COALESCE(SUM(CASE WHEN day>=? THEN messages ELSE 0 END),0) AS msgs_7d,
+        COALESCE(SUM(CASE WHEN day=? THEN tokens_in ELSE 0 END),0) AS tin_today,
+        COALESCE(SUM(CASE WHEN day=? THEN tokens_out ELSE 0 END),0) AS tout_today,
+        COALESCE(SUM(CASE WHEN day=? THEN tokens_est ELSE 0 END),0) AS est_today,
+        COALESCE(SUM(CASE WHEN day>=? THEN tokens_in+tokens_out ELSE 0 END),0) AS tokens_7d,
+        COALESCE(SUM(CASE WHEN day>=? THEN tokens_est ELSE 0 END),0) AS est_7d,
+        COALESCE(SUM(tokens_in+tokens_out),0) AS tokens_total,
+        COALESCE(SUM(tokens_est),0) AS est_total
+      FROM chat_usage WHERE user_id=?`,
+     today, weekStart, today, today, today, weekStart, weekStart, targetId],
+    [`SELECT
+        COALESCE(SUM(CASE WHEN role='user' THEN 1 ELSE 0 END),0) AS user_msgs,
+        MAX(created_at) AS last_at
+      FROM chat_messages WHERE user_id=?`, targetId],
+    [`SELECT model_name, SUM(messages) AS messages, SUM(tokens) AS tokens
+      FROM chat_model_usage WHERE user_id=?
+      GROUP BY model_name ORDER BY tokens DESC, messages DESC LIMIT 5`, targetId],
+    ["SELECT * FROM chat_users WHERE telegram_id=?", targetId],
+  ]);
+  const u = usageRes.results?.[0] || {};
+  const m = msgRes.results?.[0] || {};
+  const target = userRes.results?.[0];
+  const topModels = (modelsRes.results || []).filter((r) => r.model_name);
+  const lines = [
+    `# 📊 آمار ${viewerIsOwner && Number(targetId) !== Number(chatId) ? `کاربر ${targetId}` : "من"}`,
+    "",
+    `تولید پاسخ امروز: **${faNum(u.msgs_today || 0)}** · ۷ روز اخیر: **${faNum(u.msgs_7d || 0)}**`,
+    `پیام‌های کاربر (کل): **${faNum(m.user_msgs || 0)}**`,
+    `توکن امروز: ورودی **${faNum(u.tin_today || 0)}** · خروجی **${faNum(u.tout_today || 0)}**${estMark(u.est_today)}`,
+    `توکن ۷ روز اخیر: **${faNum(u.tokens_7d || 0)}**${estMark(u.est_7d)} · کل: **${faNum(u.tokens_total || 0)}**${estMark(u.est_total)}`,
+  ];
+  if (target) {
+    lines.push("",
+      capLine("✉️ سقف پیام روزانه", target.daily_msg_cap, u.msgs_today || 0),
+      capLine("🔢 سقف توکن روزانه", target.daily_token_cap,
+        (Number(u.tin_today) || 0) + (Number(u.tout_today) || 0)));
+  }
+  lines.push("", "## 🤖 مدل‌های پرمصرف",
+    topModels.length
+      ? topModels.map((r) =>
+          `- ${mdSafe(r.model_name)}: ${faNum(r.messages)} پاسخ · ${faNum(r.tokens)} توکن`).join("\n")
+      : "هنوز مصرفی ثبت نشده است.");
+  lines.push("", `آخرین فعالیت: ${m.last_at ? jalaliDate(Number(m.last_at)) : "—"}`);
+  const buttons = [];
+  if (viewerIsOwner) {
+    buttons.push([btn("👤 صفحه کاربر", CB.user(targetId)),
+      btn("👥 کاربرها", CB.users(0))]);
+  }
+  buttons.push(homeRow());
+  await showScreen(cfg, chatId, lines.join("\n"), kb(buttons), messageId);
+}
+
+async function showOverallStats(cfg, chatId, messageId) {
+  const today = tehranDay(nowSec());
+  const weekStart = tehranDay(nowSec() - 6 * 86400);
+  const [countsRes, usageRes, modelsRes, usersRes] = await dbBatch(cfg, [
+    [`SELECT (SELECT COUNT(*) FROM chat_users) AS users,
+            (SELECT COUNT(*) FROM chat_conversations) AS conversations,
+            (SELECT COUNT(*) FROM chat_messages) AS messages_total`],
+    [`SELECT
+        COALESCE(SUM(CASE WHEN day=? THEN messages ELSE 0 END),0) AS msgs_today,
+        COALESCE(SUM(CASE WHEN day>=? THEN messages ELSE 0 END),0) AS msgs_7d,
+        COALESCE(SUM(messages),0) AS msgs_total,
+        COALESCE(SUM(CASE WHEN day=? THEN tokens_in+tokens_out ELSE 0 END),0) AS tokens_today,
+        COALESCE(SUM(CASE WHEN day=? THEN tokens_est ELSE 0 END),0) AS est_today,
+        COALESCE(SUM(CASE WHEN day>=? THEN tokens_in+tokens_out ELSE 0 END),0) AS tokens_7d,
+        COALESCE(SUM(CASE WHEN day>=? THEN tokens_est ELSE 0 END),0) AS est_7d,
+        COALESCE(SUM(tokens_in+tokens_out),0) AS tokens_total,
+        COALESCE(SUM(tokens_est),0) AS est_total
+      FROM chat_usage`, today, weekStart, today, today, weekStart, weekStart],
+    [`SELECT model_name, SUM(messages) AS messages, SUM(tokens) AS tokens
+      FROM chat_model_usage GROUP BY model_name
+      ORDER BY tokens DESC, messages DESC LIMIT 5`],
+    [`SELECT user_id, SUM(messages) AS messages,
+            SUM(tokens_in+tokens_out) AS tokens
+      FROM chat_usage GROUP BY user_id
+      ORDER BY tokens DESC, messages DESC LIMIT 5`],
+  ]);
+  const c = countsRes.results?.[0] || {};
+  const u = usageRes.results?.[0] || {};
+  const topModels = (modelsRes.results || []).filter((r) => r.model_name);
+  const topUsers = usersRes.results || [];
+  const lines = [
+    "# 📊 آمار کلی", "",
+    `کاربرها: **${faNum(c.users || 0)}** · گفت‌وگوها: **${faNum(c.conversations || 0)}**`,
+    `تولید پاسخ امروز: **${faNum(u.msgs_today || 0)}** · ۷ روز اخیر: **${faNum(u.msgs_7d || 0)}** · کل: **${faNum(u.msgs_total || 0)}**`,
+    `پیام‌های ذخیره‌شده (کل): **${faNum(c.messages_total || 0)}**`,
+    `توکن امروز: **${faNum(u.tokens_today || 0)}**${estMark(u.est_today)} · ۷ روز اخیر: **${faNum(u.tokens_7d || 0)}**${estMark(u.est_7d)} · کل: **${faNum(u.tokens_total || 0)}**${estMark(u.est_total)}`,
+    "", "## 🤖 مدل‌های پرمصرف",
+    topModels.length
+      ? topModels.map((r) =>
+          `- ${mdSafe(r.model_name)}: ${faNum(r.messages)} پاسخ · ${faNum(r.tokens)} توکن`).join("\n")
+      : "هنوز مصرفی ثبت نشده است.",
+    "", "## 👥 کاربرهای پرمصرف",
+    topUsers.length
+      ? topUsers.map((r) =>
+          `- ${r.user_id}: ${faNum(r.messages)} پاسخ · ${faNum(r.tokens)} توکن`).join("\n")
+      : "هنوز مصرفی ثبت نشده است.",
+  ];
+  await showScreen(cfg, chatId, lines.join("\n"), kb([homeRow()]), messageId);
+}
+
+async function showStats(cfg, chatId, user, messageId) {
+  if (Number(user.is_owner) === 1) return showOverallStats(cfg, chatId, messageId);
+  return showUserStats(cfg, chatId, user.telegram_id, messageId, false);
+}
+
+// --------------------------------------------------- profile (phase 3)
+
+async function showProfile(cfg, chatId, user, messageId) {
+  const [itemsRes, stateRes] = await dbBatch(cfg, [
+    [`SELECT id, category, item FROM chat_profile_items
+      WHERE user_id=? ORDER BY category, id LIMIT 24`, user.telegram_id],
+    [`SELECT u.learning_enabled, s.msgs_since, s.last_learned_at
+      FROM chat_users u LEFT JOIN chat_profile_state s ON s.user_id=u.telegram_id
+      WHERE u.telegram_id=?`, user.telegram_id],
+  ]);
+  const items = itemsRes.results || [];
+  const state = stateRes.results?.[0] || {};
+  const learning = Number(state.learning_enabled ?? user.learning_enabled ?? 1) === 1;
+  const lines = ["# 🧠 پروفایل من", "",
+    `یادگیری خودکار: **${learning ? "روشن" : "خاموش"}**` +
+    (state.last_learned_at
+      ? ` · آخرین یادگیری: ${jalaliDate(Number(state.last_learned_at))}` : "")];
+  if (!items.length) {
+    lines.push("", "هنوز چیزی از سبک و ترجیح‌هایت یاد نگرفته‌ام. " +
+      `بعد از هر ${faNum(LEARN_EVERY)} پیام، خودکار پروفایلت را به‌روز می‌کنم؛ ` +
+      "یا همین حالا «یادگیری همین حالا» را بزن.");
+  } else {
+    for (const category of PROFILE_CATEGORIES) {
+      const group = items.filter((i) => i.category === category);
+      if (!group.length) continue;
+      lines.push("", `## ${PROFILE_LABELS[category]}`,
+        group.map((i) => `- ${mdSafe(i.item)}`).join("\n"));
+    }
+    lines.push("", "برای حذف هر مورد، دکمه‌اش را بزن:");
+  }
+  const buttons = items.map((i) => [btn(
+    `🗑️ ${truncateText(i.item, 40)}`, CB.pfDel(i.id))]);
+  buttons.push([
+    btn(learning ? "⏸️ خاموش کردن یادگیری" : "▶️ روشن کردن یادگیری",
+      CB.pfLearn(learning ? 0 : 1)),
+    btn("🔄 یادگیری همین حالا", CB.pfNow),
+  ]);
+  if (items.length) buttons.push([btn("🧹 پاک کردن پروفایل", CB.pfClear)]);
+  buttons.push(homeRow());
+  await showScreen(cfg, chatId, lines.join("\n"), kb(buttons), messageId);
+}
+
+async function showSettings(cfg, chatId, user, messageId) {
+  const usage = await todayUsage(cfg, user.telegram_id);
+  const learning = Number(user.learning_enabled ?? 1) === 1;
+  const lines = [
+    "# ⚙️ تنظیمات", "",
+    `⏱️ مهلت پاسخ هر مدل: **${faNum(PROGRESS_DEADLINE_MS / 1000)} ثانیه** ` +
+      "(اگر مدلی در این مدت پیشرفتی نکند، مدل بعدی امتحان می‌شود)",
+    `🧠 یادگیری پروفایل من: **${learning ? "روشن" : "خاموش"}**`,
+    capLine("✉️ سقف پیام روزانه من", user.daily_msg_cap, usage.messages),
+    capLine("🔢 سقف توکن روزانه من", user.daily_token_cap,
+      (Number(usage.tokens_in) || 0) + (Number(usage.tokens_out) || 0)),
+  ];
+  const buttons = [
+    [btn("🧠 پروفایل من", CB.profile), btn("📊 آمار", CB.stats)],
+  ];
+  if (Number(user.is_owner) === 1) {
+    buttons.push([btn("🤖 مدل‌ها", CB.models), btn("👥 کاربرهای مجاز", CB.users(0))]);
+    buttons.push([btn("✉️ سقف پیام روزانه من", CB.userCapMsg(user.telegram_id)),
+      btn("🔢 سقف توکن روزانه من", CB.userCapToken(user.telegram_id))]);
+  }
+  buttons.push(homeRow());
+  await showScreen(cfg, chatId, lines.join("\n"), kb(buttons), messageId);
 }
 
 // ------------------------------------------------- provider/model management
@@ -1161,9 +1611,15 @@ async function showUsers(cfg, chatId, page, messageId) {
 }
 
 async function showUserDetail(cfg, chatId, telegramId, messageId) {
-  const u = await dbFirst(cfg.db,
-    "SELECT * FROM chat_users WHERE telegram_id=?", telegramId);
+  const [userRes, usageRes] = await dbBatch(cfg, [
+    ["SELECT * FROM chat_users WHERE telegram_id=?", telegramId],
+    [`SELECT messages, tokens_in, tokens_out FROM chat_usage
+      WHERE user_id=? AND day=?`, telegramId, tehranDay(nowSec())],
+  ]);
+  const u = userRes.results?.[0];
   if (!u) return showUsers(cfg, chatId, 0, messageId);
+  const usage = usageRes.results?.[0] ||
+    { messages: 0, tokens_in: 0, tokens_out: 0 };
   const isOwner = Number(u.is_owner) === 1;
   const buttons = [];
   if (!isOwner) {
@@ -1173,14 +1629,23 @@ async function showUserDetail(cfg, chatId, telegramId, messageId) {
       btn(`انتخاب دستی مدل: ${Number(u.allow_manual) ? "✅" : "❌"}`,
         CB.userManual(telegramId, Number(u.allow_manual) ? 0 : 1)),
     ]);
-    buttons.push([btn("🗑️ حذف کاربر", CB.userDel(telegramId))]);
   }
+  buttons.push([btn("📊 آمار کاربر", CB.userStats(telegramId))]);
+  buttons.push([
+    btn("✉️ سقف پیام روزانه", CB.userCapMsg(telegramId)),
+    btn("🔢 سقف توکن روزانه", CB.userCapToken(telegramId)),
+  ]);
+  if (!isOwner) buttons.push([btn("🗑️ حذف کاربر", CB.userDel(telegramId))]);
   buttons.push([btn("🔙 کاربرها", CB.users(0)), ...homeRow()]);
   await showScreen(cfg, chatId,
     `# 👤 ${telegramId}${isOwner ? " (مالک)" : ""}\n\n` +
     `وضعیت: **${Number(u.enabled) ? "فعال" : "غیرفعال"}**\n` +
     `حالت مدل: **${u.mode === "manual" ? "دستی" : "اتوماتیک"}**\n` +
-    `اجازه انتخاب دستی: **${Number(u.allow_manual) ? "دارد" : "ندارد"}**`,
+    `اجازه انتخاب دستی: **${Number(u.allow_manual) ? "دارد" : "ندارد"}**\n` +
+    `یادگیری پروفایل: **${Number(u.learning_enabled ?? 1) ? "روشن" : "خاموش"}**\n\n` +
+    `${capLine("✉️ سقف پیام روزانه", u.daily_msg_cap, usage.messages)}\n` +
+    `${capLine("🔢 سقف توکن روزانه", u.daily_token_cap,
+      (Number(usage.tokens_in) || 0) + (Number(usage.tokens_out) || 0))}`,
     kb(buttons), messageId);
 }
 
@@ -1390,7 +1855,7 @@ async function attemptChat(cfg, model, messages,
     const decoder = new TextDecoder();
     const parser = createSseParser();
     let text = "";
-    let tokens = 0;
+    let usage = null;
     const handleEvents = (events) => {
       for (const event of events) {
         const streamErr = streamEventError(event);
@@ -1405,7 +1870,8 @@ async function attemptChat(cfg, model, messages,
           progressTimer = armProgressTimer();
         }
         text += streamDeltaText(event);
-        tokens = Math.max(tokens, usageTokens(event.usage));
+        if (event.usage &&
+            usageTokens(event.usage) >= usageTokens(usage)) usage = event.usage;
       }
     };
     try {
@@ -1435,7 +1901,7 @@ async function attemptChat(cfg, model, messages,
       clearTimeout(progressTimer);
     }
     if (!text.trim()) throw new ProviderError(0, "empty response");
-    return { text, tokens };
+    return { text, ...splitUsage(usage, promptChars(messages), text.length) };
   }
   throw new ProviderError(0, "server: request variants exhausted");
 }
@@ -1465,7 +1931,7 @@ async function attemptChatNonStream(cfg, model, messages, search,
   const data = await res.json().catch(() => ({}));
   const text = streamDeltaText({ choices: data.choices });
   if (!text.trim()) throw new ProviderError(0, "empty response");
-  return { text, tokens: usageTokens(data.usage) };
+  return { text, ...splitUsage(data.usage, promptChars(messages), text.length) };
 }
 
 async function markModelFailure(cfg, model, err) {
@@ -1604,11 +2070,14 @@ async function maybeSummarize(cfg, conv, candidate) {
 }
 
 async function buildContext(cfg, conv, mediaPart, promptText, excludeMsgId = null) {
+  const excludes = (Array.isArray(excludeMsgId) ? excludeMsgId : [excludeMsgId])
+    .filter((id) => Number(id) > 0).map(Number);
   const rows = await dbAll(cfg.db,
     `SELECT role, content FROM chat_messages
-     WHERE conversation_id=? AND id>? AND id != ?
+     WHERE conversation_id=? AND id>?
+       AND id NOT IN (${excludes.length ? excludes.map(() => "?").join(",") : "-1"})
      ORDER BY id DESC LIMIT 30`,
-    conv.id, conv.summary_upto_id || 0, excludeMsgId || -1);
+    conv.id, conv.summary_upto_id || 0, ...excludes);
   rows.reverse();
   let chars = 0;
   const history = [];
@@ -1627,11 +2096,141 @@ async function buildContext(cfg, conv, mediaPart, promptText, excludeMsgId = nul
       : promptText,
   });
   const messages = [{ role: "system", content: SYSTEM_PROMPT }];
+  // Own profile only (conversation owner), only while learning is enabled.
+  try {
+    const items = await dbAll(cfg.db,
+      `SELECT i.category, i.item FROM chat_profile_items i
+       JOIN chat_users u ON u.telegram_id=i.user_id
+       WHERE i.user_id=? AND u.learning_enabled=1
+       ORDER BY i.category, i.id LIMIT 12`, conv.user_id);
+    const profileText = profileSystemText(items);
+    if (profileText) messages.push({ role: "system", content: profileText });
+  } catch { /* profile is best-effort context */ }
   if (conv.summary) {
     messages.push({ role: "system", content: `خلاصه بخش‌های قبلی گفت‌وگو:
 ${conv.summary}` });
   }
   return [...messages, ...history];
+}
+
+// ------------------------------------------------- profile learning
+
+const LEARN_SYSTEM =
+  "تو تحلیل‌گر پروفایل کاربر هستی. از پیام‌های کاربر فقط ترجیح‌های پایدار " +
+  "و سبک ارتباطی او را استخراج کن؛ هرگز اطلاعات حساس (رمز، کلید، اطلاعات " +
+  "مالی/پزشکی، نشانی دقیق، شماره‌ها) را نیاور. خروجی فقط یک آرایه JSON " +
+  "باشد، بدون هیچ متن دیگری: حداکثر ۱۲ عضو با قالب " +
+  '{"category":"...","item":"..."} که category فقط یکی از ' +
+  `${PROFILE_CATEGORIES.join(", ")} است و item حداکثر ۱۲۰ نویسه فارسی است. ` +
+  "اگر ترجیح پایداری نیست، آرایه خالی [] بده.";
+
+/**
+ * One non-stream learning call. manual=true falls back to the latest 16
+ * user text messages when nothing is new. Returns {ok, count, reason}.
+ * Best-effort: failures keep the old profile and set msgs_since=4 so the
+ * next attempt is not immediate.
+ */
+async function learnProfile(cfg, user, model, { manual = false } = {}) {
+  const userId = user.telegram_id;
+  const state = await dbFirst(cfg.db,
+    "SELECT * FROM chat_profile_state WHERE user_id=?", userId);
+  const lastMsgId = Number(state?.last_msg_id) || 0;
+  let rows = await dbAll(cfg.db,
+    `SELECT id, content FROM chat_messages
+     WHERE user_id=? AND role='user' AND id>?
+       AND (media_kind='' OR media_kind IS NULL) AND content<>''
+     ORDER BY id DESC LIMIT 16`, userId, lastMsgId);
+  if (!rows.length && manual) {
+    rows = await dbAll(cfg.db,
+      `SELECT id, content FROM chat_messages
+       WHERE user_id=? AND role='user'
+         AND (media_kind='' OR media_kind IS NULL) AND content<>''
+       ORDER BY id DESC LIMIT 16`, userId);
+  }
+  if (!rows.length) return { ok: false, count: 0, reason: "no_messages" };
+  rows.reverse();
+  const maxMsgId = Math.max(...rows.map((r) => Number(r.id)));
+  if (!model) return { ok: false, count: 0, reason: "no_model" };
+  const existing = await dbAll(cfg.db,
+    "SELECT category, item FROM chat_profile_items WHERE user_id=? LIMIT 12",
+    userId).catch(() => []);
+  const transcript = rows
+    .map((r, i) => `${i + 1}. ${truncateText(r.content, 500)}`).join("\n");
+  let result;
+  try {
+    result = await attemptChatNonStream(cfg, model, [
+      { role: "system", content: LEARN_SYSTEM },
+      { role: "user", content:
+        `پروفایل فعلی:\n${existing.length
+          ? existing.map((i) => `- [${i.category}] ${i.item}`).join("\n")
+          : "(خالی)"}\n\nپیام‌های تازه کاربر:\n${transcript}\n\n` +
+        "پروفایل به‌روزشده را فقط به صورت آرایه JSON بده." },
+    ], false, { maxTokens: 600, timeoutMs: PROGRESS_DEADLINE_MS });
+  } catch {
+    await dbRun(cfg.db,
+      `INSERT INTO chat_profile_state(user_id,msgs_since,last_learned_at,last_msg_id)
+       VALUES(?,4,0,?)
+       ON CONFLICT(user_id) DO UPDATE SET msgs_since=4`,
+      userId, lastMsgId).catch(() => {});
+    return { ok: false, count: 0, reason: "model_failed" };
+  }
+  // Learning tokens count toward usage, but not as a user message.
+  await recordUsage(cfg, userId, model.display_name,
+    result.tokensIn, result.tokensOut, result.est,
+    { countMessage: false }).catch(() => {});
+  const items = parseProfileItems(result.text);
+  if (!items.length) {
+    await dbRun(cfg.db,
+      `INSERT INTO chat_profile_state(user_id,msgs_since,last_learned_at,last_msg_id)
+       VALUES(?,4,0,?)
+       ON CONFLICT(user_id) DO UPDATE SET msgs_since=4`,
+      userId, lastMsgId).catch(() => {});
+    return { ok: false, count: 0, reason: "empty" };
+  }
+  const now = nowSec();
+  await dbBatch(cfg, [
+    ["DELETE FROM chat_profile_items WHERE user_id=?", userId],
+    ...items.map((i) => [
+      `INSERT OR IGNORE INTO chat_profile_items
+         (user_id,category,item,created_at,updated_at) VALUES(?,?,?,?,?)`,
+      userId, i.category, i.item, now, now]),
+    [`INSERT INTO chat_profile_state(user_id,msgs_since,last_learned_at,last_msg_id)
+      VALUES(?,0,?,?)
+      ON CONFLICT(user_id) DO UPDATE SET msgs_since=0,
+        last_learned_at=excluded.last_learned_at,
+        last_msg_id=excluded.last_msg_id`, userId, now, maxMsgId],
+  ]);
+  return { ok: true, count: items.length, reason: "" };
+}
+
+/** After a successful chat: count toward learning, learn inline at 8. */
+async function maybeLearn(cfg, user, answeringModel) {
+  try {
+    const fresh = await dbFirst(cfg.db,
+      "SELECT learning_enabled FROM chat_users WHERE telegram_id=?",
+      user.telegram_id);
+    if (Number(fresh?.learning_enabled ?? 1) !== 1) return;
+    await dbRun(cfg.db,
+      `INSERT OR IGNORE INTO chat_profile_state(user_id,msgs_since) VALUES(?,0)`,
+      user.telegram_id);
+    const state = await dbFirst(cfg.db,
+      `UPDATE chat_profile_state SET msgs_since=msgs_since+1
+       WHERE user_id=? RETURNING msgs_since, last_msg_id`, user.telegram_id);
+    if (!state || Number(state.msgs_since) < LEARN_EVERY) return;
+    // No new user text since the last learn: reset instead of relearning.
+    const freshMsgs = await dbFirst(cfg.db,
+      `SELECT COUNT(*) AS c FROM chat_messages
+       WHERE user_id=? AND role='user' AND id>?
+         AND (media_kind='' OR media_kind IS NULL) AND content<>''`,
+      user.telegram_id, Number(state.last_msg_id) || 0);
+    if (!Number(freshMsgs?.c)) {
+      await dbRun(cfg.db,
+        "UPDATE chat_profile_state SET msgs_since=0 WHERE user_id=?",
+        user.telegram_id);
+      return;
+    }
+    await learnProfile(cfg, user, answeringModel);
+  } catch { /* learning is best-effort, never breaks the chat */ }
 }
 
 // --------------------------------------------------------------- chat job
@@ -1662,38 +2261,48 @@ async function notifyOwner(cfg, text) {
   try { await tgSend(cfg, cfg.ownerId, text); } catch { /* owner unreachable */ }
 }
 
-async function sendAnswer(cfg, chatId, text, footer) {
+async function sendAnswer(cfg, chatId, text, footer, requestId = null) {
   const full = `${text}
 
 —
 ${footer}`;
-  const keyboard = kb([
-    [btn("🆕 گفت‌وگوی جدید", CB.newConv), btn("💬 گفت‌وگوهای من", CB.convList(0))],
-    homeRow(),
-  ]);
+  const keyboard = requestId
+    ? answerKeyboard(requestId, text)
+    : kb([
+        [btn("🆕 گفت‌وگوی جدید", CB.newConv), btn("💬 گفت‌وگوهای من", CB.convList(0))],
+        homeRow(),
+      ]);
   const rich = markdownToRich(full);
   // Length is judged on the final Rich HTML, not the markdown source.
   if (rich.length <= RICH_MAX_LEN) {
     try {
-      await tgSendRich(cfg, chatId, rich, keyboard);
-      return;
+      const sent = await tgSendRich(cfg, chatId, rich, keyboard);
+      return sent?.message_id || null;
     } catch { /* classic fallback */ }
   }
   const chunks = classicAnswerChunks(full);
+  let lastId = null;
   for (let i = 0; i < chunks.length; i++) {
     const payload = {
       chat_id: chatId, text: chunks[i], parse_mode: "HTML",
       disable_web_page_preview: true,
     };
     if (i === chunks.length - 1) payload.reply_markup = keyboard;
-    await tg(cfg, "sendMessage", payload);
+    const sent = await tg(cfg, "sendMessage", payload);
+    lastId = sent?.message_id || lastId;
   }
+  return lastId;
 }
+
+export const CONTINUE_INSTRUCTION =
+  "ادامه پاسخ قبلی را بنویس؛ از همان‌جا ادامه بده و تکرار نکن.";
 
 /**
  * Process one chat job. Payload shape is shared with the Python primary:
  * {kind:'chat', text, media_kind, file_id, file_name, mime,
- *  forced_model_id, saved_user_msg_id, conversation_id}
+ *  forced_model_id, saved_user_msg_id, conversation_id,
+ *  action:'chat'|'regen'|'continue', answer_msg_id}
+ * answer_msg_id is the assistant chat_messages row id.
  */
 async function processChatInner(cfg, user, chatId, payload) {
   const db = cfg.db;
@@ -1705,11 +2314,38 @@ async function processChatInner(cfg, user, chatId, payload) {
   }
   if (!conv) conv = await activeConversation(cfg, user);
   payload.conversation_id = conv.id;
-  const mediaKind = payload.media_kind
+  const action = ["regen", "continue"].includes(payload.action)
+    ? payload.action : "chat";
+  let answerRow = null;
+  if (action !== "chat") {
+    answerRow = payload.answer_msg_id ? await dbFirst(cfg.db,
+      `SELECT * FROM chat_messages WHERE id=? AND user_id=?
+         AND conversation_id=? AND role='assistant'`,
+      payload.answer_msg_id, user.telegram_id, conv.id) : null;
+    if (!answerRow) {
+      const requestId = await ensureRequest(
+        cfg, user.telegram_id, conv.id, payload, "failed");
+      await tgSend(cfg, chatId,
+        "این پاسخ دیگر پیدا نشد؛ شاید گفت‌وگو حذف شده باشد.",
+        kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
+      return;
+    }
+  }
+  // Daily caps gate every generation (chat/retry/regen/continue/other
+  // model) before any model call, including summarization.
+  const block = await checkCaps(cfg, user.telegram_id);
+  if (block) {
+    const requestId = await ensureRequest(
+      cfg, user.telegram_id, conv.id, payload, "failed");
+    await tgSend(cfg, chatId, capBlockText(block),
+      kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))], homeRow()]));
+    return;
+  }
+  const mediaKind = action === "continue" ? null : payload.media_kind
     ? { photo: "image", document: "file", voice: "voice", audio: "voice" }[payload.media_kind]
     : null;
-  const promptText = (payload.text || "").trim() ||
-    MEDIA_DEFAULT_PROMPT[mediaKind] || "";
+  const promptText = action === "continue" ? CONTINUE_INSTRUCTION
+    : (payload.text || "").trim() || MEDIA_DEFAULT_PROMPT[mediaKind] || "";
   const models = await listModels(cfg);
   // Extractable documents (text/PDF) are routed as text: their content is
   // extracted locally, so no file-capable model is required.
@@ -1723,7 +2359,8 @@ async function processChatInner(cfg, user, chatId, payload) {
   // Unsupported-media prompt, judged from READY candidates: only offer a
   // switch when a capable model is actually ready to take it. If every
   // capable model is in cooldown, fall through to the wait message.
-  if (mediaKind && cap !== "text" && !payload.forced_model_id && ready.length) {
+  if (action === "chat" && mediaKind && cap !== "text" &&
+      !payload.forced_model_id && ready.length) {
     const firstReady = orderCandidates(models, user, { cap: "text", nowSec: now })
       .ready[0];
     if (firstReady && Number(firstReady[CAP_COLUMN[cap]]) !== 1) {
@@ -1785,8 +2422,9 @@ async function processChatInner(cfg, user, chatId, payload) {
     }
   }
 
-  // Save the user message (once; retry reuses it).
-  if (!payload.saved_user_msg_id) {
+  // Save the user message (once; retry reuses it). Regen/continue never
+  // create a new user row.
+  if (action === "chat" && !payload.saved_user_msg_id) {
     const res = await dbRun(db,
       `INSERT INTO chat_messages(conversation_id,user_id,role,content,media_kind,
          media_file_id,media_name,created_at) VALUES(?,?,'user',?,?,?,?,?)`,
@@ -1804,9 +2442,20 @@ async function processChatInner(cfg, user, chatId, payload) {
   // Request persisted (with saved_user_msg_id) before any attempt.
   await ensureRequest(cfg, user.telegram_id, conv.id, payload, "processing");
 
-  conv = await maybeSummarize(cfg, conv, candidates[0]);
-  const messages = await buildContext(
-    cfg, conv, mediaPart, promptText, payload.saved_user_msg_id);
+  // Regen/continue keep the exact context (no summarization pass that
+  // could fold the target answer into the summary).
+  if (action === "chat") conv = await maybeSummarize(cfg, conv, candidates[0]);
+  const excludes = action === "regen"
+    ? [payload.saved_user_msg_id, payload.answer_msg_id]
+    : action === "continue" ? [] : [payload.saved_user_msg_id];
+  const messages = await buildContext(cfg, conv, mediaPart, promptText, excludes);
+  if (action === "continue" &&
+      !messages.some((m) => m.role === "assistant" && m.content === answerRow.content)) {
+    // Previous answer was summarized/truncated out of history: re-add it
+    // right before the continue instruction.
+    messages.splice(messages.length - 1, 0,
+      { role: "assistant", content: answerRow.content });
+  }
 
   // Status message with estimated progress.
   const jobStart = Date.now();
@@ -1867,17 +2516,45 @@ async function processChatInner(cfg, user, chatId, payload) {
     await stopStatus();
     try {
       await markModelSuccess(cfg, model, latency);
-      await dbRun(db,
-        `INSERT INTO chat_messages(conversation_id,user_id,role,content,
-           model_name,tokens,created_at) VALUES(?,?,'assistant',?,?,?,?)`,
-        conv.id, user.telegram_id, result.text, model.display_name,
-        result.tokens, nowSec());
+      if (action === "regen") {
+        await dbRun(db,
+          `UPDATE chat_messages SET content=?, model_name=?, tokens=?,
+             tokens_in=?, tokens_out=?, tokens_est=? WHERE id=?`,
+          result.text, model.display_name, result.tokens,
+          result.tokensIn, result.tokensOut, result.est, answerRow.id);
+      } else if (action === "continue") {
+        const joined = answerRow.content.endsWith("\n") ||
+            result.text.startsWith("\n")
+          ? answerRow.content + result.text
+          : `${answerRow.content}\n\n${result.text}`;
+        await dbRun(db,
+          `UPDATE chat_messages SET content=?, model_name=?,
+             tokens=tokens+?, tokens_in=tokens_in+?, tokens_out=tokens_out+?,
+             tokens_est=MAX(tokens_est,?) WHERE id=?`,
+          joined, model.display_name, result.tokens,
+          result.tokensIn, result.tokensOut, result.est, answerRow.id);
+      } else {
+        const inserted = await dbRun(db,
+          `INSERT INTO chat_messages(conversation_id,user_id,role,content,
+             model_name,tokens,tokens_in,tokens_out,tokens_est,created_at)
+           VALUES(?,?,'assistant',?,?,?,?,?,?,?)`,
+          conv.id, user.telegram_id, result.text, model.display_name,
+          result.tokens, result.tokensIn, result.tokensOut, result.est,
+          nowSec());
+        payload.answer_msg_id = Number(inserted.meta.last_row_id);
+      }
       await dbRun(db, "UPDATE chat_conversations SET updated_at=? WHERE id=?",
         nowSec(), conv.id);
       const footer = `🤖 ${mdSafe(model.display_name)} · ⏱️ ${faNum((latency / 1000).toFixed(1))} ثانیه` +
-        (result.tokens ? ` · 🎟️ ${faNum(result.tokens)} توکن` : "");
-      await sendAnswer(cfg, chatId, result.text, footer);
+        (result.tokens
+          ? ` · 🎟️ ${faNum(result.tokens)} توکن${result.est ? " (تخمینی)" : ""}` : "");
+      // Continue delivers only the continuation; the stored row is joined.
+      await sendAnswer(cfg, chatId, result.text, footer, payload.request_id);
+      // Counted only on success (delivered), never for a failed attempt.
+      await recordUsage(cfg, user.telegram_id, model.display_name,
+        result.tokensIn, result.tokensOut, result.est).catch(() => {});
       await ensureRequest(cfg, user.telegram_id, conv.id, payload, "done");
+      if (action === "chat") await maybeLearn(cfg, user, model);
     } catch (err) {
       // Answer generated but delivery/persistence failed: request failed
       // with retry; the model is not blamed and no fallback regenerates.
@@ -1910,6 +2587,13 @@ async function processChatInner(cfg, user, chatId, payload) {
 async function processImageGenInner(cfg, user, chatId, prompt, requestId = null) {
   const conv = await activeConversation(cfg, user);
   const payload = { kind: "image_gen", prompt, request_id: requestId || undefined };
+  const block = await checkCaps(cfg, user.telegram_id);
+  if (block) {
+    const reqId = await ensureRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+    await tgSend(cfg, chatId, capBlockText(block),
+      kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))], homeRow()]));
+    return;
+  }
   const models = await listModels(cfg);
   const { ready, ordered, earliestCooldown } = orderCandidates(models, user,
     { cap: "image_gen", nowSec: nowSec() });
@@ -1977,6 +2661,9 @@ async function processImageGenInner(cfg, user, chatId, prompt, requestId = null)
       await dbRun(cfg.db,
         "UPDATE chat_models SET cooldown_until=0, last_error=NULL WHERE id=?",
         model.id).catch(() => {});
+      // Image generation counts as a message with zero tokens.
+      await recordUsage(cfg, user.telegram_id, model.display_name, 0, 0, 0)
+        .catch(() => {});
       await ensureRequest(cfg, user.telegram_id, conv.id, payload, "done");
     } catch {
       const reqId = await ensureRequest(
@@ -2322,6 +3009,27 @@ async function handlePendingText(cfg, user, chatId, text, messageId) {
     await showUsers(cfg, chatId, 0);
     return true;
   }
+  if ((kind.startsWith("set_msg_cap:") || kind.startsWith("set_token_cap:")) &&
+      isOwner) {
+    const targetId = Number(kind.split(":")[1]);
+    const value = parseCapInput(text);
+    if (value === null) {
+      await tgSend(cfg, chatId,
+        "فقط یک عدد صحیح صفر یا بزرگ‌تر بفرست (۰ یعنی نامحدود).",
+        kb([cancelRow()]));
+      return true;
+    }
+    const column = kind.startsWith("set_msg_cap:")
+      ? "daily_msg_cap" : "daily_token_cap";
+    await dbRun(cfg.db,
+      `UPDATE chat_users SET ${column}=? WHERE telegram_id=?`, value, targetId);
+    await clearPending(cfg, user.telegram_id);
+    await tgSend(cfg, chatId, value === 0
+      ? "✅ سقف برداشته شد (نامحدود)."
+      : `✅ سقف روزانه ${faNum(value)} ثبت شد.`);
+    await showUserDetail(cfg, chatId, targetId);
+    return true;
+  }
   if (kind.startsWith("rename_conv:")) {
     const convId = Number(kind.split(":")[1]);
     await dbRun(cfg.db,
@@ -2427,7 +3135,15 @@ export function translateCallback(data) {
     case "cancel": return "x";
     case "noop": return "noop";
     case "stats": return "st";
+    case "ustats": return `ustats:${b}`;
     case "profile": return "pf";
+    case "pf":
+      return { del: `pfdel:${c}`, learn: `pflearn:${c}`, now: "pfnow",
+        clear: "pfclear", cleary: "pfcleary" }[b] || "pf";
+    case "ans":
+      return { regen: `ansregen:${c}`, cont: `anscont:${c}`,
+        copy: `anscopy:${c}`, models: `ansmodels:${c}`,
+        model: `ansmodel:${c}:${d}` }[b] || "h";
     case "settings": return "se";
     case "imggen": return "ig";
     case "convs": return `cl:${b || 0}`;
@@ -2457,7 +3173,9 @@ export function translateCallback(data) {
     case "user":
       if (b === "add") return "usa";
       if (/^\d+$/.test(b || "")) return `usd:${b}`;
-      return { t: `ust:${c}${desired(d)}`, am: `usm:${c}${desired(d)}`, d: `usdel:${c}`, dy: `usdelY:${c}` }[b] || "h";
+      return { t: `ust:${c}${desired(d)}`, am: `usm:${c}${desired(d)}`,
+        d: `usdel:${c}`, dy: `usdelY:${c}`, dyk: `usdelYK:${c}`,
+        capm: `uscapm:${c}`, capt: `uscapt:${c}` }[b] || "h";
     case "selmodel": return `sel:${b || 0}`;
     case "sel": return b === "auto" ? "sela" : `selm:${b}`;
     case "retry": return `rt:${b}`;
@@ -2477,6 +3195,16 @@ export async function claimRequest(cfg, requestId, userId, payload = null) {
         `UPDATE chat_requests SET status='processing', updated_at=?
          WHERE id=? AND user_id=? AND status IN ('failed','awaiting_media_choice')`,
         nowSec(), requestId, userId);
+  return Number(res.meta?.changes) > 0;
+}
+
+/** Atomic claim for answer buttons: only a done request of this user can
+ *  move back to processing (regen/continue/other-model). */
+export async function claimAnswerRequest(cfg, requestId, userId) {
+  const res = await dbRun(cfg.db,
+    `UPDATE chat_requests SET status='processing', updated_at=?
+     WHERE id=? AND user_id=? AND status='done'`,
+    nowSec(), requestId, userId);
   return Number(res.meta?.changes) > 0;
 }
 
@@ -2504,7 +3232,7 @@ async function handleCallback(cfg, query) {
   // (pm/pmt/pmdone) and callbacks that themselves set a pending ask.
   const pmFlow = ["pm", "pmt", "pmdone"].includes(head);
   const askSetters = ["crn", "ig", "pva", "pvk", "pvb", "pvm", "pmanual",
-    "usa", "mrn"];
+    "usa", "mrn", "uscapm", "uscapt"];
   const pendingNow = await getPending(cfg, fromId).catch(() => null);
   if (pendingNow && isSensitivePending(pendingNow.kind) &&
       askSetters.includes(head)) {
@@ -2554,16 +3282,119 @@ async function handleCallback(cfg, query) {
       return showConversations(cfg, chatId, user, 0, messageId);
     }
     case "st":
-      return showPhase3(cfg, chatId, user, messageId,
-        isOwner ? "📊 آمار کلی" : "📊 آمار من");
+      return showStats(cfg, chatId, user, messageId);
     case "pf":
-      return showPhase3(cfg, chatId, user, messageId, "🧠 پروفایل من");
-    case "se":
-      if (await ownerOnly()) return;
+      return showProfile(cfg, chatId, user, messageId);
+    case "pfdel":
+      await dbRun(cfg.db,
+        "DELETE FROM chat_profile_items WHERE id=? AND user_id=?", n1, fromId);
+      return showProfile(cfg, chatId, user, messageId);
+    case "pflearn": {
+      const desired = parseDesired(arg1);
+      if (desired !== null) {
+        await dbRun(cfg.db,
+          "UPDATE chat_users SET learning_enabled=? WHERE telegram_id=?",
+          desired, fromId);
+        user.learning_enabled = desired;
+      }
+      return showProfile(cfg, chatId, user, messageId);
+    }
+    case "pfclear":
       return showScreen(cfg, chatId,
-        "# ⚙️ تنظیمات\n\nتنظیمات مدل‌ها و کاربرها از همان بخش‌ها انجام می‌شود. تنظیمات بیشتر در مرحله ۳ اضافه می‌شود.",
-        kb([[btn("🤖 مدل‌ها", CB.models), btn("👥 کاربرهای مجاز", CB.users(0))], homeRow()]),
-        messageId);
+        "# 🧹 پاک کردن پروفایل\n\nهمه موارد یادگرفته‌شده پروفایلت پاک شود؟",
+        kb([[btn("🗑️ بله، پاک کن", CB.pfClearYes),
+             btn("✖️ لغو", CB.profile)]]), messageId);
+    case "pfcleary":
+      await dbBatch(cfg, [
+        ["DELETE FROM chat_profile_items WHERE user_id=?", fromId],
+        [`INSERT INTO chat_profile_state(user_id,msgs_since,last_learned_at,last_msg_id)
+          VALUES(?,0,0,COALESCE((SELECT MAX(id) FROM chat_messages
+            WHERE user_id=? AND role='user'),0))
+          ON CONFLICT(user_id) DO UPDATE SET msgs_since=0,
+            last_msg_id=COALESCE((SELECT MAX(id) FROM chat_messages
+              WHERE user_id=? AND role='user'),0)`, fromId, fromId, fromId],
+      ]);
+      await tgSend(cfg, chatId, "🧹 پروفایلت پاک شد.");
+      return showProfile(cfg, chatId, user, messageId);
+    case "pfnow": {
+      await showScreen(cfg, chatId,
+        "# 🧠 یادگیری پروفایل\n\nدر حال خواندن پیام‌های اخیرت و به‌روزرسانی پروفایل…",
+        kb([homeRow()]), messageId);
+      const models = await listModels(cfg);
+      const candidate = orderCandidates(models, user,
+        { cap: "text", nowSec: nowSec() }).ready[0] || null;
+      const learned = candidate
+        ? await learnProfile(cfg, user, candidate, { manual: true })
+        : { ok: false, count: 0, reason: "no_model" };
+      await tgSend(cfg, chatId, learned.ok
+        ? `✅ پروفایلت به‌روز شد (${faNum(learned.count)} مورد).`
+        : learned.reason === "no_messages"
+          ? "هنوز پیام متنی از تو ندارم که از آن یاد بگیرم."
+          : learned.reason === "no_model"
+            ? "مدل آماده‌ای برای یادگیری نیست؛ کمی بعد دوباره تلاش کن."
+            : "یادگیری این بار انجام نشد؛ پروفایل قبلی‌ات سر جایش ماند.");
+      return showProfile(cfg, chatId, user, messageId);
+    }
+    case "se":
+      return showSettings(cfg, chatId, user, messageId);
+    case "ansregen":
+    case "anscont": {
+      if (!(await claimAnswerRequest(cfg, n1, fromId))) {
+        return tgSend(cfg, chatId,
+          "این پاسخ دیگر قابل بازتولید/ادامه نیست؛ شاید همین حالا در حال انجام است یا درخواستش تمام شده.");
+      }
+      const req = await dbFirst(cfg.db,
+        "SELECT * FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
+      const payload = JSON.parse(req?.payload || "{}");
+      payload.request_id = n1;
+      payload.action = head === "ansregen" ? "regen" : "continue";
+      delete payload.forced_model_id;
+      return processChat(cfg, user, chatId, payload);
+    }
+    case "anscopy": {
+      const req = await dbFirst(cfg.db,
+        "SELECT payload FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
+      const payload = JSON.parse(req?.payload || "{}");
+      const answer = payload.answer_msg_id ? await dbFirst(cfg.db,
+        `SELECT content FROM chat_messages
+         WHERE id=? AND user_id=? AND role='assistant'`,
+        payload.answer_msg_id, fromId) : null;
+      if (!answer) return tgSend(cfg, chatId, "متن این پاسخ پیدا نشد.");
+      for (const chunk of chunkText(htmlEscape(answer.content), 3800)) {
+        await tg(cfg, "sendMessage", {
+          chat_id: chatId, text: `<code>${chunk}</code>`, parse_mode: "HTML",
+        });
+      }
+      return;
+    }
+    case "ansmodels": {
+      const req = await dbFirst(cfg.db,
+        "SELECT status FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
+      if (!req || req.status !== "done") {
+        return tgSend(cfg, chatId, "این پاسخ دیگر قابل بازتولید با مدل دیگر نیست.");
+      }
+      const models = (await listModels(cfg)).filter((m) =>
+        Number(m.enabled) === 1 && Number(m.provider_enabled) === 1 &&
+        Number(m.cap_text) === 1);
+      if (!models.length) return tgSend(cfg, chatId, "مدل متنی فعالی نیست.");
+      return showScreen(cfg, chatId,
+        "# 🤖 مدل دیگر جواب بده\n\nکدام مدل این پاسخ را دوباره بسازد؟",
+        kb([...models.slice(0, 20).map((m) => [btn(
+          `${faNum(m.priority)}. ${truncateText(m.display_name, 40)}`,
+          CB.ansModel(n1, m.id))]), homeRow()]), messageId);
+    }
+    case "ansmodel": {
+      if (!(await claimAnswerRequest(cfg, n1, fromId))) {
+        return tgSend(cfg, chatId, "این پاسخ دیگر قابل بازتولید نیست.");
+      }
+      const req = await dbFirst(cfg.db,
+        "SELECT * FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
+      const payload = JSON.parse(req?.payload || "{}");
+      payload.request_id = n1;
+      payload.action = "regen";
+      payload.forced_model_id = Number(arg2);
+      return processChat(cfg, user, chatId, payload);
+    }
     case "ig":
       await setPending(cfg, fromId, "image_prompt", {});
       return showScreen(cfg, chatId,
@@ -2838,14 +3669,67 @@ async function handleCallback(cfg, query) {
       }
       return showUserDetail(cfg, chatId, n1, messageId);
     }
+    case "ustats":
+      return showUserStats(cfg, chatId, n1, messageId, true);
+    case "uscapm":
+    case "uscapt": {
+      const target = await dbFirst(cfg.db,
+        "SELECT daily_msg_cap, daily_token_cap FROM chat_users WHERE telegram_id=?",
+        n1);
+      if (!target) return showUsers(cfg, chatId, 0, messageId);
+      const isMsg = head === "uscapm";
+      await setPending(cfg, fromId,
+        isMsg ? `set_msg_cap:${n1}` : `set_token_cap:${n1}`, {});
+      const current = isMsg ? target.daily_msg_cap : target.daily_token_cap;
+      return showScreen(cfg, chatId,
+        `# ${isMsg ? "✉️ سقف پیام روزانه" : "🔢 سقف توکن روزانه"} کاربر ${n1}\n\n` +
+        `سقف فعلی: **${Number(current) ? faNum(current) : "نامحدود"}**\n\n` +
+        "عدد جدید را بفرست (۰ یعنی نامحدود). سقف هر روز ساعت ۰۰:۰۰ به وقت تهران بازنشانی می‌شود.",
+        kb([cancelRow()]), messageId);
+    }
     case "usdel":
-      return showScreen(cfg, chatId, `کاربر ${n1} حذف شود؟`,
-        kb([[btn("🗑️ بله، حذف کن", CB.userDelYes(n1)),
-             btn("✖️ لغو", CB.user(n1))]]), messageId);
-    case "usdelY":
-      await dbRun(cfg.db,
-        "DELETE FROM chat_users WHERE telegram_id=? AND is_owner=0", n1);
+      return showScreen(cfg, chatId,
+        `# 🗑️ حذف کاربر ${n1}\n\nچطور حذف شود؟ آمار مصرفش در هر دو حالت می‌ماند.`,
+        kb([
+          [btn("🗑️ حذف کامل (با گفت‌وگوها و پیام‌ها)", CB.userDelYes(n1))],
+          [btn("👤 فقط حذف کاربر (داده‌ها بماند)", CB.userDelKeep(n1))],
+          [btn("✖️ لغو", CB.user(n1))],
+        ]), messageId);
+    case "usdelY": {
+      const target = await dbFirst(cfg.db,
+        "SELECT is_owner FROM chat_users WHERE telegram_id=?", n1);
+      if (!target || Number(target.is_owner) === 1) {
+        return showUsers(cfg, chatId, 0, messageId);
+      }
+      // Full delete; chat_usage/chat_model_usage are kept for stats.
+      await dbBatch(cfg, [
+        ["DELETE FROM chat_messages WHERE user_id=?", n1],
+        ["DELETE FROM chat_conversations WHERE user_id=?", n1],
+        ["DELETE FROM chat_profile_items WHERE user_id=?", n1],
+        ["DELETE FROM chat_profile_state WHERE user_id=?", n1],
+        ["DELETE FROM chat_pending WHERE user_id=?", n1],
+        ["DELETE FROM chat_requests WHERE user_id=?", n1],
+        ["DELETE FROM chat_user_locks WHERE user_id=?", n1],
+        ["DELETE FROM chat_users WHERE telegram_id=? AND is_owner=0", n1],
+      ]);
+      await tgSend(cfg, chatId, `🗑️ کاربر ${n1} با همه داده‌هایش حذف شد.`);
       return showUsers(cfg, chatId, 0, messageId);
+    }
+    case "usdelYK": {
+      const target = await dbFirst(cfg.db,
+        "SELECT is_owner FROM chat_users WHERE telegram_id=?", n1);
+      if (!target || Number(target.is_owner) === 1) {
+        return showUsers(cfg, chatId, 0, messageId);
+      }
+      await dbBatch(cfg, [
+        ["DELETE FROM chat_pending WHERE user_id=?", n1],
+        ["DELETE FROM chat_user_locks WHERE user_id=?", n1],
+        ["DELETE FROM chat_users WHERE telegram_id=? AND is_owner=0", n1],
+      ]);
+      await tgSend(cfg, chatId,
+        `👤 کاربر ${n1} حذف شد؛ گفت‌وگوها و داده‌هایش ماند.`);
+      return showUsers(cfg, chatId, 0, messageId);
+    }
     default:
       return showHome(cfg, chatId, user, messageId);
   }

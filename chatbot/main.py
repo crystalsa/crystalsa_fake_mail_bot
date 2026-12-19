@@ -73,6 +73,21 @@ MEDIA_DEFAULT_PROMPT = {
 TEXT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py",
              ".js", ".ts", ".java", ".c", ".cpp", ".h", ".css", ".log",
              ".yaml", ".yml", ".toml", ".ini", ".sh", ".sql", ".rtf"}
+TEHRAN_OFFSET = 3 * 3600 + 30 * 60  # fixed UTC+3:30, no DST
+PROFILE_CATEGORIES = {
+    "language": "زبان و لحن",
+    "detail": "سطح جزئیات",
+    "topics": "موضوع‌ها و پروژه‌ها",
+    "level": "سطح دانش",
+    "address": "نحوه خطاب",
+    "format": "قالب پاسخ",
+    "other": "سایر",
+}
+PROFILE_LEARN_EVERY = 8       # user text messages between learning runs
+PROFILE_MAX_ITEMS = 12
+PROFILE_ITEM_MAX_CHARS = 120
+CONTINUE_PROMPT = ("ادامه پاسخ قبلی را بنویس؛ از همان‌جا ادامه بده و "
+                   "تکرار نکن.")
 # 1x1 white PNG, used only for the image-capability test.
 TINY_PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
                 "Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
@@ -172,11 +187,32 @@ def _gregorian_to_jalali(gy, gm, gd):
 
 def fa_date(unix_ts):
     try:
-        t = time.gmtime(int(unix_ts) + 3 * 3600 + 30 * 60)  # Tehran
+        t = time.gmtime(int(unix_ts) + TEHRAN_OFFSET)  # Tehran
         jy, jm, jd = _gregorian_to_jalali(t.tm_year, t.tm_mon, t.tm_mday)
         return fa_digits("%04d/%02d/%02d" % (jy, jm, jd))
     except Exception:
         return ""
+
+
+def fa_datetime(unix_ts):
+    try:
+        t = time.gmtime(int(unix_ts) + TEHRAN_OFFSET)
+        return "%s ساعت %s" % (fa_date(unix_ts),
+                               fa_digits("%02d:%02d" % (t.tm_hour, t.tm_min)))
+    except Exception:
+        return ""
+
+
+def tehran_day(ts=None):
+    """Tehran calendar day 'YYYY-MM-DD' (fixed UTC+3:30) for a unix ts."""
+    ts = int(time.time()) if ts is None else int(ts)
+    t = time.gmtime(ts + TEHRAN_OFFSET)
+    return "%04d-%02d-%02d" % (t.tm_year, t.tm_mon, t.tm_mday)
+
+
+def seconds_until_tehran_midnight(ts=None):
+    ts = int(time.time()) if ts is None else int(ts)
+    return 86400 - ((ts + TEHRAN_OFFSET) % 86400)
 
 
 def valid_base_url(url):
@@ -573,6 +609,171 @@ def loads_payload(raw):
     return payload if isinstance(payload, dict) else None
 
 
+def _est_tokens(chars):
+    chars = int(chars or 0)
+    return (chars + 3) // 4 if chars > 0 else 0
+
+
+def messages_chars(messages):
+    """Text chars in an OpenAI messages list (for token estimation)."""
+    total = 0
+    for msg in messages or []:
+        content = (msg or {}).get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(
+                        part.get("text"), str):
+                    total += len(part["text"])
+    return total
+
+
+def usage_split(usage, prompt_chars=0, content=""):
+    """-> (total, tokens_in, tokens_out, estimated_bool).
+
+    Provider in/out split when present; total-only estimates the input
+    share from prompt chars/4; no usage at all estimates both sides.
+    """
+    usage = usage if isinstance(usage, dict) else {}
+    def _int(*keys):
+        for key in keys:
+            try:
+                value = int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value:
+                return value
+        return 0
+    tokens_in = _int("prompt_tokens", "input_tokens")
+    tokens_out = _int("completion_tokens", "output_tokens")
+    total = _int("total_tokens")
+    if tokens_in and tokens_out:
+        return (total or tokens_in + tokens_out), tokens_in, tokens_out, False
+    if total and (tokens_in or tokens_out):
+        # One side + total: the other side is exact by subtraction.
+        if tokens_in:
+            return total, tokens_in, max(0, total - tokens_in), False
+        return total, max(0, total - tokens_out), tokens_out, False
+    if total:
+        est_in = min(total, _est_tokens(prompt_chars))
+        return total, est_in, max(0, total - est_in), True
+    if tokens_in or tokens_out:
+        est = False
+        if not tokens_in:
+            tokens_in = _est_tokens(prompt_chars)
+            est = True
+        if not tokens_out:
+            tokens_out = _est_tokens(len(content or ""))
+            est = True
+        return tokens_in + tokens_out, tokens_in, tokens_out, est
+    tokens_in = _est_tokens(prompt_chars)
+    tokens_out = _est_tokens(len(content or ""))
+    return tokens_in + tokens_out, tokens_in, tokens_out, True
+
+
+_DIGIT_TRANSLATE = str.maketrans(
+    "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def parse_cap_value(text):
+    """Daily cap from user text (Persian/Arabic digits ok) -> int >= 0
+    (0 = unlimited), or None when invalid."""
+    cleaned = str(text or "").strip().translate(_DIGIT_TRANSLATE)
+    cleaned = cleaned.replace(",", "").replace("٬", "").replace(" ", "")
+    if not re.fullmatch(r"\d{1,13}", cleaned):
+        return None
+    return int(cleaned)
+
+
+def learning_enabled(user):
+    value = (user or {}).get("learning_enabled")
+    if value is None:
+        return True
+    try:
+        return bool(int(value))
+    except (TypeError, ValueError):
+        return True
+
+
+def learning_due(msgs_since):
+    return int(msgs_since or 0) >= PROFILE_LEARN_EVERY
+
+
+_PROFILE_SENSITIVE = re.compile(
+    r"(رمز عبور|پسورد|password|api[ _-]?key|کلید api|شماره کارت|کد ملی|"
+    r"شماره شناسنامه|آدرس دقیق|شماره تلفن|ایمیل شخصی|حساب بانکی|"
+    r"بیماری|دارو|مذهب|دین کاربر|گرایش سیاسی)", re.I)
+
+
+def parse_profile_items(text):
+    """Parse the learning model's reply into validated profile items.
+
+    Accepts a bare JSON array or one inside code fences / prose. Keeps
+    only known categories, short durable items, no sensitive content,
+    deduplicated, at most PROFILE_MAX_ITEMS. Returns None when no JSON
+    array can be found/parsed at all (caller keeps the old profile).
+    """
+    raw = str(text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+    start, end = raw.find("["), raw.rfind("]")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(raw[start:end + 1])
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    items, seen = [], set()
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        category = str(entry.get("category") or "").strip()
+        item = re.sub(r"\s+", " ", str(entry.get("item") or "")).strip()
+        if category not in PROFILE_CATEGORIES or not item:
+            continue
+        if _PROFILE_SENSITIVE.search(item):
+            continue
+        item = item[:PROFILE_ITEM_MAX_CHARS].strip()
+        key = (category, item)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"category": category, "item": item})
+        if len(items) >= PROFILE_MAX_ITEMS:
+            break
+    return items
+
+
+def answer_keyboard(content, request_id=None):
+    """Buttons under a delivered answer. Short answers copy natively via
+    Telegram copy_text; longer ones go through ans:copy:<rid>."""
+    if not request_id:
+        return [[{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
+                 {"text": "💬 گفت‌وگوها", "callback_data": cb_convs(0)},
+                 {"text": "🏠 منو", "callback_data": cb_home()}]]
+    content = str(content or "")
+    if len(content) <= 256:
+        copy_btn = {"text": "📋 کپی متن", "copy_text": {"text": content}}
+    else:
+        copy_btn = {"text": "📋 کپی متن",
+                    "callback_data": cb_ans_copy(request_id)}
+    return [
+        [{"text": "🔁 پاسخ دوباره",
+          "callback_data": cb_ans_regen(request_id)},
+         {"text": "▶️ ادامه بده",
+          "callback_data": cb_ans_cont(request_id)}],
+        [copy_btn,
+         {"text": "🤖 مدل دیگر جواب بده",
+          "callback_data": cb_ans_models(request_id)}],
+        [{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
+         {"text": "💬 گفت‌وگوها", "callback_data": cb_convs(0)},
+         {"text": "🏠 منو", "callback_data": cb_home()}],
+    ]
+
+
 # ----------------------------------------------------------------- callbacks
 # Short prefixes, numeric IDs only, always <= 64 bytes (tested).
 
@@ -627,6 +828,10 @@ def cb_user_allow_manual(uid, state=None):
         "user:am:%d:%d" % (int(uid), int(state))
 def cb_user_del(uid):     return "user:d:%d" % int(uid)
 def cb_user_del_yes(uid): return "user:dy:%d" % int(uid)
+def cb_user_del_keep(uid): return "user:dyk:%d" % int(uid)
+def cb_user_stats(uid):   return "ustats:%d" % int(uid)
+def cb_user_cap_msg(uid): return "user:capm:%d" % int(uid)
+def cb_user_cap_token(uid): return "user:capt:%d" % int(uid)
 def cb_select_page(page): return "selmodel:%d" % int(page)
 def cb_select_auto():     return "sel:auto"
 def cb_select(mid):       return "sel:%d" % int(mid)
@@ -638,6 +843,16 @@ def cb_stats():           return "stats"
 def cb_profile():         return "profile"
 def cb_settings():        return "settings"
 def cb_cancel():          return "cancel"
+def cb_profile_del(item_id): return "pf:del:%d" % int(item_id)
+def cb_profile_learn(state): return "pf:learn:%d" % int(state)
+def cb_profile_now():     return "pf:now"
+def cb_profile_clear():   return "pf:clear"
+def cb_profile_clear_yes(): return "pf:cleary"
+def cb_ans_regen(rid):    return "ans:regen:%d" % int(rid)
+def cb_ans_cont(rid):     return "ans:cont:%d" % int(rid)
+def cb_ans_copy(rid):     return "ans:copy:%d" % int(rid)
+def cb_ans_models(rid):   return "ans:models:%d" % int(rid)
+def cb_ans_model(rid, mid): return "ans:model:%d:%d" % (int(rid), int(mid))
 
 
 # -------------------------------------------------------------------- config
@@ -1065,7 +1280,9 @@ class ProviderClient:
             content = extract_content_text(message.get("content"))
             if not content:
                 content = extract_content_text(choices[0].get("text"))
-        return content, usage_tokens(data.get("usage")), bool(choices)
+        usage = data.get("usage")
+        return (content, usage_tokens(usage), bool(choices),
+                usage if isinstance(usage, dict) else {})
 
     def chat_stream(self, payload, on_progress=None,
                     progress_deadline=PROGRESS_DEADLINE,
@@ -1073,7 +1290,8 @@ class ProviderClient:
         """Collect a streamed completion.
 
         Progress deadline to first token and for no-progress gaps;
-        overall cap bounds the attempt. Returns (content, total_tokens).
+        overall cap bounds the attempt.
+        Returns (content, total_tokens, usage_dict).
         """
         body = dict(payload)
         body["stream"] = True
@@ -1090,6 +1308,7 @@ class ProviderClient:
         started = time.time()
         last_progress = started
         content_parts, tokens, got_tokens = [], 0, False
+        usage = {}
         try:
             conn.request("POST", path, body=json.dumps(body).encode("utf-8"),
                          headers=self._headers())
@@ -1105,7 +1324,7 @@ class ProviderClient:
             done = False
 
             def process_line(raw_line):
-                nonlocal tokens, got_tokens, last_progress, done
+                nonlocal tokens, got_tokens, last_progress, done, usage
                 line = raw_line.strip()
                 if not line:
                     return
@@ -1134,6 +1353,8 @@ class ProviderClient:
                         msg, status = str(err), None
                     raise ModelError(str(msg or "provider error"),
                                      status=status, got_tokens=got_tokens)
+                if isinstance(obj.get("usage"), dict) and obj["usage"]:
+                    usage = obj["usage"]
                 tokens = usage_tokens(obj.get("usage")) or tokens
                 choices = obj.get("choices") or []
                 if not choices:
@@ -1193,7 +1414,7 @@ class ProviderClient:
         content = "".join(content_parts)
         if not content.strip():
             raise ModelError("empty response", got_tokens=got_tokens)
-        return content, tokens
+        return content, tokens, usage
 
     def generate_image(self, model_id, prompt, timeout=180):
         body = {"model": model_id, "prompt": prompt, "n": 1}
@@ -1228,6 +1449,8 @@ SCHEMA = [
         telegram_id INTEGER PRIMARY KEY, is_owner INTEGER, enabled INTEGER,
         mode TEXT DEFAULT 'auto', selected_model_id INTEGER,
         allow_manual INTEGER DEFAULT 1, active_conversation_id INTEGER DEFAULT 0,
+        daily_msg_cap INTEGER DEFAULT 0, daily_token_cap INTEGER DEFAULT 0,
+        learning_enabled INTEGER DEFAULT 1,
         created_at INTEGER, last_seen_at INTEGER)""",
     """CREATE TABLE IF NOT EXISTS chat_providers (
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, base_url TEXT,
@@ -1250,6 +1473,8 @@ SCHEMA = [
         user_id INTEGER, role TEXT, content TEXT, media_kind TEXT DEFAULT '',
         media_file_id TEXT DEFAULT '', media_name TEXT DEFAULT '',
         model_name TEXT DEFAULT '', tokens INTEGER DEFAULT 0,
+        tokens_in INTEGER DEFAULT 0, tokens_out INTEGER DEFAULT 0,
+        tokens_est INTEGER DEFAULT 0,
         created_at INTEGER)""",
     """CREATE TABLE IF NOT EXISTS chat_pending (
         user_id INTEGER PRIMARY KEY, kind TEXT, data TEXT, expires_at INTEGER)""",
@@ -1257,7 +1482,37 @@ SCHEMA = [
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
         conversation_id INTEGER, payload TEXT, status TEXT,
         created_at INTEGER, updated_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS chat_profile_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+        category TEXT, item TEXT, created_at INTEGER, updated_at INTEGER,
+        UNIQUE(user_id, category, item))""",
+    """CREATE TABLE IF NOT EXISTS chat_profile_state (
+        user_id INTEGER PRIMARY KEY, msgs_since INTEGER DEFAULT 0,
+        last_learned_at INTEGER DEFAULT 0, last_msg_id INTEGER DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS chat_usage (
+        user_id INTEGER, day TEXT, messages INTEGER DEFAULT 0,
+        tokens_in INTEGER DEFAULT 0, tokens_out INTEGER DEFAULT 0,
+        tokens_est INTEGER DEFAULT 0, PRIMARY KEY(user_id, day))""",
+    """CREATE TABLE IF NOT EXISTS chat_model_usage (
+        user_id INTEGER, day TEXT, model_name TEXT,
+        messages INTEGER DEFAULT 0, tokens INTEGER DEFAULT 0,
+        PRIMARY KEY(user_id, day, model_name))""",
 ]
+
+# Columns added after the first release; ensure_schema ALTERs them in.
+SCHEMA_ALTERS = {
+    "chat_users": {
+        "active_conversation_id": "INTEGER DEFAULT 0",
+        "daily_msg_cap": "INTEGER DEFAULT 0",
+        "daily_token_cap": "INTEGER DEFAULT 0",
+        "learning_enabled": "INTEGER DEFAULT 1",
+    },
+    "chat_messages": {
+        "tokens_in": "INTEGER DEFAULT 0",
+        "tokens_out": "INTEGER DEFAULT 0",
+        "tokens_est": "INTEGER DEFAULT 0",
+    },
+}
 
 
 USER_CACHE_TTL = 300        # s; invalidated earlier on local mutations
@@ -1296,6 +1551,8 @@ class Bot:
         self._write_queue = queue.Queue()
         self._cap_test_inflight = set()
         self._cap_test_lock = threading.Lock()
+        self._learning_inflight = set()
+        self._learning_lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="chatbot-bg")
         threading.Thread(target=self._writer_loop, daemon=True,
@@ -1390,11 +1647,13 @@ class Bot:
     def ensure_schema(self):
         for sql in SCHEMA:
             self.db.query(sql)
-        cols = {r.get("name") for r in
-                self.db.query("PRAGMA table_info(chat_users)")}
-        if "active_conversation_id" not in cols:
-            self.db.query("ALTER TABLE chat_users ADD COLUMN "
-                          "active_conversation_id INTEGER DEFAULT 0")
+        for table, columns in SCHEMA_ALTERS.items():
+            cols = {r.get("name") for r in
+                    self.db.query("PRAGMA table_info(%s)" % table)}
+            for column, decl in columns.items():
+                if column not in cols:
+                    self.db.query("ALTER TABLE %s ADD COLUMN %s %s"
+                                  % (table, column, decl))
         now = int(time.time())
         self.db.query(
             "INSERT OR IGNORE INTO chat_users (telegram_id, is_owner, enabled,"
@@ -1528,6 +1787,116 @@ class Bot:
 
     def is_owner(self, user):
         return bool(user and int(user.get("is_owner") or 0))
+
+    # ----- usage / daily caps (Tehran day) -----
+    def today_usage(self, user_id):
+        row = None
+        try:
+            row = self.db.one(
+                "SELECT * FROM chat_usage WHERE user_id=? AND day=?",
+                [int(user_id), tehran_day()])
+        except Exception as e:
+            print("chatbot today_usage failed: %s" % short_error(str(e)))
+        row = row or {}
+        return {"messages": int(row.get("messages") or 0),
+                "tokens_in": int(row.get("tokens_in") or 0),
+                "tokens_out": int(row.get("tokens_out") or 0),
+                "tokens_est": int(row.get("tokens_est") or 0)}
+
+    def record_usage(self, user_id, model_name, tokens_in, tokens_out, est,
+                     count_message=True):
+        """Atomic upserts into chat_usage + chat_model_usage (Tehran
+        today). tokens_est stores how many of the tokens are estimated.
+        Best-effort: a usage write must never break answer delivery."""
+        day = tehran_day()
+        tin, tout = int(tokens_in or 0), int(tokens_out or 0)
+        test = (tin + tout) if est else 0
+        msgs = 1 if count_message else 0
+        try:
+            self.db.query(
+                "INSERT INTO chat_usage (user_id, day, messages, tokens_in,"
+                " tokens_out, tokens_est) VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(user_id, day) DO UPDATE SET"
+                " messages=messages+excluded.messages,"
+                " tokens_in=tokens_in+excluded.tokens_in,"
+                " tokens_out=tokens_out+excluded.tokens_out,"
+                " tokens_est=tokens_est+excluded.tokens_est",
+                [int(user_id), day, msgs, tin, tout, test])
+            self.db.query(
+                "INSERT INTO chat_model_usage (user_id, day, model_name,"
+                " messages, tokens) VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(user_id, day, model_name) DO UPDATE SET"
+                " messages=messages+excluded.messages,"
+                " tokens=tokens+excluded.tokens",
+                [int(user_id), day, str(model_name or "مدل"), msgs,
+                 tin + tout])
+        except Exception as e:
+            print("chatbot record_usage failed: %s" % short_error(str(e)))
+
+    @staticmethod
+    def _cap_line(label, cap, used):
+        cap = int(cap or 0)
+        if cap <= 0:
+            return "%s: <b>نامحدود</b> (امروز: %s)" % (label, fa_digits(used))
+        return ("%s: <b>%s</b> (امروز: %s، باقی‌مانده: %s)"
+                % (label, fa_digits(cap), fa_digits(used),
+                   fa_digits(max(0, cap - used))))
+
+    def caps_lines(self, user, usage=None):
+        usage = usage if usage is not None else self.today_usage(
+            user["telegram_id"])
+        tokens_used = usage["tokens_in"] + usage["tokens_out"]
+        return "\n".join([
+            self._cap_line("✉️ سقف پیام روزانه",
+                           user.get("daily_msg_cap"), usage["messages"]),
+            self._cap_line("🔢 سقف توکن روزانه",
+                           user.get("daily_token_cap"), tokens_used),
+        ])
+
+    def check_caps(self, user, chat_id=None, request_id=None, payload=None):
+        """True when generation may proceed. When a daily cap is hit:
+        send the Persian block message and mark the request failed
+        (retryable after Tehran midnight); never calls a model."""
+        msg_cap = int(user.get("daily_msg_cap") or 0)
+        token_cap = int(user.get("daily_token_cap") or 0)
+        if msg_cap <= 0 and token_cap <= 0:
+            return True
+        usage = self.today_usage(user["telegram_id"])
+        tokens_used = usage["tokens_in"] + usage["tokens_out"]
+        blocked = []
+        if msg_cap > 0 and usage["messages"] >= msg_cap:
+            blocked.append("✉️ پیام: سقف %s، استفاده‌شده %s، باقی‌مانده ۰"
+                           % (fa_digits(msg_cap),
+                              fa_digits(usage["messages"])))
+        if token_cap > 0 and tokens_used >= token_cap:
+            blocked.append("🔢 توکن: سقف %s، استفاده‌شده %s، باقی‌مانده ۰"
+                           % (fa_digits(token_cap), fa_digits(tokens_used)))
+        if not blocked:
+            return True
+        if request_id is not None:
+            try:
+                self.update_request(request_id, payload, "failed")
+            except Exception:
+                pass
+        if chat_id is not None:
+            hours = seconds_until_tehran_midnight() / 3600.0
+            wait = ("کمتر از یک ساعت" if hours < 1 else
+                    "حدود %s ساعت" % fa_digits(int(round(hours))))
+            keyboard = None
+            if request_id is not None:
+                keyboard = [[{"text": "🔁 تلاش دوباره",
+                              "callback_data": cb_retry(request_id)}],
+                            self.back_row(cb_home())]
+            try:
+                self.tg.send(
+                    chat_id,
+                    "⛔ <b>سقف روزانه‌ات تمام شده است.</b>\n%s\n\n"
+                    "سقف‌ها نیمه‌شب تهران (حدود %s دیگر) صفر می‌شوند؛ "
+                    "بعد از آن با «تلاش دوباره» همین درخواست را بفرست."
+                    % ("\n".join(blocked), wait), keyboard)
+            except Exception:
+                pass
+        return False
 
     # ----- pending flows -----
     # Cache-first with ordered write-through: the reply never waits for D1,
@@ -1732,12 +2101,6 @@ class Bot:
         return [{"text": "⬅️ برگشت", "callback_data": callback},
                 {"text": "🏠 منوی اصلی", "callback_data": cb_home()}]
 
-    def show_phase3(self, chat_id, what, message_id=None):
-        self.show_screen(
-            chat_id,
-            "🚧 <b>%s</b>\n\nاین بخش در مرحله ۳ اضافه می‌شود." % esc(what),
-            [self.back_row(cb_home())], message_id)
-
     def show_conversations(self, chat_id, user, page, message_id=None):
         rows = self.db.query(
             "SELECT *, (SELECT COUNT(*) FROM chat_conversations"
@@ -1828,12 +2191,233 @@ class Bot:
         text = ("⚙️ <b>تنظیمات</b>\n\n"
                 "سرور فعال: <b>%s</b>\n"
                 "مهلت پاسخ ندادن مدل: <b>%s ثانیه</b>\n"
-                "رمزنگاری کلیدها: <b>%s</b>\n\n"
-                "تنظیمات بیشتر در مرحله ۳ اضافه می‌شود."
+                "رمزنگاری کلیدها: <b>%s</b>\n"
+                "🧠 یادگیری پروفایل من: <b>%s</b>\n\n"
+                "<b>سقف‌های روزانه من</b> (روز تهران)\n%s"
                 % ("Wispbyte (اصلی)" if mode == "primary" else "Worker (پشتیبان)",
                    fa_digits(PROGRESS_DEADLINE),
-                   "کلید جدا" if self.cfg.encryption_key else "توکن ربات"))
-        self.show_screen(chat_id, text, [self.back_row(cb_home())], message_id)
+                   "کلید جدا" if self.cfg.encryption_key else "توکن ربات",
+                   "روشن ✅" if learning_enabled(user) else "خاموش ⛔",
+                   self.caps_lines(user)))
+        keyboard = [
+            [{"text": "🧠 پروفایل من", "callback_data": cb_profile()},
+             {"text": "📊 آمار کلی", "callback_data": cb_stats()}],
+            self.back_row(cb_home()),
+        ]
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    # ----- stats -----
+    def _usage_sums(self, user_id=None):
+        """(today_dict, week_dict) from chat_usage; user_id None = all."""
+        today = tehran_day()
+        week_start = tehran_day(int(time.time()) - 6 * 86400)
+        where, params = "", []
+        if user_id is not None:
+            where, params = "user_id=? AND ", [int(user_id)]
+        def agg(day_clause, extra):
+            row = self.db.one(
+                "SELECT COALESCE(SUM(messages),0) AS messages,"
+                " COALESCE(SUM(tokens_in),0) AS tokens_in,"
+                " COALESCE(SUM(tokens_out),0) AS tokens_out,"
+                " COALESCE(SUM(tokens_est),0) AS tokens_est"
+                " FROM chat_usage WHERE %s%s" % (where, day_clause),
+                params + extra) or {}
+            return {k: int(row.get(k) or 0) for k in
+                    ("messages", "tokens_in", "tokens_out", "tokens_est")}
+        return agg("day=?", [today]), agg("day>=?", [week_start])
+
+    def _top_models(self, user_id=None, limit=5):
+        week_start = tehran_day(int(time.time()) - 6 * 86400)
+        where, params = "", [week_start]
+        if user_id is not None:
+            where, params = "user_id=? AND ", [int(user_id), week_start]
+        rows = self.db.query(
+            "SELECT model_name, SUM(messages) AS messages,"
+            " SUM(tokens) AS tokens FROM chat_model_usage"
+            " WHERE %sday>=? GROUP BY model_name"
+            " ORDER BY messages DESC, tokens DESC LIMIT ?" % where,
+            params + [int(limit)])
+        if rows:
+            return rows
+        # Pre-phase-3 history has no usage rows; fall back to messages.
+        where, params = "", []
+        if user_id is not None:
+            where, params = "user_id=? AND ", [int(user_id)]
+        return self.db.query(
+            "SELECT model_name, COUNT(*) AS messages,"
+            " COALESCE(SUM(tokens),0) AS tokens FROM chat_messages"
+            " WHERE %srole='assistant' AND model_name<>''"
+            " GROUP BY model_name ORDER BY messages DESC LIMIT ?" % where,
+            params + [int(limit)])
+
+    @staticmethod
+    def _top_models_text(rows):
+        if not rows:
+            return "—"
+        return "\n".join(
+            "• %s — %s پیام، %s توکن"
+            % (esc(r.get("model_name") or "مدل"),
+               fa_digits(r.get("messages") or 0),
+               fa_digits(r.get("tokens") or 0)) for r in rows)
+
+    def show_stats(self, chat_id, user, message_id=None, target_id=None):
+        """stats callback: owner=overall, authorized=own;
+        ustats:<uid> (owner-only) = that user."""
+        if target_id is not None:
+            target = self.get_user(target_id)
+            if not target:
+                self.show_users(chat_id, 0, message_id)
+                return
+            self._show_user_stats(chat_id, target, message_id,
+                                  back=cb_user(target_id))
+        elif self.is_owner(user):
+            self._show_overall_stats(chat_id, message_id)
+        else:
+            self._show_user_stats(chat_id, user, message_id, back=cb_home())
+
+    def _show_user_stats(self, chat_id, target, message_id=None, back=None):
+        uid = int(target["telegram_id"])
+        today, week = self._usage_sums(uid)
+        totals = self.db.one(
+            "SELECT SUM(CASE WHEN role='user' THEN 1 ELSE 0 END) AS user_msgs,"
+            " COALESCE(SUM(tokens),0) AS tokens,"
+            " MAX(created_at) AS last_msg FROM chat_messages WHERE user_id=?",
+            [uid]) or {}
+        last_activity = max(int(target.get("last_seen_at") or 0),
+                            int(totals.get("last_msg") or 0))
+        est_mark = " (بخشی تخمینی)" if today["tokens_est"] else ""
+        text = (
+            "📊 <b>آمار %s</b>%s\n\n"
+            "✉️ پیام‌های تولیدشده: امروز <b>%s</b> | ۷ روز اخیر <b>%s</b>\n"
+            "💬 کل پیام‌های کاربر در تاریخچه: <b>%s</b>\n"
+            "🔢 توکن امروز: ورودی <b>%s</b> + خروجی <b>%s</b> = <b>%s</b>%s\n"
+            "🔢 توکن ۷ روز اخیر: <b>%s</b>\n"
+            "🔢 کل توکن پاسخ‌ها در تاریخچه: <b>%s</b>\n\n"
+            "<b>سقف‌های روزانه</b> (روز تهران)\n%s\n\n"
+            "🤖 <b>مدل‌های پرکاربرد (۷ روز)</b>\n%s\n\n"
+            "🕐 آخرین فعالیت: %s"
+            % (fa_digits(uid),
+               " (مالک 👑)" if int(target.get("is_owner") or 0) else "",
+               fa_digits(today["messages"]), fa_digits(week["messages"]),
+               fa_digits(totals.get("user_msgs") or 0),
+               fa_digits(today["tokens_in"]), fa_digits(today["tokens_out"]),
+               fa_digits(today["tokens_in"] + today["tokens_out"]), est_mark,
+               fa_digits(week["tokens_in"] + week["tokens_out"]),
+               fa_digits(totals.get("tokens") or 0),
+               self.caps_lines(target, today),
+               self._top_models_text(self._top_models(uid)),
+               fa_datetime(last_activity) if last_activity else "—"))
+        keyboard = [self.back_row(back or cb_home())]
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def _show_overall_stats(self, chat_id, message_id=None):
+        today, week = self._usage_sums()
+        users = self.db.one(
+            "SELECT COUNT(*) AS total,"
+            " COALESCE(SUM(enabled),0) AS enabled FROM chat_users") or {}
+        convs = self.db.one(
+            "SELECT COUNT(*) AS c FROM chat_conversations") or {}
+        totals = self.db.one(
+            "SELECT SUM(CASE WHEN role='user' THEN 1 ELSE 0 END) AS user_msgs,"
+            " COALESCE(SUM(tokens),0) AS tokens FROM chat_messages") or {}
+        top_users = self.db.query(
+            "SELECT user_id, messages, tokens_in+tokens_out AS tokens"
+            " FROM chat_usage WHERE day=? ORDER BY messages DESC,"
+            " tokens DESC LIMIT 5", [tehran_day()])
+        top_users_text = "\n".join(
+            "• %s — %s پیام، %s توکن"
+            % (fa_digits(r.get("user_id") or 0),
+               fa_digits(r.get("messages") or 0),
+               fa_digits(r.get("tokens") or 0)) for r in top_users) or "—"
+        est_mark = " (بخشی تخمینی)" if today["tokens_est"] else ""
+        text = (
+            "📊 <b>آمار کلی</b>\n\n"
+            "👥 کاربرها: <b>%s</b> فعال از <b>%s</b>\n"
+            "💬 گفت‌وگوها: <b>%s</b>\n"
+            "✉️ پیام‌های تولیدشده: امروز <b>%s</b> | ۷ روز اخیر <b>%s</b>"
+            " | کل تاریخچه <b>%s</b>\n"
+            "🔢 توکن: امروز <b>%s</b>%s | ۷ روز اخیر <b>%s</b>"
+            " | کل تاریخچه <b>%s</b>\n\n"
+            "🤖 <b>مدل‌های پرکاربرد (۷ روز)</b>\n%s\n\n"
+            "👤 <b>کاربرهای پرکاربرد امروز</b>\n%s"
+            % (fa_digits(users.get("enabled") or 0),
+               fa_digits(users.get("total") or 0),
+               fa_digits(convs.get("c") or 0),
+               fa_digits(today["messages"]), fa_digits(week["messages"]),
+               fa_digits(totals.get("user_msgs") or 0),
+               fa_digits(today["tokens_in"] + today["tokens_out"]), est_mark,
+               fa_digits(week["tokens_in"] + week["tokens_out"]),
+               fa_digits(totals.get("tokens") or 0),
+               self._top_models_text(self._top_models()),
+               top_users_text))
+        self.show_screen(chat_id, text, [self.back_row(cb_home())],
+                         message_id)
+
+    # ----- profile -----
+    def profile_items(self, user_id):
+        return self.db.query(
+            "SELECT * FROM chat_profile_items WHERE user_id=?"
+            " ORDER BY category, id", [int(user_id)])
+
+    def show_profile(self, chat_id, user, message_id=None):
+        uid = int(user["telegram_id"])
+        items = self.profile_items(uid)
+        state = self.db.one(
+            "SELECT * FROM chat_profile_state WHERE user_id=?", [uid]) or {}
+        enabled = learning_enabled(user)
+        lines = ["🧠 <b>پروفایل من</b>",
+                 "یادگیری خودکار: <b>%s</b>"
+                 % ("روشن ✅" if enabled else "خاموش ⛔")]
+        if state.get("last_learned_at"):
+            lines.append("آخرین یادگیری: %s"
+                         % fa_datetime(state["last_learned_at"]))
+        if enabled:
+            lines.append("تا یادگیری بعدی: %s از %s پیام"
+                         % (fa_digits(min(int(state.get("msgs_since") or 0),
+                                           PROFILE_LEARN_EVERY)),
+                            fa_digits(PROFILE_LEARN_EVERY)))
+        lines.append("")
+        if items:
+            grouped = {}
+            for row in items:
+                cat = row.get("category")
+                if cat not in PROFILE_CATEGORIES:
+                    cat = "other"
+                grouped.setdefault(cat, []).append(row)
+            for cat, label in PROFILE_CATEGORIES.items():
+                if cat not in grouped:
+                    continue
+                lines.append("<b>%s</b>" % label)
+                for row in grouped[cat]:
+                    lines.append("• %s" % esc(row.get("item") or ""))
+                lines.append("")
+            lines.append("هر نکته را می‌توانی جدا حذف کنی؛ نکته‌های حساس "
+                         "(سلامت، مذهب، سیاست، نشانی دقیق، رمزها و امور "
+                         "مالی) هرگز یاد گرفته نمی‌شوند.")
+        else:
+            lines.append(
+                "هنوز چیزی یاد نگرفته‌ام. هر %s پیام متنی، از پیام‌هایت "
+                "ترجیح‌های ماندگار را یاد می‌گیرم (زبان و لحن، سطح جزئیات، "
+                "موضوع‌های همیشگی و قالب پاسخ) تا جواب‌ها را با سلیقه‌ات "
+                "تنظیم کنم. نکته‌های حساس هرگز ذخیره نمی‌شوند و هر وقت "
+                "بخواهی می‌توانی یادگیری را خاموش یا همه را پاک کنی."
+                % fa_digits(PROFILE_LEARN_EVERY))
+        keyboard = []
+        for row in items:
+            short = str(row.get("item") or "")[:30]
+            keyboard.append([{
+                "text": "🗑️ حذف: %s" % short,
+                "callback_data": cb_profile_del(row["id"])}])
+        keyboard.append([
+            {"text": "⏸️ خاموش کردن یادگیری" if enabled
+             else "▶️ روشن کردن یادگیری",
+             "callback_data": cb_profile_learn(0 if enabled else 1)},
+            {"text": "🧠 یادگیری الان", "callback_data": cb_profile_now()}])
+        if items:
+            keyboard.append([{"text": "🗑️ پاک کردن همه نکته‌ها",
+                              "callback_data": cb_profile_clear()}])
+        keyboard.append(self.back_row(cb_home()))
+        self.show_screen(chat_id, "\n".join(lines), keyboard, message_id)
 
 
     # ----- owner: models -----
@@ -2054,12 +2638,16 @@ class Bot:
             self.show_users(chat_id, 0, message_id)
             return
         text = ("👤 <b>%s</b>%s\nوضعیت: %s\nحالت مدل: %s\n"
-                "اجازه انتخاب دستی مدل: %s"
+                "اجازه انتخاب دستی مدل: %s\n"
+                "🧠 یادگیری پروفایل: %s\n\n"
+                "<b>سقف‌های روزانه</b> (روز تهران)\n%s"
                 % (fa_digits(u["telegram_id"]),
                    " (مالک 👑)" if int(u.get("is_owner") or 0) else "",
                    "فعال ✅" if int(u.get("enabled") or 0) else "غیرفعال ⛔",
                    "دستی" if u.get("mode") == "manual" else "اتوماتیک",
-                   "دارد ✅" if int(u.get("allow_manual") or 0) else "ندارد ❌"))
+                   "دارد ✅" if int(u.get("allow_manual") or 0) else "ندارد ❌",
+                   "روشن ✅" if learning_enabled(u) else "خاموش ⛔",
+                   self.caps_lines(u)))
         keyboard = []
         if not int(u.get("is_owner") or 0):
             keyboard.append([
@@ -2072,6 +2660,15 @@ class Bot:
                  "callback_data": cb_user_allow_manual(
                      telegram_id,
                      0 if int(u.get("allow_manual") or 0) else 1)}])
+        keyboard.append([
+            {"text": "📊 آمار کاربر",
+             "callback_data": cb_user_stats(telegram_id)}])
+        keyboard.append([
+            {"text": "✉️ سقف پیام روزانه",
+             "callback_data": cb_user_cap_msg(telegram_id)},
+            {"text": "🔢 سقف توکن روزانه",
+             "callback_data": cb_user_cap_token(telegram_id)}])
+        if not int(u.get("is_owner") or 0):
             keyboard.append([{"text": "🗑️ حذف کاربر",
                               "callback_data": cb_user_del(telegram_id)}])
         keyboard.append(self.back_row(cb_users(0)))
@@ -2132,14 +2729,43 @@ class Bot:
                     print("chatbot job error: %s" % short_error(str(e)))
         threading.Thread(target=target, daemon=True).start()
 
-    def build_context(self, conv, exclude_msg_id=None):
+    def _profile_system_message(self, user):
+        """Compact learned-profile system message for this user only,
+        or None when learning is off / nothing learned yet."""
+        if not user or not learning_enabled(user):
+            return None
+        try:
+            items = self.profile_items(user["telegram_id"])
+        except Exception as e:
+            print("chatbot profile read failed: %s" % short_error(str(e)))
+            return None
+        if not items:
+            return None
+        header = ("پروفایل یادگرفته‌شده کاربر (برای تنظیم لحن و سطح پاسخ؛ "
+                  "بی‌دلیل به آن اشاره نکن):")
+        lines, size = [header], len(header)
+        for row in items:
+            label = PROFILE_CATEGORIES.get(row.get("category"), "سایر")
+            line = "- %s: %s" % (label, str(row.get("item") or "")[:120])
+            if size + len(line) + 1 > 1200:
+                break
+            lines.append(line)
+            size += len(line) + 1
+        if len(lines) == 1:
+            return None
+        return {"role": "system", "content": "\n".join(lines)}
+
+    def build_context(self, conv, user=None, exclude_ids=None):
         rows = self.db.query(
             "SELECT * FROM chat_messages WHERE conversation_id=? AND id>?"
             " ORDER BY id DESC LIMIT 60",
             [int(conv["id"]), int(conv.get("summary_upto_id") or 0)])
         rows = list(reversed(rows))
-        if exclude_msg_id:
-            rows = [r for r in rows if int(r["id"]) != int(exclude_msg_id)]
+        if exclude_ids:
+            if isinstance(exclude_ids, (int, str)):
+                exclude_ids = [exclude_ids]
+            excluded = {int(x) for x in exclude_ids if x}
+            rows = [r for r in rows if int(r["id"]) not in excluded]
         rows = rows[-30:]
         total, kept = 0, []
         for row in reversed(rows):
@@ -2148,6 +2774,9 @@ class Bot:
                 break
             kept.append(row)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        profile_msg = self._profile_system_message(user)
+        if profile_msg:
+            messages.append(profile_msg)
         if conv.get("summary"):
             messages.append({"role": "system",
                              "content": "خلاصه گفت‌وگوی قبلی:\n" + conv["summary"]})
@@ -2192,7 +2821,7 @@ class Bot:
         for model in candidates[:2]:
             try:
                 client = self.provider_client(model)
-                content, _, ok = client.chat_nonstream(
+                content, _, ok, _usage = client.chat_nonstream(
                     {"model": model["model_id"],
                      "messages": [{"role": "user", "content": prompt}],
                      "max_tokens": 800}, timeout=90)
@@ -2243,7 +2872,8 @@ class Bot:
                          % (mime or "application/octet-stream", b64)}}, ""
 
     def attempt_model(self, model, messages):
-        """One model, with variant retries. Returns (content, tokens)."""
+        """One model, with variant retries.
+        Returns (content, tokens, tokens_in, tokens_out, estimated)."""
         client = self.provider_client(model)
         base = {"model": model["model_id"], "messages": messages}
         use_search = bool(int(model.get("cap_search") or 0))
@@ -2257,11 +2887,15 @@ class Bot:
                 if stream:
                     if use_stream_options:
                         payload["stream_options"] = {"include_usage": True}
-                    return client.chat_stream(payload)
-                content, tokens, ok = client.chat_nonstream(payload)
-                if not ok or not content.strip():
-                    raise ModelError("empty response")
-                return content, tokens
+                    content, _tokens, usage = client.chat_stream(payload)
+                else:
+                    content, _tokens, ok, usage = \
+                        client.chat_nonstream(payload)
+                    if not ok or not content.strip():
+                        raise ModelError("empty response")
+                total, tin, tout, est = usage_split(
+                    usage, messages_chars(messages), content)
+                return content, total, tin, tout, est
             except ModelError as e:
                 msg = str(e).lower()
                 if use_search and e.status in (400, 422) and \
@@ -2318,22 +2952,209 @@ class Bot:
         except Exception:
             pass
 
+    # ----- profile learning -----
+    def _try_acquire_learning(self, user_id):
+        lock = getattr(self, "_learning_lock", None)
+        if lock is None:
+            lock = self._learning_lock = threading.Lock()
+            self._learning_inflight = set()
+        with lock:
+            if int(user_id) in self._learning_inflight:
+                return False
+            self._learning_inflight.add(int(user_id))
+            return True
+
+    def _release_learning(self, user_id):
+        lock = getattr(self, "_learning_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._learning_inflight.discard(int(user_id))
+
+    def maybe_trigger_learning(self, user, preferred_model=None):
+        """Count one answered user text message; every 8th submits a
+        background learning run (never blocks answer delivery)."""
+        if not learning_enabled(user):
+            return
+        uid = int(user["telegram_id"])
+        try:
+            row = self.db.one(
+                "INSERT INTO chat_profile_state (user_id, msgs_since)"
+                " VALUES (?, 1) ON CONFLICT(user_id) DO UPDATE SET"
+                " msgs_since=msgs_since+1 RETURNING msgs_since", [uid])
+        except Exception as e:
+            print("chatbot learning counter failed: %s"
+                  % short_error(str(e)))
+            return
+        if row and learning_due(row.get("msgs_since")):
+            self._bg_pool.submit(self.learn_profile, dict(user),
+                                 preferred_model)
+
+    def _learning_failed(self, uid, manual=False, chat_id=None):
+        try:
+            self.db.query(
+                "INSERT INTO chat_profile_state (user_id, msgs_since)"
+                " VALUES (?, 4) ON CONFLICT(user_id) DO UPDATE SET"
+                " msgs_since=4", [int(uid)])
+        except Exception:
+            pass
+        if manual and chat_id is not None:
+            try:
+                self.tg.send(
+                    chat_id,
+                    "⚠️ یادگیری پروفایل این بار انجام نشد؛ نکته‌های قبلی "
+                    "سر جایشان ماندند و بعداً دوباره تلاش می‌کنم.",
+                    [[{"text": "🧠 پروفایل من",
+                       "callback_data": cb_profile()}]])
+            except Exception:
+                pass
+        return False
+
+    def learn_profile(self, user, preferred_model=None, manual=False,
+                      chat_id=None):
+        """One learning run: latest user text messages -> durable profile
+        items (replacing the old set). Failures keep the old items and
+        retry sooner (msgs_since=4); no user-facing error unless manual."""
+        uid = int(user["telegram_id"])
+        if not manual and not learning_enabled(user):
+            return False
+        if not self._try_acquire_learning(uid):
+            if manual and chat_id is not None:
+                try:
+                    self.tg.send(chat_id,
+                                 "🧠 یادگیری پروفایل در حال انجام است…")
+                except Exception:
+                    pass
+            return False
+        try:
+            state = self.db.one(
+                "SELECT * FROM chat_profile_state WHERE user_id=?",
+                [uid]) or {}
+            last_msg_id = int(state.get("last_msg_id") or 0)
+            rows = self.db.query(
+                "SELECT * FROM chat_messages WHERE user_id=? AND role='user'"
+                " AND (media_kind='' OR media_kind IS NULL) AND id>?"
+                " ORDER BY id DESC LIMIT 16", [uid, last_msg_id])
+            if not rows and manual:
+                rows = self.db.query(
+                    "SELECT * FROM chat_messages WHERE user_id=?"
+                    " AND role='user'"
+                    " AND (media_kind='' OR media_kind IS NULL)"
+                    " ORDER BY id DESC LIMIT 16", [uid])
+            if not rows:
+                if manual:
+                    if chat_id is not None:
+                        try:
+                            self.tg.send(
+                                chat_id,
+                                "🧠 پیام متنی تازه‌ای برای یادگیری نیست؛ "
+                                "چند پیام بفرست و دوباره تلاش کن.")
+                        except Exception:
+                            pass
+                    return False
+                # Nothing new to learn from; do not retrigger every time.
+                self.db.query(
+                    "INSERT INTO chat_profile_state (user_id, msgs_since)"
+                    " VALUES (?, 0) ON CONFLICT(user_id) DO UPDATE SET"
+                    " msgs_since=0", [uid])
+                return False
+            rows = list(reversed(rows))
+            existing = self.profile_items(uid)
+            model = preferred_model
+            if not model:
+                candidates, _ = candidate_order(
+                    self.all_models(), user, capability="cap_text")
+                model = candidates[0] if candidates else None
+            if not model:
+                return self._learning_failed(uid, manual, chat_id)
+            existing_text = "\n".join(
+                "- [%s] %s" % (row.get("category"), row.get("item"))
+                for row in existing) or "(خالی)"
+            transcript = "\n".join(
+                "کاربر: %s" % str(row.get("content") or "")[:1000]
+                for row in rows)
+            categories = ", ".join(PROFILE_CATEGORIES)
+            prompt = (
+                "از پیام‌های زیر فقط ترجیح‌های ماندگار کاربر را استخراج کن "
+                "و با نکته‌های قبلی ادغام کن (نکته معتبر قبلی را نگه دار، "
+                "نکته نقض‌شده را حذف یا اصلاح کن).\n"
+                "فقط و فقط یک آرایه JSON برگردان، بدون هیچ متن اضافه: "
+                '[{"category":"...","item":"..."}]\n'
+                "دسته‌ها فقط این‌ها باشند: %s\n"
+                "حداکثر %s نکته؛ هر نکته فارسی و حداکثر %s نویسه.\n"
+                "فقط این‌ها: زبان و لحن، سطح جزئیات، موضوع‌ها و پروژه‌های "
+                "همیشگی، سطح دانش، نحوه خطاب، قالب پاسخ.\n"
+                "هرگز نکته حساس ذخیره نکن: سلامت، مذهب، سیاست، نشانی یا "
+                "موقعیت دقیق، رمز و کلید، امور مالی، مدارک هویتی. "
+                "واقعیت‌های یک‌باره و موقت را هم ذخیره نکن.\n\n"
+                "نکته‌های قبلی:\n%s\n\nپیام‌های تازه کاربر:\n%s"
+                % (categories, PROFILE_MAX_ITEMS, PROFILE_ITEM_MAX_CHARS,
+                   existing_text, transcript))
+            messages = [{"role": "user", "content": prompt}]
+            client = self.provider_client(model)
+            content, _tokens, ok, usage = client.chat_nonstream(
+                {"model": model["model_id"], "messages": messages,
+                 "max_tokens": 600}, timeout=90)
+            _total, tin, tout, est = usage_split(
+                usage, messages_chars(messages), content)
+            self.record_usage(uid, model_display(model), tin, tout, est,
+                              count_message=False)
+            if not ok or not (content or "").strip():
+                return self._learning_failed(uid, manual, chat_id)
+            items = parse_profile_items(content)
+            if items is None or (not items and existing):
+                # Unparseable, or an empty set that would wipe a real
+                # profile: keep the old items and retry sooner.
+                return self._learning_failed(uid, manual, chat_id)
+            now = int(time.time())
+            self.db.query("DELETE FROM chat_profile_items WHERE user_id=?",
+                          [uid])
+            for entry in items:
+                self.db.query(
+                    "INSERT OR IGNORE INTO chat_profile_items"
+                    " (user_id, category, item, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    [uid, entry["category"], entry["item"], now, now])
+            self.db.query(
+                "INSERT INTO chat_profile_state"
+                " (user_id, msgs_since, last_learned_at, last_msg_id)"
+                " VALUES (?, 0, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
+                " msgs_since=0, last_learned_at=excluded.last_learned_at,"
+                " last_msg_id=excluded.last_msg_id",
+                [uid, now, max(int(r["id"]) for r in rows)])
+            if manual and chat_id is not None:
+                try:
+                    self.tg.send(
+                        chat_id,
+                        "🧠 یادگیری انجام شد؛ %s نکته در پروفایلت هست."
+                        % fa_digits(len(items)),
+                        [[{"text": "🧠 پروفایل من",
+                           "callback_data": cb_profile()}]])
+                except Exception:
+                    pass
+            return True
+        except Exception as e:
+            print("chatbot learn_profile failed: %s" % short_error(str(e)))
+            return self._learning_failed(uid, manual, chat_id)
+        finally:
+            self._release_learning(uid)
+
     def run_chat(self, user, chat_id, payload, request_id=None):
         with self.user_lock(user["telegram_id"]):
             self._run_chat_locked(user, chat_id, payload, request_id)
 
-    def deliver_answer(self, chat_id, answer):
+    def deliver_answer(self, chat_id, answer, request_id=None):
         """Send a generated answer. Rich first (length checked on the
         escaped rich HTML), classic chunks escaped before chunking.
         Raises only if classic delivery also fails."""
         content = answer.get("content") or ""
-        footer = "\n\n🤖 %s | ⏱ %s ثانیه | 🔢 %s توکن" % (
+        est_mark = " (تخمینی)" if (answer.get("est")
+                                   or answer.get("tokens_est")) else ""
+        footer = "\n\n🤖 %s | ⏱ %s ثانیه | 🔢 %s توکن%s" % (
             answer.get("model_name") or "مدل",
             fa_digits(max(1, int(answer.get("latency_ms") or 0) // 1000)),
-            fa_digits(answer.get("tokens") or 0))
-        keyboard = [[{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
-                     {"text": "💬 گفت‌وگوها", "callback_data": cb_convs(0)},
-                     {"text": "🏠 منو", "callback_data": cb_home()}]]
+            fa_digits(answer.get("tokens") or 0), est_mark)
+        keyboard = answer_keyboard(content, request_id)
         rich = markdown_to_rich(content) + \
             "<footer>%s</footer>" % esc(footer.strip())
         if len(rich) <= RICH_MAX_LEN:
@@ -2352,7 +3173,7 @@ class Bot:
         Delivery failure -> failed + retry that redelivers, never
         regenerates."""
         try:
-            self.deliver_answer(chat_id, payload["answer"])
+            self.deliver_answer(chat_id, payload["answer"], request_id)
         except Exception as e:
             print("chatbot answer delivery failed: %s" % short_error(str(e)))
             try:
@@ -2385,23 +3206,28 @@ class Bot:
             conv = self.active_conversation(user)
         payload["conversation_id"] = int(conv["id"])
         # A stored answer means generation already happened; a retry only
-        # redelivers it.
+        # redelivers it (no caps check, no regeneration).
         if payload.get("answer") and request_id is not None:
             self._finish_delivery(user, chat_id, payload, request_id)
             return
+        action = payload.get("action")  # None | "regen" | "continue"
+        if request_id is None:
+            request_id = self.save_request(user, conv["id"], payload,
+                                           status="processing")
+        # Daily caps gate every generation (chat/retry/regen/continue/
+        # other-model), before summarization or any model call.
+        if not self.check_caps(user, chat_id, request_id, payload):
+            return
         media_kind = payload.get("media_kind") or ""
-        capability = media_capability(media_kind, payload.get("file_name"),
-                                      payload.get("mime")) or "cap_text"
+        capability = "cap_text" if action == "continue" else (
+            media_capability(media_kind, payload.get("file_name"),
+                             payload.get("mime")) or "cap_text")
         models = self.all_models()
         candidates, earliest = candidate_order(
             models, user, capability=capability,
             forced_id=payload.get("forced_model_id"))
         if not candidates:
-            if request_id is None:
-                request_id = self.save_request(user, conv["id"], payload,
-                                               status="failed")
-            else:
-                self.update_request(request_id, payload, "failed")
+            self.update_request(request_id, payload, "failed")
             if earliest:
                 wait_min = max(1, (earliest - int(time.time()) + 59) // 60)
                 text = ("⏸️ همه مدل‌ها در استراحت‌اند؛ حدود %s دقیقه دیگر "
@@ -2418,11 +3244,12 @@ class Bot:
                           self.back_row(cb_home())])
             return
 
-        # Save the user message once (retries reuse it).
+        # Save the user message once (retries/regen reuse it; a continue
+        # instruction is never saved as a user message).
         text_prompt = (payload.get("text") or "").strip() or \
             MEDIA_DEFAULT_PROMPT.get(media_kind, "")
         saved_id = payload.get("saved_user_msg_id")
-        if not saved_id:
+        if not saved_id and action != "continue":
             now = int(time.time())
             saved_id = int(self.db.one(
                 "INSERT INTO chat_messages (conversation_id, user_id, role,"
@@ -2441,15 +3268,21 @@ class Bot:
             self.db.query("UPDATE chat_conversations SET title=?, updated_at=?"
                           " WHERE id=?", [title, now, int(conv["id"])])
             conv["title"] = title
-        if request_id is None:
-            request_id = self.save_request(user, conv["id"], payload,
-                                           status="processing")
-        else:
-            self.update_request(request_id, payload, "processing")
+        self.update_request(request_id, payload, "processing")
 
-        conv = self.maybe_summarize(conv, candidates)
-        messages = self.build_context(conv, exclude_msg_id=saved_id)
-        if media_kind:
+        if action not in ("regen", "continue"):
+            conv = self.maybe_summarize(conv, candidates)
+        exclude_ids = [saved_id] if saved_id else []
+        if action == "regen" and payload.get("answer_msg_id"):
+            # Regenerate from the original prompt, old answer hidden.
+            exclude_ids.append(payload["answer_msg_id"])
+        messages = self.build_context(conv, user=user,
+                                      exclude_ids=exclude_ids)
+        if action == "continue":
+            # Previous answer stays in context; only the continuation
+            # instruction is appended (not saved as a user message).
+            messages.append({"role": "user", "content": CONTINUE_PROMPT})
+        elif media_kind:
             try:
                 part, extra = self.media_content_part(payload)
             except Exception as e:
@@ -2475,10 +3308,12 @@ class Bot:
                 status.set_model(model)
                 started = time.time()
                 try:
-                    content, tokens = self.attempt_model(model, messages)
+                    content, tokens, tin, tout, est = \
+                        self.attempt_model(model, messages)
                     latency_ms = int((time.time() - started) * 1000)
                     self.mark_model_success(model, latency_ms)
-                    answer = (model, content, tokens, latency_ms)
+                    answer = (model, content, tokens, tin, tout, est,
+                              latency_ms)
                     break
                 except Exception as e:
                     # Generic errors (decrypt/config/...) get the same
@@ -2512,19 +3347,52 @@ class Bot:
             self.notify_owner_failure(user, failures)
             return
 
-        model, content, tokens, latency_ms = answer
+        model, content, tokens, tin, tout, est, latency_ms = answer
+        tokens = int(tokens or 0)
+        # For continue, payload answer holds only the continuation (copy
+        # button copies that); the stored row gets the full appended text.
         payload["answer"] = {"content": content,
                              "model_name": model_display(model),
-                             "tokens": int(tokens or 0),
+                             "tokens": tokens,
+                             "tokens_in": int(tin or 0),
+                             "tokens_out": int(tout or 0),
+                             "tokens_est": tokens if est else 0,
+                             "est": bool(est),
                              "latency_ms": int(latency_ms)}
         now = int(time.time())
         try:
-            self.db.query(
-                "INSERT INTO chat_messages (conversation_id, user_id, role,"
-                " content, model_name, tokens, created_at)"
-                " VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
-                [int(conv["id"]), int(user["telegram_id"]), content,
-                 model_display(model), int(tokens or 0), now])
+            answer_msg_id = payload.get("answer_msg_id")
+            updated = None
+            if action == "regen" and answer_msg_id:
+                updated = self.db.one(
+                    "UPDATE chat_messages SET content=?, model_name=?,"
+                    " tokens=?, tokens_in=?, tokens_out=?, tokens_est=?"
+                    " WHERE id=? AND user_id=? RETURNING id",
+                    [content, model_display(model), tokens, int(tin or 0),
+                     int(tout or 0), tokens if est else 0,
+                     int(answer_msg_id), int(user["telegram_id"])])
+            elif action == "continue" and answer_msg_id:
+                updated = self.db.one(
+                    "UPDATE chat_messages"
+                    " SET content=content || char(10) || ?, model_name=?,"
+                    " tokens=tokens+?, tokens_in=tokens_in+?,"
+                    " tokens_out=tokens_out+?, tokens_est=tokens_est+?"
+                    " WHERE id=? AND user_id=? RETURNING id",
+                    [content, model_display(model), tokens, int(tin or 0),
+                     int(tout or 0), tokens if est else 0,
+                     int(answer_msg_id), int(user["telegram_id"])])
+            if not updated:
+                row = self.db.one(
+                    "INSERT INTO chat_messages (conversation_id, user_id,"
+                    " role, content, model_name, tokens, tokens_in,"
+                    " tokens_out, tokens_est, created_at)"
+                    " VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)"
+                    " RETURNING id",
+                    [int(conv["id"]), int(user["telegram_id"]), content,
+                     model_display(model), tokens, int(tin or 0),
+                     int(tout or 0), tokens if est else 0, now])
+                if row:
+                    payload["answer_msg_id"] = int(row["id"])
             self.db.query(
                 "UPDATE chat_conversations SET updated_at=? WHERE id=?",
                 [now, int(conv["id"])])
@@ -2532,16 +3400,24 @@ class Bot:
             self.update_request(request_id, payload, "processing")
         except Exception as e:
             print("chatbot answer persist failed: %s" % short_error(str(e)))
+        # Successful generation counts 1 message + its tokens, even if
+        # delivery then fails (redelivery does not recount).
+        self.record_usage(user["telegram_id"], model_display(model),
+                          tin, tout, est, count_message=True)
         self._finish_delivery(user, chat_id, payload, request_id)
+        if action not in ("regen", "continue") and not media_kind:
+            self.maybe_trigger_learning(user, preferred_model=model)
 
     def run_image_gen(self, user, chat_id, prompt, request_id=None):
         with self.user_lock(user["telegram_id"]):
             payload = {"kind": "image_gen", "prompt": prompt}
-            candidates, earliest = candidate_order(
-                self.all_models(), user, capability="cap_image_gen")
             if request_id is None:
                 request_id = self.save_request(user, 0, payload,
                                                status="processing")
+            if not self.check_caps(user, chat_id, request_id, payload):
+                return
+            candidates, earliest = candidate_order(
+                self.all_models(), user, capability="cap_image_gen")
             if not candidates:
                 self.update_request(request_id, payload, "failed")
                 text = ("⏸️ مدل‌های ساخت عکس در استراحت‌اند؛ کمی بعد تلاش کن."
@@ -2580,7 +3456,11 @@ class Bot:
                                 pass
                         continue
                     # Generation succeeded: delivery failure must not
-                    # regenerate on the next model.
+                    # regenerate on the next model. Counts 1 message,
+                    # 0 tokens toward the daily caps.
+                    self.record_usage(user["telegram_id"],
+                                      model_display(model), 0, 0, False,
+                                      count_message=True)
                     self.mark_model_success(
                         model, int((time.time() - started) * 1000))
                     status.delete()
@@ -2680,18 +3560,18 @@ class Bot:
             try:
                 if stream:
                     try:
-                        content, _ = client.chat_stream(
+                        content, _, _usage = client.chat_stream(
                             payload, progress_deadline=CAP_TEST_PROGRESS,
                             overall_cap=CAP_TEST_OVERALL)
                     except ModelError as e:
                         if e.status in (400, 404, 422) and not e.got_tokens:
                             # Stream rejected: retry same probe non-streaming.
-                            content, _, _ = client.chat_nonstream(
+                            content, _, _, _usage = client.chat_nonstream(
                                 payload, timeout=CAP_TEST_OVERALL)
                         else:
                             raise
                 else:
-                    content, _, _ = client.chat_nonstream(
+                    content, _, _, _usage = client.chat_nonstream(
                         payload, timeout=CAP_TEST_PROGRESS)
                 if content and content.strip():
                     record(cap_key, "yes")
@@ -2892,7 +3772,8 @@ class Bot:
         uid = user["telegram_id"]
         owner_only = kind.startswith(("add_provider", "add_model_manual",
                                       "add_user", "edit_provider",
-                                      "edit_model_name", "provider_models"))
+                                      "edit_model_name", "provider_models",
+                                      "set_msg_cap", "set_token_cap"))
         if owner_only and not self.is_owner(user):
             self.clear_pending(uid)
             return True
@@ -2971,6 +3852,36 @@ class Bot:
             self.invalidate_user(int(text))
             self.tg.send(chat_id, "✅ کاربر %s اضافه شد." % fa_digits(text))
             self.show_user(chat_id, int(text))
+            return True
+        if kind.startswith(("set_msg_cap:", "set_token_cap:")):
+            is_msg = kind.startswith("set_msg_cap:")
+            target_id = int(kind.split(":", 1)[1])
+            value = parse_cap_value(text)
+            if value is None:
+                self.tg.send(
+                    chat_id,
+                    "❌ فقط یک عدد صحیح نامنفی بفرست (۰ یعنی نامحدود). "
+                    "دوباره بفرست:")
+                return True  # keep pending, re-ask
+            self.clear_pending(uid)
+            if not self.get_user(target_id):
+                self.tg.send(chat_id, "❌ این کاربر دیگر وجود ندارد.")
+                self.show_users(chat_id, 0)
+                return True
+            column = "daily_msg_cap" if is_msg else "daily_token_cap"
+            self.db.query(
+                "UPDATE chat_users SET %s=? WHERE telegram_id=?" % column,
+                [value, target_id])
+            self.invalidate_user(target_id)
+            if target_id == int(uid):
+                user[column] = value
+            self.tg.send(
+                chat_id,
+                "✅ %s کاربر %s شد: <b>%s</b>"
+                % ("سقف پیام روزانه" if is_msg else "سقف توکن روزانه",
+                   fa_digits(target_id),
+                   "نامحدود" if value == 0 else fa_digits(value)))
+            self.show_user(chat_id, target_id)
             return True
         if kind.startswith("rename_conv:"):
             conv_id = int(kind.split(":", 1)[1])
@@ -3079,7 +3990,8 @@ class Bot:
         flow_start = (
             parts[:2] in (["conv", "r"], ["model", "ren"], ["prov", "base"],
                           ["prov", "key"], ["prov", "manual"],
-                          ["prov", "models"])
+                          ["prov", "models"], ["user", "capm"],
+                          ["user", "capt"])
             or data in (cb_image_gen(), cb_provider_add(), cb_user_add()))
         if parts[0] != "pm" and not flow_start:
             self.clear_pending(uid)
@@ -3111,9 +4023,44 @@ class Bot:
                 self._set_active_conversation(user, 0)
             self.show_conversations(chat_id, user, 0, message_id)
         elif data == cb_stats():
-            self.show_phase3(chat_id, "آمار", message_id)
+            self.show_stats(chat_id, user, message_id)
         elif data == cb_profile():
-            self.show_phase3(chat_id, "پروفایل من", message_id)
+            self.show_profile(chat_id, user, message_id)
+        elif parts[:2] == ["pf", "del"]:
+            self.db.query(
+                "DELETE FROM chat_profile_items WHERE id=? AND user_id=?",
+                [num(2), uid])
+            self.show_profile(chat_id, user, message_id)
+        elif parts[:2] == ["pf", "learn"]:
+            state = desired(2)
+            if state is not None:
+                self.db.query(
+                    "UPDATE chat_users SET learning_enabled=?"
+                    " WHERE telegram_id=?", [state, uid])
+                user["learning_enabled"] = state
+            self.show_profile(chat_id, user, message_id)
+        elif data == cb_profile_now():
+            self.profile_learn_now(user, chat_id)
+        elif data == cb_profile_clear():
+            self.confirm_screen(
+                chat_id,
+                "🗑️ همه نکته‌های پروفایلت پاک شود؟ این کار برگشت ندارد.",
+                cb_profile_clear_yes(), cb_profile(), message_id)
+        elif data == cb_profile_clear_yes():
+            self.db.query("DELETE FROM chat_profile_items WHERE user_id=?",
+                          [uid])
+            self.show_profile(chat_id, user, message_id)
+        elif parts[:2] == ["ans", "regen"]:
+            self.answer_action(user, chat_id, num(2), "regen")
+        elif parts[:2] == ["ans", "cont"]:
+            self.answer_action(user, chat_id, num(2), "continue")
+        elif parts[:2] == ["ans", "copy"]:
+            self.answer_copy(user, chat_id, num(2))
+        elif parts[:2] == ["ans", "models"]:
+            self.show_answer_models(user, chat_id, num(2), message_id)
+        elif parts[:2] == ["ans", "model"]:
+            self.answer_action(user, chat_id, num(2), "regen",
+                               forced_model_id=num(3))
         elif data == cb_settings():
             if owner:
                 self.show_settings(chat_id, user, message_id)
@@ -3317,15 +4264,49 @@ class Bot:
                               " WHERE telegram_id=?", [state, num(2)])
             self.invalidate_user(num(2))
             self.show_user(chat_id, num(2), message_id)
+        elif parts[0] == "ustats":
+            self.show_stats(chat_id, user, message_id, target_id=num(1))
+        elif parts[:2] in (["user", "capm"], ["user", "capt"]):
+            is_msg = parts[1] == "capm"
+            target = self.get_user(num(2))
+            if not target:
+                self.show_users(chat_id, 0, message_id)
+            else:
+                current = int(target.get(
+                    "daily_msg_cap" if is_msg else "daily_token_cap") or 0)
+                self.ask_text(
+                    chat_id, user,
+                    "%s:%d" % ("set_msg_cap" if is_msg else "set_token_cap",
+                               num(2)),
+                    "%s سقف %s روزانه کاربر %s را بفرست.\n"
+                    "مقدار فعلی: <b>%s</b> — عدد ۰ یعنی <b>نامحدود</b>."
+                    % ("✉️" if is_msg else "🔢",
+                       "پیام" if is_msg else "توکن", fa_digits(num(2)),
+                       "نامحدود" if current == 0 else fa_digits(current)))
         elif parts[:2] == ["user", "d"]:
-            self.confirm_screen(chat_id, "🗑️ این کاربر حذف شود؟",
-                                cb_user_del_yes(num(2)), cb_user(num(2)),
-                                message_id)
-        elif parts[:2] == ["user", "dy"]:
-            self.db.query("DELETE FROM chat_users WHERE telegram_id=?"
-                          " AND is_owner=0", [num(2)])
-            self.invalidate_user(num(2))
-            self.show_users(chat_id, 0, message_id)
+            target = self.get_user(num(2))
+            if not target or int(target.get("is_owner") or 0):
+                self.show_user(chat_id, num(2), message_id)
+            else:
+                keyboard = [
+                    [{"text": "🗑️ حذف کاربر و گفت‌وگوها",
+                      "callback_data": cb_user_del_yes(num(2))}],
+                    [{"text": "حذف فقط کاربر",
+                      "callback_data": cb_user_del_keep(num(2))}],
+                    [{"text": "✖️ نه", "callback_data": cb_user(num(2))}],
+                ]
+                self.show_screen(
+                    chat_id,
+                    "🗑️ کاربر %s چطور حذف شود؟\n\n"
+                    "«حذف کاربر و گفت‌وگوها» پیام‌ها، گفت‌وگوها، پروفایل "
+                    "و درخواست‌هایش را هم پاک می‌کند (آمار مصرف کلی برای "
+                    "آمار کلی می‌ماند).\n"
+                    "«حذف فقط کاربر» فقط دسترسی‌اش را قطع می‌کند و "
+                    "داده‌هایش می‌ماند." % fa_digits(num(2)),
+                    keyboard, message_id)
+        elif parts[:2] in (["user", "dy"], ["user", "dyk"]):
+            self.delete_user(chat_id, num(2),
+                             wipe=(parts[1] == "dy"), message_id=message_id)
         else:
             self.show_home(chat_id, user, message_id)
 
@@ -3400,6 +4381,141 @@ class Bot:
             self.update_request(request_id, {}, "failed")
             return {}
         return payload
+
+    def delete_user(self, chat_id, telegram_id, wipe, message_id=None):
+        target = self.get_user(telegram_id)
+        if not target or int(target.get("is_owner") or 0):
+            self.show_users(chat_id, 0, message_id)
+            return
+        uid = int(telegram_id)
+        if wipe:
+            # Usage rows stay so overall stats keep their history.
+            for sql in (
+                    "DELETE FROM chat_messages WHERE user_id=?",
+                    "DELETE FROM chat_conversations WHERE user_id=?",
+                    "DELETE FROM chat_profile_items WHERE user_id=?",
+                    "DELETE FROM chat_profile_state WHERE user_id=?",
+                    "DELETE FROM chat_requests WHERE user_id=?"):
+                self.db.query(sql, [uid])
+        self.db.query("DELETE FROM chat_pending WHERE user_id=?", [uid])
+        self.db.query("DELETE FROM chat_users WHERE telegram_id=?"
+                      " AND is_owner=0", [uid])
+        self.invalidate_user(uid)
+        with self._cache_lock:
+            self._pending_cache[uid] = None
+        self.show_users(chat_id, 0, message_id)
+
+    def profile_learn_now(self, user, chat_id):
+        uid = int(user["telegram_id"])
+        if not learning_enabled(user):
+            self.tg.send(chat_id,
+                         "🧠 یادگیری پروفایل خاموش است؛ اول از صفحه "
+                         "پروفایل روشنش کن.",
+                         [[{"text": "🧠 پروفایل من",
+                            "callback_data": cb_profile()}]])
+            return
+        state = self.db.one(
+            "SELECT * FROM chat_profile_state WHERE user_id=?", [uid]) or {}
+        fresh = self.db.one(
+            "SELECT COUNT(*) AS c FROM chat_messages WHERE user_id=?"
+            " AND role='user' AND (media_kind='' OR media_kind IS NULL)"
+            " AND id>?", [uid, int(state.get("last_msg_id") or 0)]) or {}
+        if not int(fresh.get("c") or 0):
+            self.tg.send(chat_id,
+                         "🧠 پیام متنی تازه‌ای از آخرین یادگیری نیست؛ "
+                         "چند پیام بفرست و دوباره تلاش کن.",
+                         [[{"text": "🧠 پروفایل من",
+                            "callback_data": cb_profile()}]])
+            return
+        self.tg.send(chat_id, "🧠 یادگیری پروفایل شروع شد…")
+        self.run_job(self.learn_profile, dict(user), None, True, chat_id)
+
+    def _claim_done_request(self, user, request_id):
+        """Atomically claim a done request for regen/continue/other-model.
+        Returns payload, or None when already claimed/stale (double-tap)."""
+        row = self.db.one(
+            "UPDATE chat_requests SET status='processing', updated_at=?"
+            " WHERE id=? AND user_id=? AND status='done'"
+            " RETURNING id, payload",
+            [int(time.time()), int(request_id), int(user["telegram_id"])])
+        if not row:
+            return None
+        payload = loads_payload(row.get("payload"))
+        if payload is None:
+            self.update_request(request_id, {}, "failed")
+            return {}
+        return payload
+
+    def answer_action(self, user, chat_id, request_id, action,
+                      forced_model_id=None):
+        if forced_model_id:
+            model = self.get_model(forced_model_id)
+            if not model or not int(model.get("enabled") or 0) \
+                    or not int(model.get("provider_enabled") or 0) \
+                    or not int(model.get("cap_text") or 0):
+                self.tg.send(chat_id,
+                             "⚠️ این مدل فعال نیست یا متن را پشتیبانی "
+                             "نمی‌کند؛ مدل دیگری انتخاب کن.")
+                return
+        payload = self._claim_done_request(user, request_id)
+        if payload is None:
+            self.tg.send(chat_id,
+                         "⚠️ این پاسخ دیگر قابل تغییر نیست؛ شاید همین "
+                         "الآن در حال انجام است.")
+            return
+        if not payload:
+            self.tg.send(chat_id, "❌ این درخواست خراب شده و قابل انجام نیست.")
+            return
+        payload.pop("answer", None)
+        payload["action"] = action
+        if forced_model_id:
+            payload["forced_model_id"] = int(forced_model_id)
+        else:
+            payload.pop("forced_model_id", None)
+        self.update_request(request_id, payload, "processing")
+        self.run_job(self.run_chat, user, chat_id, payload, request_id)
+
+    def answer_copy(self, user, chat_id, request_id):
+        row = self.db.one(
+            "SELECT * FROM chat_requests WHERE id=? AND user_id=?",
+            [int(request_id), int(user["telegram_id"])])
+        payload = loads_payload((row or {}).get("payload")) if row else None
+        content = ((payload or {}).get("answer") or {}).get("content") or ""
+        if not content:
+            self.tg.send(chat_id, "⚠️ متنی برای کپی پیدا نشد.")
+            return
+        for chunk in chunk_escaped(content, MAX_TG_LEN - len("<code></code>")):
+            self.tg.send(chat_id, "<code>%s</code>" % chunk)
+
+    def show_answer_models(self, user, chat_id, request_id, message_id=None):
+        row = self.db.one(
+            "SELECT * FROM chat_requests WHERE id=? AND user_id=?",
+            [int(request_id), int(user["telegram_id"])])
+        payload = loads_payload((row or {}).get("payload")) if row else None
+        if not row or row.get("status") != "done" \
+                or not (payload or {}).get("answer"):
+            self.tg.send(chat_id,
+                         "⚠️ این پاسخ دیگر قابل تغییر نیست؛ شاید همین "
+                         "الآن در حال انجام است.")
+            return
+        models = [m for m in self.all_models()
+                  if int(m.get("enabled") or 0)
+                  and int(m.get("provider_enabled") or 0)
+                  and int(m.get("cap_text") or 0)]
+        if not models:
+            self.tg.send(chat_id, "❌ هیچ مدل فعالِ متن‌پشتیبانی نیست.")
+            return
+        keyboard = [[{
+            "text": "%s. %s" % (fa_digits(m["priority"]),
+                                model_display(m)[:45]),
+            "callback_data": cb_ans_model(request_id, m["id"])}]
+            for m in models[:20]]
+        keyboard.append(self.back_row(cb_home()))
+        self.show_screen(
+            chat_id,
+            "🤖 <b>کدام مدل دوباره جواب بدهد؟</b>\n"
+            "اگر آن مدل خراب شود، خودکار به مدل‌های بعدی می‌رویم.",
+            keyboard, message_id)
 
     def media_go(self, user, chat_id, request_id, message_id):
         # Peek first so a cooldown/no-model outcome keeps the request

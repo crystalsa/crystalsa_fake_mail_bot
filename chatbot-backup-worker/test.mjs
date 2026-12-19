@@ -1,17 +1,20 @@
 // Unit tests for the chatbot backup Worker. Run: node test.mjs
 import assert from "node:assert/strict";
 import {
-  acquireUserLock, CB, callbackBytes, capabilityOutcome, chacha20,
-  claimRequest, claimUpdate, clampFailoverThreshold, clampPage,
-  clampRetryAfter, classicAnswerChunks, classifyError,
-  createSseParser,
+  acquireUserLock, answerKeyboard, capBlockText, capDecision, capLine,
+  capRemaining, CB, callbackBytes, capabilityOutcome, chacha20, checkCaps,
+  claimAnswerRequest, claimRequest, claimUpdate, clampFailoverThreshold,
+  clampPage, clampRetryAfter, classicAnswerChunks, classifyError,
+  CONTINUE_INSTRUCTION, createSseParser,
   decryptSecret, encryptSecret, estimatePct, extractPdfText,
   failoverDecision, firstCandidate, IMAGE_GEN_TIMEOUT_MS,
   isExtractableDocument, isSensitivePending, isTextLike, markdownToClassic,
-  markdownToRich, mdSafe, needsSummary, orderCandidates, parseDesired,
-  pendingExpired,
-  PROGRESS_DEADLINE_MS, progressBar, releaseUserLock, sanitizeCronError,
-  selectSummaryBatch, streamDeltaText, streamEventError, streamHasActivity,
+  markdownToRich, mdSafe, needsSummary, orderCandidates, parseCapInput,
+  parseDesired, parseProfileItems, pendingExpired, PROFILE_LABELS,
+  profileSystemText, promptChars,
+  PROGRESS_DEADLINE_MS, progressBar, recordUsage, releaseUserLock,
+  sanitizeCronError, selectSummaryBatch, splitUsage, streamDeltaText,
+  streamEventError, streamHasActivity, tehranDay, tehranDayStartTs,
   telegramSecretToken, TG_TIMEOUT_MS, translateCallback, truncateDisplay,
   usageTokens, voiceFormat,
 } from "./src/index.js";
@@ -143,6 +146,10 @@ await test("all callback data fits 64 bytes with large ids", () => {
     CB.userManual(big), CB.userDel(big), CB.userDelYes(big),
     CB.selectList(99), CB.selectModel(big), CB.retry(big),
     CB.mediaSwitch(big), CB.mediaCancel(big),
+    CB.userDelKeep(big), CB.userStats(big), CB.userCapMsg(big),
+    CB.userCapToken(big), CB.pfDel(big), CB.pfLearn(0), CB.pfLearn(1),
+    CB.pfNow, CB.pfClear, CB.pfClearYes, CB.ansRegen(big), CB.ansCont(big),
+    CB.ansCopy(big), CB.ansModels(big), CB.ansModel(big, big),
   ];
   for (const s of samples) assert.ok(callbackBytes(s) <= 64, s);
 });
@@ -416,12 +423,21 @@ function fakeDb() {
   const claims = new Map();
   const locks = new Map();
   const requests = new Map();
-  return {
+  const usage = new Map();
+  const modelUsage = new Map();
+  const db = {
     _claims: claims, _locks: locks, _requests: requests,
+    _usage: usage, _modelUsage: modelUsage, _capsRow: null,
+    async batch(statements) {
+      const out = [];
+      for (const stmt of statements) out.push(await stmt.run());
+      return out;
+    },
     prepare(sql) {
       return {
         bind(...params) {
           return {
+            _sql: sql, _params: params,
             async run() {
               let changes = 0;
               if (sql.includes("INSERT OR IGNORE INTO chat_update_claims")) {
@@ -443,6 +459,13 @@ function fakeDb() {
               } else if (sql.includes("DELETE FROM chat_user_locks")) {
                 const row = locks.get(params[0]);
                 if (row && row.token === params[1]) { locks.delete(params[0]); changes = 1; }
+              } else if (sql.includes("UPDATE chat_requests SET status='processing'") &&
+                  sql.includes("status='done'")) {
+                const row = requests.get(params[1]);
+                if (row && row.user_id === params[2] && row.status === "done") {
+                  row.status = "processing";
+                  changes = 1;
+                }
               } else if (sql.includes("UPDATE chat_requests SET status='processing'")) {
                 const withPayload = sql.includes("payload=?");
                 const id = withPayload ? params[2] : params[1];
@@ -453,6 +476,22 @@ function fakeDb() {
                   row.status = "processing";
                   changes = 1;
                 }
+              } else if (sql.includes("INSERT INTO chat_usage")) {
+                const [uid, day, msgs, tin, tout, est] = params;
+                const key = `${uid}:${day}`;
+                const row = usage.get(key) ||
+                  { messages: 0, tokens_in: 0, tokens_out: 0, tokens_est: 0 };
+                row.messages += msgs; row.tokens_in += tin;
+                row.tokens_out += tout; row.tokens_est += est;
+                usage.set(key, row);
+                changes = 1;
+              } else if (sql.includes("INSERT INTO chat_model_usage")) {
+                const [uid, day, name, msgs, tokens] = params;
+                const key = `${uid}:${day}:${name}`;
+                const row = modelUsage.get(key) || { messages: 0, tokens: 0 };
+                row.messages += msgs; row.tokens += tokens;
+                modelUsage.set(key, row);
+                changes = 1;
               }
               return { meta: { changes, last_row_id: 0 } };
             },
@@ -460,6 +499,7 @@ function fakeDb() {
               if (sql.includes("FROM chat_update_claims")) {
                 return claims.get(params[0]) || null;
               }
+              if (sql.includes("LEFT JOIN chat_usage")) return db._capsRow;
               return null;
             },
             async all() { return { results: [] }; },
@@ -468,6 +508,7 @@ function fakeDb() {
       };
     },
   };
+  return db;
 }
 
 await test("update claim dedupe is atomic; in-flight throws for queue retry", async () => {
@@ -501,6 +542,175 @@ await test("per-user lock claim, contention, expiry steal, release", async () =>
   assert.ok(cfg.db._locks.has(9));
   await releaseUserLock(cfg, 9, token2);
   assert.ok(!cfg.db._locks.has(9));
+});
+
+// ------------------------------------------------------------ phase 3
+await test("tehranDay uses fixed UTC+3:30; 7d window start", () => {
+  const beforeMidnight = Date.UTC(2026, 11, 19, 20, 29, 59) / 1000;
+  assert.equal(tehranDay(beforeMidnight), "2026-12-19");
+  assert.equal(tehranDay(beforeMidnight + 1), "2026-12-20");
+  assert.equal(tehranDay(beforeMidnight - 6 * 86400), "2026-12-13");
+  assert.equal(tehranDay(tehranDayStartTs(beforeMidnight)), "2026-12-19");
+  assert.equal(tehranDay(tehranDayStartTs(beforeMidnight) - 1), "2026-12-18");
+});
+
+await test("usage split: provider, total-only estimate, none estimate", () => {
+  assert.deepEqual(
+    splitUsage({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, 999, 999),
+    { tokens: 15, tokensIn: 10, tokensOut: 5, est: 0 });
+  assert.deepEqual(splitUsage({ total_tokens: 100 }, 200, 999),
+    { tokens: 100, tokensIn: 50, tokensOut: 50, est: 1 });
+  // prompt estimate clamped to the total
+  assert.deepEqual(splitUsage({ total_tokens: 10 }, 10000, 0),
+    { tokens: 10, tokensIn: 10, tokensOut: 0, est: 1 });
+  assert.deepEqual(splitUsage(null, 400, 200),
+    { tokens: 150, tokensIn: 100, tokensOut: 50, est: 1 });
+  assert.deepEqual(splitUsage({ input_tokens: 3, output_tokens: 4 }, 0, 0),
+    { tokens: 7, tokensIn: 3, tokensOut: 4, est: 0 });
+  assert.equal(promptChars([
+    { role: "system", content: "abc" },
+    { role: "user", content: [{ type: "text", text: "de" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] },
+  ]), 5);
+});
+
+await test("cap input parses Persian digits, rejects junk", () => {
+  assert.equal(parseCapInput("۰"), 0);
+  assert.equal(parseCapInput("۱۲۳"), 123);
+  assert.equal(parseCapInput("1,000"), 1000);
+  assert.equal(parseCapInput(" ٤٢ "), 42);
+  assert.equal(parseCapInput("-5"), null);
+  assert.equal(parseCapInput("1.5"), null);
+  assert.equal(parseCapInput("abc"), null);
+  assert.equal(parseCapInput(""), null);
+});
+
+await test("cap decision, remaining, block text, cap line", () => {
+  assert.equal(capDecision({ daily_msg_cap: 0, daily_token_cap: 0 },
+    { messages: 999, tokens: 999 }), null);
+  assert.deepEqual(capDecision({ daily_msg_cap: 5, daily_token_cap: 0 },
+    { messages: 5, tokens: 0 }), { kind: "msg", cap: 5, used: 5 });
+  assert.deepEqual(capDecision({ daily_msg_cap: 0, daily_token_cap: 100 },
+    { messages: 1, tokens: 120 }), { kind: "token", cap: 100, used: 120 });
+  assert.equal(capDecision({ daily_msg_cap: 5, daily_token_cap: 100 },
+    { messages: 4, tokens: 99 }), null);
+  assert.equal(capRemaining(0, 10), null);
+  assert.equal(capRemaining(10, 4), 6);
+  assert.equal(capRemaining(10, 14), 0);
+  const block = capBlockText({ kind: "token", cap: 100, used: 120 });
+  assert.ok(block.includes("سقف روزانه توکن"));
+  assert.ok(block.includes("۰۰:۰۰ به وقت تهران"));
+  assert.ok(capLine("سقف", 0, 3).includes("نامحدود"));
+  assert.ok(capLine("سقف", 10, 4).includes("باقی‌مانده: ۶"));
+});
+
+await test("profile parse filters categories, dedupes, caps 12x120", () => {
+  const items = parseProfileItems(
+    'نتیجه: [{"category":"language","item":"فارسی و صمیمی"},' +
+    '{"category":"bogus","item":"حذف"},' +
+    '{"category":"language","item":"فارسی و صمیمی"},' +
+    '{"category":"topics","item":"' + "x".repeat(200) + '"},' +
+    '{"category":"format","item":"  "}] تمام');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].item, "فارسی و صمیمی");
+  assert.equal(items[1].item.length, 120);
+  assert.deepEqual(parseProfileItems("بدون جیسون"), []);
+  assert.deepEqual(parseProfileItems("[]"), []);
+  const many = parseProfileItems(JSON.stringify(
+    Array.from({ length: 20 }, (_, i) => ({ category: "other", item: `مورد ${i}` }))));
+  assert.equal(many.length, 12);
+});
+
+await test("profile system text grouped by Persian labels, <=1200 chars", () => {
+  const text = profileSystemText([
+    { category: "language", item: "فارسی صمیمی" },
+    { category: "detail", item: "کوتاه و مستقیم" },
+  ]);
+  assert.ok(text.includes(PROFILE_LABELS.language));
+  assert.ok(text.includes("فارسی صمیمی"));
+  assert.equal(profileSystemText([]), "");
+  const long = profileSystemText(Array.from({ length: 12 }, (_, i) =>
+    ({ category: "topics", item: "موضوع ".repeat(20) + i })));
+  assert.ok(long.length <= 1200, long.length);
+});
+
+await test("answer keyboard: copy_text <=256, callback above, exact rows", () => {
+  const short = answerKeyboard(7, "سلام");
+  assert.deepEqual(short.inline_keyboard[0].map((b) => b.callback_data),
+    ["ans:regen:7", "ans:cont:7"]);
+  assert.deepEqual(short.inline_keyboard[1][0].copy_text, { text: "سلام" });
+  assert.equal(short.inline_keyboard[1][1].callback_data, "ans:models:7");
+  assert.deepEqual(short.inline_keyboard[2].map((b) => b.callback_data),
+    ["newconv", "convs:0", "home"]);
+  const edge = answerKeyboard(7, "x".repeat(256));
+  assert.ok(edge.inline_keyboard[1][0].copy_text);
+  const long = answerKeyboard(7, "x".repeat(257));
+  assert.equal(long.inline_keyboard[1][0].callback_data, "ans:copy:7");
+  assert.ok(CONTINUE_INSTRUCTION.includes("ادامه پاسخ قبلی"));
+});
+
+await test("phase-3 callback builders and translation", () => {
+  assert.equal(CB.userStats(9), "ustats:9");
+  assert.equal(CB.userCapMsg(9), "user:capm:9");
+  assert.equal(CB.userCapToken(9), "user:capt:9");
+  assert.equal(CB.userDelKeep(9), "user:dyk:9");
+  assert.equal(CB.pfDel(3), "pf:del:3");
+  assert.equal(CB.pfLearn(0), "pf:learn:0");
+  assert.equal(CB.pfNow, "pf:now");
+  assert.equal(CB.pfClearYes, "pf:cleary");
+  assert.equal(CB.ansModel(7, 2), "ans:model:7:2");
+  assert.equal(translateCallback("ustats:9"), "ustats:9");
+  assert.equal(translateCallback("user:capm:9"), "uscapm:9");
+  assert.equal(translateCallback("user:capt:9"), "uscapt:9");
+  assert.equal(translateCallback("user:dyk:9"), "usdelYK:9");
+  assert.equal(translateCallback("user:dy:9"), "usdelY:9");
+  assert.equal(translateCallback("pf:del:3"), "pfdel:3");
+  assert.equal(translateCallback("pf:learn:1"), "pflearn:1");
+  assert.equal(translateCallback("pf:now"), "pfnow");
+  assert.equal(translateCallback("pf:clear"), "pfclear");
+  assert.equal(translateCallback("pf:cleary"), "pfcleary");
+  assert.equal(translateCallback("ans:regen:7"), "ansregen:7");
+  assert.equal(translateCallback("ans:cont:7"), "anscont:7");
+  assert.equal(translateCallback("ans:copy:7"), "anscopy:7");
+  assert.equal(translateCallback("ans:models:7"), "ansmodels:7");
+  assert.equal(translateCallback("ans:model:7:2"), "ansmodel:7:2");
+});
+
+await test("answer claim only from done, own user only", async () => {
+  const cfg = { db: fakeDb() };
+  cfg.db._requests.set(5, { user_id: 9, status: "done" });
+  assert.equal(await claimAnswerRequest(cfg, 5, 8), false); // other user
+  assert.equal(await claimAnswerRequest(cfg, 5, 9), true);
+  assert.equal(await claimAnswerRequest(cfg, 5, 9), false); // now processing
+  cfg.db._requests.set(6, { user_id: 9, status: "failed" });
+  assert.equal(await claimAnswerRequest(cfg, 6, 9), false);
+});
+
+await test("recordUsage upserts usage+model usage; learning counts no message", async () => {
+  const cfg = { db: fakeDb() };
+  await recordUsage(cfg, 9, "مدل الف", 10, 5, 0);
+  await recordUsage(cfg, 9, "مدل الف", 20, 10, 1, { countMessage: false });
+  await recordUsage(cfg, 9, "مدل ب", 0, 0, 0); // image gen shape
+  const usage = [...cfg.db._usage.values()][0];
+  assert.deepEqual(usage,
+    { messages: 2, tokens_in: 30, tokens_out: 15, tokens_est: 30 });
+  const modelRows = [...cfg.db._modelUsage.values()];
+  assert.deepEqual(modelRows[0], { messages: 1, tokens: 45 });
+  assert.deepEqual(modelRows[1], { messages: 1, tokens: 0 });
+  const day = [...cfg.db._usage.keys()][0].split(":")[1];
+  assert.equal(day, tehranDay(Math.floor(Date.now() / 1000)));
+});
+
+await test("checkCaps reads fresh caps+today usage", async () => {
+  const cfg = { db: fakeDb() };
+  cfg.db._capsRow = { daily_msg_cap: 3, daily_token_cap: 0,
+    used_messages: 3, used_tokens: 50 };
+  assert.deepEqual(await checkCaps(cfg, 9), { kind: "msg", cap: 3, used: 3 });
+  cfg.db._capsRow = { daily_msg_cap: 0, daily_token_cap: 0,
+    used_messages: 99, used_tokens: 99 };
+  assert.equal(await checkCaps(cfg, 9), null);
+  cfg.db._capsRow = null;
+  assert.equal(await checkCaps(cfg, 9), null);
 });
 
 console.log(`\n${passed} tests passed (incl. parity)`);

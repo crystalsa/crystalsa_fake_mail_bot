@@ -157,6 +157,13 @@ class CallbackLengthTest(unittest.TestCase):
             cb.cb_image_gen(), cb.cb_retry(big), cb.cb_media_go(big),
             cb.cb_media_cancel(big), cb.cb_stats(), cb.cb_profile(),
             cb.cb_settings(), cb.cb_cancel(), "noop",
+            cb.cb_user_del_keep(9999999999), cb.cb_user_stats(9999999999),
+            cb.cb_user_cap_msg(9999999999), cb.cb_user_cap_token(9999999999),
+            cb.cb_profile_del(big), cb.cb_profile_learn(0),
+            cb.cb_profile_learn(1), cb.cb_profile_now(),
+            cb.cb_profile_clear(), cb.cb_profile_clear_yes(),
+            cb.cb_ans_regen(big), cb.cb_ans_cont(big), cb.cb_ans_copy(big),
+            cb.cb_ans_models(big), cb.cb_ans_model(big, big),
         ]
         callbacks += [cb.cb_model_cap(big, cap) for cap in cb.CAP_COLUMNS]
         for data in callbacks:
@@ -318,6 +325,7 @@ def user_row(**kw):
     row = {"telegram_id": 42, "is_owner": 1, "enabled": 1, "mode": "auto",
            "selected_model_id": None, "allow_manual": 1,
            "active_conversation_id": 0, "last_seen_at": int(time.time()),
+           "daily_msg_cap": 0, "daily_token_cap": 0, "learning_enabled": 1,
            "_p_kind": None, "_p_data": None, "_p_expires": None}
     row.update(kw)
     return row
@@ -563,7 +571,7 @@ class CapabilityTestTest(unittest.TestCase):
                 calls.append((payload, progress_deadline, overall_cap))
                 content = payload["messages"][0]["content"]
                 if isinstance(content, str):
-                    return "سلام", 5
+                    return "سلام", 5, {}
                 raise cb.ModelError("error code: 502", status=502)
 
             def chat_nonstream(self, payload, timeout=None):
@@ -726,9 +734,11 @@ class StreamingTest(unittest.TestCase):
                 b'{"delta":{"content":"IGNORED"}}],'
                 b'"usage":{"prompt_tokens":2,"completion_tokens":3}}\n'
                 b'data: {"choices":[{"delta":{"content":"donya"}}]}')
-        content, tokens = self._run([body])
+        content, tokens, usage = self._run([body])
         self.assertEqual(content, "salam donya")
         self.assertEqual(tokens, 5)
+        self.assertEqual(usage, {"prompt_tokens": 2,
+                                 "completion_tokens": 3})
 
     def test_inband_error_raises_with_status(self):
         body = b'data: {"error":{"message":"no quota","code":429}}\n'
@@ -753,9 +763,10 @@ class StreamingTest(unittest.TestCase):
                     {"type": "text", "text": "hi"}]}}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 2},
             }).encode(), {})
-            content, tokens, ok = client.chat_nonstream(
+            content, tokens, ok, usage = client.chat_nonstream(
                 {"model": "m", "messages": []})
             self.assertEqual((content, tokens, ok), ("hi", 3, True))
+            self.assertEqual(usage["prompt_tokens"], 1)
         finally:
             cb._http_raw = orig
 
@@ -1034,7 +1045,7 @@ class ChatEngineTest(unittest.TestCase):
         bot.active_conversation = lambda user: {
             "id": 1, "title": "x", "summary": "", "summary_upto_id": 0}
         bot.maybe_summarize = lambda conv, cands: conv
-        bot.build_context = lambda conv, exclude_msg_id=None: []
+        bot.build_context = lambda conv, user=None, exclude_ids=None: []
         bot.saved = []
         bot.save_request = lambda user, cid, payload, status="pending": (
             bot.saved.append(status) or 9)
@@ -1046,7 +1057,8 @@ class ChatEngineTest(unittest.TestCase):
     def test_text_chat_filters_cap_text(self):
         bot = self._chat_bot([model(1, 1, cap_text=0, cap_image_gen=1)])
         bot.run_chat(user_row(), 42, {"kind": "chat", "text": "سلام"})
-        self.assertEqual(bot.saved, ["failed"])
+        self.assertEqual(bot.saved, ["processing"])
+        self.assertEqual(bot.updates[-1], "failed")
         self.assertIn("متن‌پشتیبانی", bot.tg.sent[-1][1])
 
     def test_generic_error_cooldown_switch_notice_and_delivery_done(self):
@@ -1057,7 +1069,7 @@ class ChatEngineTest(unittest.TestCase):
             attempts.append(m["id"])
             if m["id"] == 1:
                 raise ValueError("decrypt failed")
-            return "پاسخ", 10
+            return "پاسخ", 10, 4, 6, False
 
         bot.attempt_model = attempt
         bot.run_chat(user_row(), 42,
@@ -1070,7 +1082,7 @@ class ChatEngineTest(unittest.TestCase):
 
     def test_delivery_failure_failed_and_retry_redelivers(self):
         bot = self._chat_bot([model(1, 1)])
-        bot.attempt_model = lambda m, messages: ("پاسخ مهم", 5)
+        bot.attempt_model = lambda m, messages: ("پاسخ مهم", 5, 2, 3, False)
         bot.tg.send_rich = lambda *a, **kw: (_ for _ in ()).throw(
             Exception("rich down"))
         real_send = bot.tg.send
@@ -1146,7 +1158,7 @@ class SummaryBoundedTest(unittest.TestCase):
         class Client:
             def chat_nonstream(self, payload, timeout=None):
                 captured["prompt"] = payload["messages"][0]["content"]
-                return "خلاصه", 1, True
+                return "خلاصه", 1, True, {}
 
         bot.provider_client = lambda m: Client()
         conv = {"id": 1, "summary": "", "summary_upto_id": 0}
@@ -1202,7 +1214,7 @@ class CapabilitySetupTest(unittest.TestCase):
                 raise cb.ModelError("stream unsupported", status=400)
 
             def chat_nonstream(self, payload, timeout=None):
-                return "سلام", 1, True
+                return "سلام", 1, True, {}
 
         bot.provider_client = lambda m: Client()
         bot.run_capability_test(42, 5, image_gen_only=False)
@@ -1217,6 +1229,499 @@ class PendingApplyVerifyTest(unittest.TestCase):
         bot.handle_pending_text(user_row(), 42, {"message_id": 1},
                                 "some-model", pending)
         self.assertIn("وجود ندارد", bot.tg.sent[-1][1])
+
+
+class SqliteDB(FakeDB):
+    """Real SQLite behind the FakeDB interface (schema/claim/upsert SQL
+    is exercised exactly as D1 would run it)."""
+
+    def __init__(self):
+        import sqlite3
+        import threading
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        super().__init__(self._exec)
+
+    def _exec(self, sql, params):
+        # Bot background writer/learning threads share this connection.
+        with self._lock:
+            cur = self.conn.execute(sql, params)
+            rows = [dict(r) for r in cur.fetchall()]
+            self.conn.commit()
+            return rows
+
+
+def sqlite_bot():
+    db = SqliteDB()
+    bot = make_bot(db)
+    bot._pending_cache[42] = None
+    return bot, db
+
+
+class Phase3PureTest(unittest.TestCase):
+    def test_tehran_day_boundary(self):
+        import calendar
+        # 20:29:59 UTC = 23:59:59 Tehran; 20:30 UTC = Tehran midnight.
+        before = calendar.timegm((2026, 1, 1, 20, 29, 59))
+        after = calendar.timegm((2026, 1, 1, 20, 30, 0))
+        self.assertEqual(cb.tehran_day(before), "2026-01-01")
+        self.assertEqual(cb.tehran_day(after), "2026-01-02")
+        self.assertEqual(cb.seconds_until_tehran_midnight(before), 1)
+        self.assertEqual(cb.seconds_until_tehran_midnight(after), 86400)
+
+    def test_usage_split(self):
+        self.assertEqual(
+            cb.usage_split({"prompt_tokens": 10, "completion_tokens": 5,
+                            "total_tokens": 15}, 100, "x" * 40),
+            (15, 10, 5, False))
+        # total only: input estimated from prompt chars/4
+        self.assertEqual(cb.usage_split({"total_tokens": 100}, 200, "y"),
+                         (100, 50, 50, True))
+        # no usage: both estimated
+        self.assertEqual(cb.usage_split({}, 40, "x" * 20),
+                         (15, 10, 5, True))
+        self.assertEqual(cb.usage_split(None, 0, ""), (0, 0, 0, True))
+        # one side + total: exact by subtraction
+        self.assertEqual(
+            cb.usage_split({"input_tokens": 7, "total_tokens": 10}, 0, ""),
+            (10, 7, 3, False))
+
+    def test_parse_cap_value(self):
+        self.assertEqual(cb.parse_cap_value("0"), 0)
+        self.assertEqual(cb.parse_cap_value("۵۰"), 50)      # Persian digits
+        self.assertEqual(cb.parse_cap_value("٥٠٠"), 500)    # Arabic digits
+        self.assertEqual(cb.parse_cap_value(" 1,000 "), 1000)
+        for bad in ("", "-5", "1.5", "abc", "۱۲x", "نامحدود"):
+            self.assertIsNone(cb.parse_cap_value(bad), bad)
+
+    def test_parse_profile_items(self):
+        raw = ('```json\n[{"category":"language","item":"فارسی و صمیمی"},'
+               '{"category":"bogus","item":"حذف شود"},'
+               '{"category":"other","item":"رمز عبور کاربر 1234"},'
+               '{"category":"language","item":"فارسی و صمیمی"},'
+               '{"category":"detail","item":"' + "ط" * 200 + '"}]\n```')
+        items = cb.parse_profile_items(raw)
+        self.assertEqual([i["category"] for i in items],
+                         ["language", "detail"])
+        self.assertLessEqual(len(items[1]["item"]), 120)
+        self.assertIsNone(cb.parse_profile_items("بدون json"))
+        self.assertIsNone(cb.parse_profile_items("[خراب"))
+        self.assertEqual(cb.parse_profile_items("[]"), [])
+        many = json.dumps([{"category": "topics", "item": "موضوع %d" % i}
+                           for i in range(30)])
+        self.assertEqual(len(cb.parse_profile_items(many)), 12)
+
+    def test_answer_keyboard_copy_variants(self):
+        kb = cb.answer_keyboard("سلام", 7)
+        self.assertEqual(kb[0][0]["callback_data"], "ans:regen:7")
+        self.assertEqual(kb[0][1]["callback_data"], "ans:cont:7")
+        self.assertEqual(kb[1][0]["copy_text"], {"text": "سلام"})
+        self.assertNotIn("callback_data", kb[1][0])
+        self.assertEqual(kb[1][1]["callback_data"], "ans:models:7")
+        long_kb = cb.answer_keyboard("x" * 257, 7)
+        self.assertEqual(long_kb[1][0]["callback_data"], "ans:copy:7")
+        self.assertNotIn("copy_text", long_kb[1][0])
+        edge = cb.answer_keyboard("x" * 256, 7)
+        self.assertIn("copy_text", edge[1][0])
+
+
+class Phase3SchemaTest(unittest.TestCase):
+    def test_ensure_schema_migrates_old_tables_idempotently(self):
+        bot, db = sqlite_bot()
+        # Pre-phase-3 shape for the two altered tables.
+        db.conn.execute(
+            "CREATE TABLE chat_users (telegram_id INTEGER PRIMARY KEY,"
+            " is_owner INTEGER, enabled INTEGER, mode TEXT DEFAULT 'auto',"
+            " selected_model_id INTEGER, allow_manual INTEGER DEFAULT 1,"
+            " created_at INTEGER, last_seen_at INTEGER)")
+        db.conn.execute(
+            "CREATE TABLE chat_messages (id INTEGER PRIMARY KEY"
+            " AUTOINCREMENT, conversation_id INTEGER, user_id INTEGER,"
+            " role TEXT, content TEXT, media_kind TEXT DEFAULT '',"
+            " media_file_id TEXT DEFAULT '', media_name TEXT DEFAULT '',"
+            " model_name TEXT DEFAULT '', tokens INTEGER DEFAULT 0,"
+            " created_at INTEGER)")
+        bot.ensure_schema()
+        bot.ensure_schema()  # idempotent
+        user_cols = {r[1] for r in db.conn.execute(
+            "PRAGMA table_info(chat_users)")}
+        self.assertTrue({"active_conversation_id", "daily_msg_cap",
+                         "daily_token_cap", "learning_enabled"} <= user_cols)
+        msg_cols = {r[1] for r in db.conn.execute(
+            "PRAGMA table_info(chat_messages)")}
+        self.assertTrue({"tokens_in", "tokens_out", "tokens_est"} <= msg_cols)
+        tables = {r[0] for r in db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertTrue({"chat_profile_items", "chat_profile_state",
+                         "chat_usage", "chat_model_usage"} <= tables)
+        owner = db.conn.execute(
+            "SELECT daily_msg_cap, learning_enabled FROM chat_users"
+            " WHERE telegram_id=42").fetchone()
+        self.assertEqual(tuple(owner), (0, 1))
+
+
+class Phase3CapsUsageTest(unittest.TestCase):
+    def setUp(self):
+        self.bot, self.db = sqlite_bot()
+        self.bot.ensure_schema()
+
+    def test_record_usage_upserts_and_learning_not_counted(self):
+        bot = self.bot
+        bot.record_usage(42, "m1", 10, 5, False)
+        bot.record_usage(42, "m1", 4, 6, True)
+        bot.record_usage(42, "m1", 100, 50, False, count_message=False)
+        usage = bot.today_usage(42)
+        self.assertEqual(usage, {"messages": 2, "tokens_in": 114,
+                                 "tokens_out": 61, "tokens_est": 10})
+        row = self.db.conn.execute(
+            "SELECT messages, tokens FROM chat_model_usage"
+            " WHERE user_id=42 AND model_name='m1'").fetchone()
+        self.assertEqual(tuple(row), (2, 175))
+
+    def test_check_caps_blocks_and_marks_failed(self):
+        bot = self.bot
+        bot.record_usage(42, "m1", 10, 5, False)
+        bot.record_usage(42, "m1", 10, 5, False)
+        user = user_row(daily_msg_cap=2)
+        rid = bot.save_request(user, 1, {"kind": "chat", "text": "سلام"},
+                               status="processing")
+        self.assertFalse(bot.check_caps(user, 42, rid,
+                                        {"kind": "chat", "text": "سلام"}))
+        status = self.db.conn.execute(
+            "SELECT status FROM chat_requests WHERE id=?",
+            (rid,)).fetchone()[0]
+        self.assertEqual(status, "failed")
+        self.assertIn("سقف روزانه", bot.tg.sent[-1][1])
+        self.assertIn("نیمه‌شب تهران", bot.tg.sent[-1][1])
+        # Token cap and unlimited/under-cap paths.
+        self.assertFalse(bot.check_caps(user_row(daily_token_cap=30), 42))
+        self.assertTrue(bot.check_caps(user_row(daily_token_cap=31), 42))
+        self.assertTrue(bot.check_caps(user_row(), 42))
+
+    def test_cap_pending_accepts_persian_digits_rejects_invalid(self):
+        bot = self.bot
+        bot.get_user = lambda uid: user_row(telegram_id=uid)
+        bot.show_user = lambda *a: None
+        pending = {"kind": "set_msg_cap:99", "data": {}}
+        bot.set_pending(42, "set_msg_cap:99")
+        handled = bot.handle_pending_text(user_row(), 42,
+                                          {"message_id": 1}, "abc", pending)
+        self.assertTrue(handled)
+        self.assertIsNotNone(bot.get_pending(42))  # re-ask keeps pending
+        self.assertIn("عدد صحیح", bot.tg.sent[-1][1])
+        bot.handle_pending_text(user_row(), 42, {"message_id": 2}, "۲۵",
+                                pending)
+        self.assertIsNone(bot.get_pending(42))
+        sqls = [q for q, _ in self.db.queries]
+        self.assertTrue(any("daily_msg_cap=?" in q for q in sqls))
+
+
+class Phase3ProfileTest(unittest.TestCase):
+    def setUp(self):
+        self.bot, self.db = sqlite_bot()
+        self.bot.ensure_schema()
+
+    def _seed_messages(self, n=3, user_id=42):
+        for i in range(n):
+            self.db.conn.execute(
+                "INSERT INTO chat_messages (conversation_id, user_id, role,"
+                " content, media_kind, created_at)"
+                " VALUES (1, ?, 'user', ?, '', ?)",
+                (user_id, "پیام %d درباره پروژه" % i, int(time.time())))
+        self.db.conn.commit()
+
+    def test_learning_threshold_submits_at_eight(self):
+        bot = self.bot
+        submitted = []
+        bot._bg_pool = type("Pool", (), {
+            "submit": lambda self, fn, *a: submitted.append((fn, a))})()
+        self.db.conn.execute(
+            "INSERT INTO chat_profile_state (user_id, msgs_since)"
+            " VALUES (42, 6)")
+        self.db.conn.commit()
+        bot.maybe_trigger_learning(user_row(), preferred_model=model(1, 1))
+        self.assertEqual(submitted, [])  # 7 < 8
+        bot.maybe_trigger_learning(user_row(), preferred_model=model(1, 1))
+        self.assertEqual(len(submitted), 1)  # 8 -> learn
+        bot.maybe_trigger_learning(user_row(learning_enabled=0))
+        state = self.db.conn.execute(
+            "SELECT msgs_since FROM chat_profile_state WHERE user_id=42"
+        ).fetchone()[0]
+        self.assertEqual(state, 8)  # disabled: not counted
+
+    def test_learn_profile_replaces_items_and_records_usage(self):
+        bot = self.bot
+        self._seed_messages(3)
+        self.db.conn.execute(
+            "INSERT INTO chat_profile_items (user_id, category, item,"
+            " created_at, updated_at) VALUES (42, 'other', 'قدیمی', 1, 1)")
+        self.db.conn.commit()
+
+        class Client:
+            def chat_nonstream(self, payload, timeout=None):
+                assert payload["max_tokens"] == 600
+                return ('[{"category":"language","item":"فارسی صمیمی"},'
+                        '{"category":"topics","item":"پروژه ربات"}]',
+                        30, True, {"prompt_tokens": 20,
+                                   "completion_tokens": 10})
+
+        bot.provider_client = lambda m: Client()
+        self.assertTrue(bot.learn_profile(user_row(),
+                                          preferred_model=model(1, 1)))
+        items = bot.profile_items(42)
+        self.assertEqual([i["item"] for i in items],
+                         ["فارسی صمیمی", "پروژه ربات"])
+        state = self.db.conn.execute(
+            "SELECT msgs_since, last_msg_id FROM chat_profile_state"
+            " WHERE user_id=42").fetchone()
+        self.assertEqual(state[0], 0)
+        self.assertGreater(state[1], 0)
+        usage = bot.today_usage(42)
+        self.assertEqual(usage["messages"], 0)  # learning not a message
+        self.assertEqual(usage["tokens_in"] + usage["tokens_out"], 30)
+
+    def test_learn_failure_keeps_items_sets_retry_sooner(self):
+        bot = self.bot
+        self._seed_messages(2)
+        self.db.conn.execute(
+            "INSERT INTO chat_profile_items (user_id, category, item,"
+            " created_at, updated_at) VALUES (42, 'other', 'قدیمی', 1, 1)")
+        self.db.conn.commit()
+        bot.provider_client = lambda m: (_ for _ in ()).throw(
+            cb.ModelError("boom", status=500))
+        self.assertFalse(bot.learn_profile(user_row(),
+                                           preferred_model=model(1, 1)))
+        self.assertEqual([i["item"] for i in bot.profile_items(42)],
+                         ["قدیمی"])
+        state = self.db.conn.execute(
+            "SELECT msgs_since FROM chat_profile_state WHERE user_id=42"
+        ).fetchone()[0]
+        self.assertEqual(state, 4)
+
+    def test_build_context_injects_own_profile_only(self):
+        bot = self.bot
+        now = int(time.time())
+        self.db.conn.execute(
+            "INSERT INTO chat_messages (conversation_id, user_id, role,"
+            " content, created_at) VALUES (1, 42, 'user', 'سلام', ?)",
+            (now,))
+        self.db.conn.execute(
+            "INSERT INTO chat_messages (conversation_id, user_id, role,"
+            " content, created_at) VALUES (1, 42, 'assistant', 'درود', ?)",
+            (now,))
+        for uid, item in ((42, "فارسی صمیمی"), (99, "نکته کاربر دیگر")):
+            self.db.conn.execute(
+                "INSERT INTO chat_profile_items (user_id, category, item,"
+                " created_at, updated_at) VALUES (?, 'language', ?, ?, ?)",
+                (uid, item, now, now))
+        self.db.conn.commit()
+        conv = {"id": 1, "summary": "", "summary_upto_id": 0}
+        msgs = bot.build_context(conv, user=user_row(), exclude_ids=[1])
+        self.assertEqual(msgs[0]["content"], cb.SYSTEM_PROMPT)
+        self.assertIn("پروفایل یادگرفته‌شده", msgs[1]["content"])
+        self.assertIn("فارسی صمیمی", msgs[1]["content"])
+        self.assertNotIn("کاربر دیگر", msgs[1]["content"])
+        contents = [m["content"] for m in msgs]
+        self.assertNotIn("سلام", contents)      # excluded id
+        self.assertIn("درود", contents)
+        off = bot.build_context(conv, user=user_row(learning_enabled=0))
+        self.assertFalse(any("پروفایل" in m["content"] for m in off))
+
+    def test_profile_screen_buttons_and_delete(self):
+        bot = self.bot
+        now = int(time.time())
+        self.db.conn.execute(
+            "INSERT INTO chat_profile_items (user_id, category, item,"
+            " created_at, updated_at)"
+            " VALUES (42, 'format', 'پاسخ کوتاه', ?, ?)", (now, now))
+        self.db.conn.commit()
+        bot.show_profile(42, user_row())
+        text = bot.tg.sent[-1][1]
+        self.assertIn("قالب پاسخ", text)
+        self.assertIn("پاسخ کوتاه", text)
+        callbacks = [b.get("callback_data")
+                     for row in bot.tg.keyboards[-1] for b in row]
+        self.assertTrue(any(c and c.startswith("pf:del:") for c in callbacks))
+        self.assertIn("pf:learn:0", callbacks)
+        self.assertIn("pf:now", callbacks)
+        self.assertIn("pf:clear", callbacks)
+
+
+class Phase3StatsTest(unittest.TestCase):
+    def test_user_and_overall_stats(self):
+        bot, db = sqlite_bot()
+        bot.ensure_schema()
+        now = int(time.time())
+        db.conn.execute(
+            "INSERT INTO chat_users (telegram_id, is_owner, enabled, mode,"
+            " allow_manual, created_at, last_seen_at)"
+            " VALUES (99, 0, 1, 'auto', 1, ?, ?)", (now, now))
+        db.conn.execute(
+            "INSERT INTO chat_conversations (user_id, title, created_at,"
+            " updated_at) VALUES (42, 'گفت‌وگو', ?, ?)", (now, now))
+        db.conn.execute(
+            "INSERT INTO chat_messages (conversation_id, user_id, role,"
+            " content, model_name, tokens, created_at)"
+            " VALUES (1, 42, 'user', 'سلام', '', 0, ?)", (now,))
+        db.conn.execute(
+            "INSERT INTO chat_messages (conversation_id, user_id, role,"
+            " content, model_name, tokens, created_at)"
+            " VALUES (1, 42, 'assistant', 'درود', 'm1', 15, ?)", (now,))
+        db.conn.commit()
+        bot.record_usage(42, "m1", 10, 5, True)
+        db.conn.execute(
+            "UPDATE chat_users SET daily_msg_cap=10 WHERE telegram_id=42")
+        db.conn.commit()
+        bot.show_stats(42, user_row(daily_msg_cap=10))
+        text = bot.tg.sent[-1][1]
+        self.assertIn("آمار کلی", text)
+        self.assertIn("m1", text)
+        bot.show_stats(42, user_row(), target_id=42)
+        text = bot.tg.sent[-1][1]
+        self.assertIn("ورودی", text)
+        self.assertIn("تخمینی", text)
+        self.assertIn("باقی‌مانده: ۹", text)
+        bot.show_stats(99, user_row(telegram_id=99, is_owner=0))
+        self.assertIn("آمار ۹۹", bot.tg.sent[-1][1])
+
+
+class Phase3AnswerActionTest(unittest.TestCase):
+    def setUp(self):
+        self.bot, self.db = sqlite_bot()
+        self.bot.ensure_schema()
+        self.payload = {"kind": "chat", "text": "سلام",
+                        "conversation_id": 1, "saved_user_msg_id": 1,
+                        "answer_msg_id": 2,
+                        "answer": {"content": "پاسخ قبلی",
+                                   "model_name": "m1", "tokens": 5}}
+        self.rid = self.bot.save_request(user_row(), 1, self.payload,
+                                         status="done")
+
+    def test_claim_done_double_tap(self):
+        bot = self.bot
+        jobs = []
+        bot.run_job = lambda fn, *a: jobs.append(a)
+        bot.answer_action(user_row(), 42, self.rid, "regen")
+        bot.answer_action(user_row(), 42, self.rid, "regen")
+        self.assertEqual(len(jobs), 1)
+        payload = jobs[0][2]
+        self.assertEqual(payload["action"], "regen")
+        self.assertNotIn("answer", payload)
+        self.assertEqual(payload["saved_user_msg_id"], 1)
+        self.assertIn("قابل تغییر نیست", bot.tg.sent[-1][1])
+
+    def test_answer_copy_long_in_code_chunks(self):
+        bot = self.bot
+        payload = dict(self.payload)
+        payload["answer"] = {"content": "الف " * 2000}
+        bot.update_request(self.rid, payload, "done")
+        bot.answer_copy(user_row(), 42, self.rid)
+        self.assertTrue(all(t.startswith("<code>") and t.endswith("</code>")
+                            for _, t in bot.tg.sent))
+        bot.tg.sent.clear()
+        bot.answer_copy(user_row(telegram_id=99, is_owner=0), 99, self.rid)
+        self.assertIn("پیدا نشد", bot.tg.sent[-1][1])  # not their request
+
+    def test_regen_and_continue_update_same_row(self):
+        bot, db = self.bot, self.db
+        now = int(time.time())
+        db.conn.execute(
+            "INSERT INTO chat_conversations (id, user_id, title,"
+            " created_at, updated_at) VALUES (1, 42, 'x', ?, ?)",
+            (now, now))
+        db.conn.execute(
+            "INSERT INTO chat_messages (id, conversation_id, user_id, role,"
+            " content, created_at) VALUES (1, 1, 42, 'user', 'سلام', ?)",
+            (now,))
+        db.conn.execute(
+            "INSERT INTO chat_messages (id, conversation_id, user_id, role,"
+            " content, model_name, tokens, tokens_in, tokens_out,"
+            " created_at) VALUES (2, 1, 42, 'assistant', 'پاسخ قبلی',"
+            " 'm1', 5, 2, 3, ?)", (now,))
+        db.conn.commit()
+        bot.all_models = lambda: [model(1, 1)]
+        bot.maybe_summarize = lambda conv, cands: conv
+        seen = {}
+        bot.build_context = lambda conv, user=None, exclude_ids=None: (
+            seen.update(exclude_ids=exclude_ids) or [])
+        bot.attempt_model = lambda m, messages: (
+            seen.update(messages=messages) or ("ادامه متن", 7, 3, 4, False))
+        payload = {"kind": "chat", "text": "سلام", "conversation_id": 1,
+                   "saved_user_msg_id": 1, "answer_msg_id": 2,
+                   "action": "continue"}
+        bot.run_chat(user_row(), 42, payload, request_id=self.rid)
+        row = db.conn.execute(
+            "SELECT content, tokens FROM chat_messages WHERE id=2"
+        ).fetchone()
+        self.assertEqual(row[0], "پاسخ قبلی\nادامه متن")
+        self.assertEqual(row[1], 12)
+        self.assertEqual(seen["exclude_ids"], [1])  # answer kept in context
+        self.assertEqual(seen["messages"][-1]["content"], cb.CONTINUE_PROMPT)
+        self.assertEqual(payload["answer"]["content"], "ادامه متن")
+        # Regen replaces the same row and hides it from context.
+        bot.attempt_model = lambda m, messages: ("پاسخ تازه", 9, 4, 5, True)
+        payload2 = {"kind": "chat", "text": "سلام", "conversation_id": 1,
+                    "saved_user_msg_id": 1, "answer_msg_id": 2,
+                    "action": "regen"}
+        bot.run_chat(user_row(), 42, payload2, request_id=self.rid)
+        row = db.conn.execute(
+            "SELECT content, tokens, tokens_est FROM chat_messages"
+            " WHERE id=2").fetchone()
+        self.assertEqual(tuple(row), ("پاسخ تازه", 9, 9))
+        self.assertEqual(seen["exclude_ids"], [1, 2])
+        count = db.conn.execute(
+            "SELECT COUNT(*) FROM chat_messages WHERE role='assistant'"
+        ).fetchone()[0]
+        self.assertEqual(count, 1)  # no new assistant row
+        self.assertEqual(bot.today_usage(42)["messages"], 2)
+
+
+class Phase3DeleteUserTest(unittest.TestCase):
+    def _seed(self):
+        bot, db = sqlite_bot()
+        bot.ensure_schema()
+        now = int(time.time())
+        db.conn.execute(
+            "INSERT INTO chat_users (telegram_id, is_owner, enabled, mode,"
+            " allow_manual, created_at, last_seen_at)"
+            " VALUES (99, 0, 1, 'auto', 1, ?, ?)", (now, now))
+        db.conn.execute(
+            "INSERT INTO chat_conversations (id, user_id, title,"
+            " created_at, updated_at) VALUES (5, 99, 'x', ?, ?)",
+            (now, now))
+        db.conn.execute(
+            "INSERT INTO chat_messages (conversation_id, user_id, role,"
+            " content, created_at) VALUES (5, 99, 'user', 'سلام', ?)",
+            (now,))
+        db.conn.execute(
+            "INSERT INTO chat_profile_items (user_id, category, item,"
+            " created_at, updated_at)"
+            " VALUES (99, 'other', 'نکته', ?, ?)", (now, now))
+        db.conn.commit()
+        bot.record_usage(99, "m1", 1, 1, False)
+        bot.show_users = lambda *a: None
+        return bot, db
+
+    def test_delete_wipe_keeps_usage(self):
+        bot, db = self._seed()
+        bot.delete_user(42, 99, wipe=True)
+        for table in ("chat_users", "chat_messages", "chat_conversations",
+                      "chat_profile_items"):
+            count = db.conn.execute(
+                "SELECT COUNT(*) FROM %s WHERE %s=99"
+                % (table, "telegram_id" if table == "chat_users"
+                   else "user_id")).fetchone()[0]
+            self.assertEqual(count, 0, table)
+        self.assertEqual(bot.today_usage(99)["messages"], 1)  # kept
+
+    def test_delete_keep_only_user_row(self):
+        bot, db = self._seed()
+        bot.delete_user(42, 99, wipe=False)
+        self.assertIsNone(db.conn.execute(
+            "SELECT 1 FROM chat_users WHERE telegram_id=99").fetchone())
+        self.assertIsNotNone(db.conn.execute(
+            "SELECT 1 FROM chat_messages WHERE user_id=99").fetchone())
 
 
 class LauncherTest(unittest.TestCase):
