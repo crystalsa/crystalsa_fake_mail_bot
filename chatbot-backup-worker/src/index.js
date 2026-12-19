@@ -2329,25 +2329,60 @@ async function processUpdate(cfg, update) {
 
 // ------------------------------------------------------------------- failover
 
+/**
+ * Telegram only accepts secret_token values matching [A-Za-z0-9_-]{1,256};
+ * a user-chosen CHATBOT_WEBHOOK_SECRET with any other character makes
+ * setWebhook fail on every cron tick and failover never happens. Derive a
+ * Telegram-safe token from the configured secret instead of sending it raw.
+ * The webhook handler compares against this same derived value.
+ */
+export async function telegramSecretToken(webhookSecret) {
+  if (!webhookSecret) return "";
+  const digest = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(`chatbot-webhook-v1:${webhookSecret}`));
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Error text safe to store/log: never carries bot tokens or API keys. */
+export function sanitizeCronError(err) {
+  return String(err?.message || err || "unknown error")
+    .replace(/\d{5,}:[A-Za-z0-9_-]{20,}/g, "<bot-token>")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-…")
+    .slice(0, 200);
+}
+
 async function runCron(cfg) {
-  await ensureSchema(cfg.db);
-  await ensureOwner(cfg);
-  const heartbeatAt = await getState(cfg.db, "heartbeat_at");
-  const mode = (await getState(cfg.db, "active_mode")) || "primary";
-  const decision = failoverDecision({
-    now: nowSec(), heartbeatAt, mode, threshold: cfg.failoverAfter,
-  });
-  if (decision !== "takeover") return; // idle, or primary reclaims itself
-  if (!cfg.backupUrl || cfg.backupUrl.includes("REPLACE_ME")) return;
-  await tg(cfg, "setWebhook", {
-    url: `${cfg.backupUrl}/webhook`,
-    secret_token: cfg.webhookSecret || undefined,
-    allowed_updates: ["message", "callback_query"],
-    drop_pending_updates: false,
-  });
-  await setState(cfg.db, "active_mode", "backup");
-  await notifyOwner(cfg,
-    "🟡 سرور اصلی چت‌بات در دسترس نیست؛ پشتیبان روی Cloudflare فعال شد.");
+  try {
+    await ensureSchema(cfg.db);
+    await ensureOwner(cfg);
+    const heartbeatAt = await getState(cfg.db, "heartbeat_at");
+    const mode = (await getState(cfg.db, "active_mode")) || "primary";
+    const decision = failoverDecision({
+      now: nowSec(), heartbeatAt, mode, threshold: cfg.failoverAfter,
+    });
+    if (decision !== "takeover") return; // idle, or primary reclaims itself
+    if (!cfg.backupUrl || cfg.backupUrl.includes("REPLACE_ME")) return;
+    await tg(cfg, "setWebhook", {
+      url: `${cfg.backupUrl}/webhook`,
+      secret_token: await telegramSecretToken(cfg.webhookSecret) || undefined,
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: false,
+    });
+    await setState(cfg.db, "active_mode", "backup");
+    await setState(cfg.db, "cron_last_error", "");
+    await notifyOwner(cfg,
+      "🟡 سرور اصلی چت‌بات در دسترس نیست؛ پشتیبان روی Cloudflare فعال شد.");
+  } catch (err) {
+    // Record the failure in D1 so a stuck failover is diagnosable without
+    // Worker logs; the next cron tick retries the takeover.
+    const message = sanitizeCronError(err);
+    console.error("chatbot cron failed:", message);
+    try {
+      await setState(cfg.db, "cron_last_error", message);
+      await setState(cfg.db, "cron_last_error_at", nowSec());
+    } catch { /* D1 itself may be the failure */ }
+  }
 }
 
 function timingSafeEqual(a, b) {
@@ -2369,7 +2404,8 @@ export default {
     }
     if (url.pathname === "/webhook" && request.method === "POST") {
       const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
-      if (!cfg.webhookSecret || !timingSafeEqual(secret, cfg.webhookSecret)) {
+      if (!cfg.webhookSecret ||
+          !timingSafeEqual(secret, await telegramSecretToken(cfg.webhookSecret))) {
         return new Response("forbidden", { status: 403 });
       }
       let update;
@@ -2390,7 +2426,8 @@ export default {
 
   async scheduled(event, env, ctx) {
     const cfg = getConfig(env);
-    ctx.waitUntil(runCron(cfg).catch(() => {}));
+    ctx.waitUntil(runCron(cfg).catch((err) =>
+      console.error("chatbot cron failed:", sanitizeCronError(err))));
   },
 
   async queue(batch, env) {
@@ -2403,6 +2440,16 @@ export default {
         // be skipped anyway; ack to avoid poison-message loops. Never log
         // payloads (they may contain provider keys in flow messages).
         console.error("chatbot queue error:", String(err?.message || err).slice(0, 200));
+        // Never fail silently: tell the user (no internals), best-effort.
+        try {
+          const src = message.body?.message
+            || message.body?.callback_query?.message;
+          const chatId = src?.chat?.id;
+          if (chatId) {
+            await tgSend(cfg, chatId,
+              "⚠️ یک خطای داخلی پیش آمد و درخواستت انجام نشد. دوباره تلاش کن؛ اگر تکرار شد به مالک ربات خبر بده.");
+          }
+        } catch { /* best-effort only */ }
       }
       message.ack();
     }

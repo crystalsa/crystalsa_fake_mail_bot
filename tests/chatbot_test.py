@@ -410,6 +410,37 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(len(db.queries), 1)
         self.assertIn("RETURNING", db.queries[0][0])
 
+    def test_add_model_sql_valid_on_real_sqlite_and_idempotent(self):
+        # Regression: INSERT...SELECT ... ON CONFLICT is a SQLite syntax
+        # error, which silently broke manual model adding in production.
+        import sqlite3
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE chat_models (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " provider_id INTEGER, model_id TEXT, display_name TEXT,"
+            " priority INTEGER, created_at INTEGER,"
+            " UNIQUE(provider_id, model_id))")
+
+        def handler(sql, params):
+            cur = conn.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+
+        bot = make_bot(FakeDB(handler))
+        first = bot.add_model(1, "deepseek/deepseek-v4.1-flash-1214-free")
+        self.assertIsNotNone(first)
+        # Duplicate add: same id back, still one row.
+        self.assertEqual(
+            bot.add_model(1, "deepseek/deepseek-v4.1-flash-1214-free"),
+            first)
+        second = bot.add_model(1, "other/model")
+        self.assertNotEqual(second, first)
+        rows = conn.execute(
+            "SELECT model_id, priority FROM chat_models ORDER BY id"
+        ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["priority"] for r in rows], [1, 2])
+
 
 class _FakeResp:
     status = 200

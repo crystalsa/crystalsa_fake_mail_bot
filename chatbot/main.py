@@ -1396,12 +1396,16 @@ class Bot:
         if not model_id:
             return None
         # One round trip: priority computed in SQL, id via RETURNING.
+        # NB: SQLite rejects ON CONFLICT after INSERT...SELECT, so guard
+        # with WHERE NOT EXISTS instead (duplicate -> no row -> SELECT).
         row = self.db.one(
             "INSERT INTO chat_models (provider_id, model_id, display_name,"
             " priority, created_at) SELECT ?, ?, ?,"
-            " COALESCE(MAX(priority), 0) + 1, ? FROM chat_models"
-            " ON CONFLICT(provider_id, model_id) DO NOTHING RETURNING id",
-            [int(provider_id), model_id, model_id[:80], int(time.time())])
+            " (SELECT COALESCE(MAX(priority), 0) + 1 FROM chat_models), ?"
+            " WHERE NOT EXISTS (SELECT 1 FROM chat_models"
+            " WHERE provider_id=? AND model_id=?) RETURNING id",
+            [int(provider_id), model_id, model_id[:80], int(time.time()),
+             int(provider_id), model_id])
         if row:
             return int(row["id"])
         existing = self.db.one(
@@ -2838,6 +2842,21 @@ class Bot:
                         self.handle_update(update)
                     except Exception as e:
                         print("chatbot update error: %s" % short_error(str(e)))
+                        # Never fail silently: tell the user something
+                        # went wrong (no internals), best-effort.
+                        try:
+                            src = (update.get("message")
+                                   or (update.get("callback_query") or {})
+                                   .get("message") or {})
+                            chat_id = (src.get("chat") or {}).get("id")
+                            if chat_id:
+                                self.tg.send(
+                                    chat_id,
+                                    "⚠️ یک خطای داخلی پیش آمد و درخواستت "
+                                    "انجام نشد. دوباره تلاش کن؛ اگر تکرار "
+                                    "شد به مالک ربات خبر بده.")
+                        except Exception:
+                            pass
                     self._persist_last_update(update_id)
             except KeyboardInterrupt:
                 print("chatbot stopped")
