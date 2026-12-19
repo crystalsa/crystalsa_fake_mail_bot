@@ -1919,7 +1919,36 @@ class Bot:
             lines += ["• <code>%s</code>: %s"
                       % (html_escape(_clip(r.get("sender") or "", 40)),
                          fa_digits(r.get("c") or 0)) for r in senders]
-        self.tg.edit(chat_id, message_id, "\n".join(lines), back_keyboard())
+        # Rich Message first (user rule: rich always has priority);
+        # classic edit only as fallback.
+        rows_html = "".join(
+            "<tr><td>%s</td><td>%s</td></tr>" % (label, fa_digits(value))
+            for label, value in [
+                ("✉️ کل ایمیل‌ها", total), ("🔵 خوانده‌نشده", unread),
+                ("⭐ ستاره‌دار", starred), ("📬 آدرس‌های فعال", addrs),
+                ("📅 ۲۴ ساعت اخیر", today), ("📅 ۷ روز اخیر", week),
+                ("📅 ۳۰ روز اخیر", month)])
+        rich = ("<h2>📊 آمار ربات ایمیل</h2>"
+                "<table><tr><th>شاخص</th><th>تعداد</th></tr>%s</table>"
+                % rows_html)
+        if domains:
+            rich += ("<h3>🌐 به تفکیک دامنه</h3><table>"
+                     "<tr><th>دامنه</th><th>ایمیل</th></tr>%s</table>"
+                     % "".join(
+                         "<tr><td><code>%s</code></td><td>%s</td></tr>"
+                         % (html_escape(r.get("d") or ""),
+                            fa_digits(r.get("c") or 0)) for r in domains))
+        if senders:
+            rich += ("<h3>👤 فرستنده‌های برتر</h3><ul>%s</ul>"
+                     % "".join(
+                         "<li><code>%s</code>: %s</li>"
+                         % (html_escape(_clip(r.get("sender") or "", 40)),
+                            fa_digits(r.get("c") or 0)) for r in senders))
+        try:
+            self.tg.send_rich(chat_id, rich, back_keyboard())
+        except Exception:
+            self.tg.edit(chat_id, message_id, "\n".join(lines),
+                         back_keyboard())
 
     def check_expired_addresses(self, state):
         """Hourly: delete expired addresses and tell the owner."""

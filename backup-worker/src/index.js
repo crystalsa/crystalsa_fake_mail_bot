@@ -1432,6 +1432,37 @@ async function readAll(env, cfg, chatId, messageId, address) {
   }
 }
 
+export function formatStatsRich(s) {
+  const row = (label, value) =>
+    `<tr><td>${label}</td><td><b>${faDigits(value)}</b></td></tr>`;
+  let html = "<h2>📊 آمار ربات ایمیل</h2><table>" +
+    "<tr><th>شاخص</th><th>مقدار</th></tr>" +
+    row("✉️ کل ایمیل‌ها", s.total) +
+    row("🔵 خوانده‌نشده", s.unread) +
+    row("⭐ ستاره‌دار", s.starred) +
+    row("📬 آدرس‌های فعال", s.addresses) +
+    row("🕐 ۲۴ ساعت اخیر", s.today) +
+    row("📅 ۷ روز اخیر", s.week) +
+    row("🗓️ ۳۰ روز اخیر", s.month) +
+    "</table>";
+  if ((s.domains || []).length) {
+    html += "<h3>🌐 به تفکیک دامنه</h3><table>" +
+      "<tr><th>دامنه</th><th>ایمیل</th></tr>" +
+      s.domains.map((r) =>
+        `<tr><td><code>${htmlEscape(r.d || "")}</code></td>` +
+        `<td><b>${faDigits(r.c)}</b></td></tr>`).join("") +
+      "</table>";
+  }
+  if ((s.senders || []).length) {
+    html += "<h3>👤 فرستنده‌های برتر</h3><ul>" +
+      s.senders.map((r) =>
+        `<li><code>${htmlEscape(truncateText(r.sender || "", 40))}</code>: ` +
+        `<b>${faDigits(r.c)}</b></li>`).join("") +
+      "</ul>";
+  }
+  return html;
+}
+
 async function showStats(env, cfg, chatId, messageId) {
   try {
     await ensureAddresses(env, cfg);
@@ -1476,7 +1507,15 @@ async function showStats(env, cfg, chatId, messageId) {
         text += `\n• <code>${htmlEscape(truncateText(r.sender || "", 40))}</code>: ${faDigits(r.c)}`;
       }
     }
-    await tgEdit(cfg, chatId, messageId, text, backKeyboard());
+    // Rich Message first (standing rule); classic text only as fallback.
+    try {
+      await tgSendRich(cfg, chatId, formatStatsRich({
+        total, unread, starred, addresses, today, week, month,
+        domains: domains || [], senders: senders || [],
+      }), backKeyboard());
+    } catch (richErr) {
+      await tgEdit(cfg, chatId, messageId, text, backKeyboard());
+    }
   } catch (err) {
     await tgEdit(cfg, chatId, messageId,
       `⚠️ گرفتن آمار ناموفق بود:\n<code>${htmlEscape(err.message || err)}</code>`,

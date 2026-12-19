@@ -8,7 +8,7 @@ import {
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
   validLocalPart, emailKeyboard, sanitizeFilename, blockRemoteImages,
   truncateText, wispbyteDaysLeft, extractOtpCode, senderKey,
-  parsePendingCustomName,
+  parsePendingCustomName, formatStatsRich,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -425,4 +425,18 @@ test("ensureAddresses: imported flag stops resurrection", async () => {
   await mod.ensureAddresses(m.env, { domains: [] });
   assert.deepEqual(m.inserts, ["old@x.ir"]);
   assert.equal(m.state.addresses_imported, "1");
+});
+
+test("formatStatsRich builds tables with Persian digits", () => {
+  const html = formatStatsRich({
+    total: 13, unread: 2, starred: 1, addresses: 3,
+    today: 4, week: 5, month: 6,
+    domains: [{ d: "crystalsa.ir", c: 7 }],
+    senders: [{ sender: "a@example.com", c: 3 }],
+  });
+  assert.match(html, /<h2>📊 آمار ربات ایمیل<\/h2>/);
+  assert.match(html, /<table>/);
+  assert.match(html, /۱۳/);
+  assert.match(html, /crystalsa\.ir/);
+  assert.match(html, /a@example\.com/);
 });
