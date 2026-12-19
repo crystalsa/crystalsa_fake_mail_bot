@@ -19,6 +19,8 @@ const PENDING_TTL = 900; // 15 minutes
 export const PROGRESS_DEADLINE_MS = 60000;
 const OVERALL_CAP_MS = 300000;
 const NONSTREAM_CAP_MS = 120000;
+export const IMAGE_GEN_TIMEOUT_MS = 180000;
+export const TG_TIMEOUT_MS = 35000;
 const CAP_TEST_PROGRESS_MS = 60000;
 const CAP_TEST_OVERALL_MS = 120000;
 const CAP_TEST_MAX_TOKENS = 256;
@@ -34,6 +36,19 @@ const SYSTEM_PROMPT =
 export function htmlEscape(text) {
   return String(text ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Escape a name/error for interpolation into our markdown screens. */
+export function mdSafe(text) {
+  return String(text ?? "").replace(/([\\`*_~\[\]()#])/g, "\\$1");
+}
+/** Names inside `code spans`: a backtick would break the span. */
+export function codeSafe(text) {
+  return String(text ?? "").replace(/`/g, "'");
+}
+export function truncateDisplay(text, max = 80) {
+  const s = String(text ?? "");
+  return s.length <= max ? s : truncateText(s, max - 1);
 }
 
 export function truncateText(text, max) {
@@ -54,6 +69,12 @@ function safeCut(text, cut) {
   const semi = text.lastIndexOf(";", cut - 1);
   if (amp > semi && cut - amp <= 12 && amp > 0) cut = amp;
   return Math.max(1, cut);
+}
+
+/** Classic-fallback chunks: escaped plain text, so no HTML tag can be
+ *  split; chunkText's safeCut also avoids splitting entities/surrogates. */
+export function classicAnswerChunks(text, limit = MAX_TG_LEN) {
+  return chunkText(htmlEscape(text), limit);
 }
 
 export function chunkText(text, limit = MAX_TG_LEN) {
@@ -99,12 +120,28 @@ export function needsSummary(messageCount, totalChars) {
  * Classify a provider failure and its cooldown.
  * kind: quota | auth | notfound | server | network | timeout | empty
  */
+export function clampRetryAfter(sec) {
+  const v = Number(sec) || 0;
+  return v > 0 ? Math.max(60, Math.min(86400, Math.round(v))) : 0;
+}
+
 export function classifyError(status, message = "", retryAfterSec = 0) {
   const msg = String(message || "").toLowerCase();
-  if (status === 429 || msg.includes("rate limit") || msg.includes("quota")) {
-    return { kind: "quota", cooldownSec: retryAfterSec > 0 ? retryAfterSec : 1800 };
+  const retry = clampRetryAfter(retryAfterSec);
+  // Quota/balance first: a 403 about balance is quota, not bad credentials.
+  if (msg.includes("insufficient_quota") || msg.includes("insufficient quota") ||
+      msg.includes("insufficient balance") || msg.includes("insufficient_balance") ||
+      msg.includes("balance") || msg.includes("billing")) {
+    return { kind: "quota", cooldownSec: retry || 86400 };
   }
-  if (status === 401 || status === 403) return { kind: "auth", cooldownSec: 86400 };
+  if (status === 429 || msg.includes("rate limit") || msg.includes("quota")) {
+    return { kind: "quota", cooldownSec: retry || 1800 };
+  }
+  if (status === 401 || status === 403 || msg.includes("permission") ||
+      msg.includes("unauthorized") || msg.includes("invalid api key") ||
+      msg.includes("authentication")) {
+    return { kind: "auth", cooldownSec: 86400 };
+  }
   if (status === 404) return { kind: "notfound", cooldownSec: 86400 };
   if (msg.includes("timeout") || msg.includes("deadline")) {
     return { kind: "timeout", cooldownSec: 300 };
@@ -139,6 +176,7 @@ export function errorReasonFa(kind) {
     timeout: "پاسخ نداد یا گیر کرد",
     empty: "پاسخ خالی برگرداند",
     server: "خطای سرور یا شبکه",
+    setup: "خطای تنظیمات (کلید/آدرس)",
   }[kind] || "خطا";
 }
 
@@ -186,8 +224,52 @@ export function failoverDecision({ now, heartbeatAt, mode, threshold }) {
   const hb = Number(heartbeatAt) || 0;
   const stale = !hb || now - hb > threshold;
   if (stale && mode !== "backup") return "takeover";
+  // Already backup but heartbeat still stale: periodically re-assert the
+  // webhook (idempotent) instead of idling forever if it was lost.
+  if (stale && mode === "backup") return "reassert";
   if (!stale && mode === "backup") return "handback_wait";
   return "idle";
+}
+
+/** Primary clamps its threshold to >=30 with a 30s heartbeat; the backup
+ *  uses max(60, value) so the two never fight over a just-missed beat. */
+export function clampFailoverThreshold(value) {
+  const v = Number(value);
+  return Math.max(60, Number.isFinite(v) && v > 0 ? v : 90);
+}
+
+export function clampPage(page, total, per) {
+  const totalPages = Math.max(1, Math.ceil((Number(total) || 0) / per));
+  const p = Math.floor(Number(page)) || 0;
+  return Math.max(0, Math.min(totalPages - 1, p));
+}
+
+export function parseDesired(v) {
+  return v === "0" ? 0 : v === "1" ? 1 : null;
+}
+
+export function isSensitivePending(kind) {
+  return kind === "add_provider_key" ||
+    String(kind || "").startsWith("edit_provider_key:");
+}
+
+export function isExtractableDocument(name = "", mime = "") {
+  return isTextLike(name, mime) || mime === "application/pdf" ||
+    String(name).toLowerCase().endsWith(".pdf");
+}
+
+/** Bounded summary batch: oldest messages first, stop before the char
+ *  budget so summary_upto_id only advances past included messages. */
+export function selectSummaryBatch(rows, maxChars = 30000, perMsg = 2000) {
+  const included = [];
+  let chars = 0;
+  for (const row of rows || []) {
+    const cost = Math.min(String(row.content || "").length, perMsg) + 12;
+    if (included.length && chars + cost > maxChars) break;
+    included.push(row);
+    chars += cost;
+  }
+  return included;
 }
 
 // Callback data: short prefixes, numeric ids only, <= 64 bytes. Identical
@@ -201,25 +283,26 @@ export const CB = {
   convRename: (id) => `conv:r:${id}`, convDel: (id) => `conv:d:${id}`,
   convDelYes: (id) => `conv:dy:${id}`,
   providers: (p) => `providers:${p}`, provider: (id) => `prov:${id}`,
-  providerToggle: (id) => `prov:t:${id}`, providerKey: (id) => `prov:key:${id}`,
+  providerToggle: (id, desired) => `prov:t:${id}` + (desired === undefined ? "" : `:${desired}`), providerKey: (id) => `prov:key:${id}`,
   providerBase: (id) => `prov:base:${id}`,
   providerModels: (id) => `prov:models:${id}`,
   providerDel: (id) => `prov:d:${id}`, providerDelYes: (id) => `prov:dy:${id}`,
   provModelsPage: (pid, p) => `pm:p:${pid}:${p}`,
-  provModelToggle: (pid, idx) => `pm:t:${pid}:${idx}`,
+  provModelToggle: (pid, idx, desired) => `pm:t:${pid}:${idx}` + (desired === undefined ? "" : `:${desired}`),
   provModelsDone: (pid) => `pm:ok:${pid}`,
   provManual: (pid) => `prov:manual:${pid}`,
   modelsList: (p) => `models:${p}`, model: (id) => `model:${id}`,
-  modelToggle: (id) => `model:t:${id}`, modelUp: (id) => `model:up:${id}`,
+  modelToggle: (id, desired) => `model:t:${id}` + (desired === undefined ? "" : `:${desired}`), modelUp: (id) => `model:up:${id}`,
   modelDown: (id) => `model:dn:${id}`,
-  modelCap: (id, cap) => `model:cap:${id}:${cap}`,
+  modelCap: (id, cap, desired) => `model:cap:${id}:${cap}` + (desired === undefined ? "" : `:${desired}`),
   modelTest: (id) => `model:test:${id}`,
   modelTestGen: (id) => `model:igt:${id}`,
   modelTestGenYes: (id) => `model:igty:${id}`,
   modelRename: (id) => `model:ren:${id}`,
   modelDel: (id) => `model:d:${id}`, modelDelYes: (id) => `model:dy:${id}`,
   users: (p) => `users:${p}`, user: (id) => `user:${id}`,
-  userToggle: (id) => `user:t:${id}`, userManual: (id) => `user:am:${id}`,
+  userToggle: (id, desired) => `user:t:${id}` + (desired === undefined ? "" : `:${desired}`),
+  userManual: (id, desired) => `user:am:${id}` + (desired === undefined ? "" : `:${desired}`),
   userDel: (id) => `user:d:${id}`, userDelYes: (id) => `user:dy:${id}`,
   selectList: (p) => `selmodel:${p}`, selectModel: (id) => `sel:${id}`,
   retry: (id) => `retry:${id}`, mediaSwitch: (id) => `media:go:${id}`,
@@ -235,7 +318,8 @@ export function callbackBytes(data) {
 function inlineRich(escaped) {
   const stash = [];
   const keep = (html) => `\u0001${stash.push(html) - 1}\u0002`;
-  let s = escaped.replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${c}</code>`));
+  let s = escaped.replace(/\\([\\`*_~\[\]()#])/g, (_, c) => keep(c));
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${c}</code>`));
   s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
     (_, t, u) => keep(`<a href="${u.replace(/"/g, "&quot;")}">${t}</a>`));
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
@@ -452,32 +536,66 @@ export async function decryptSecret(material, stored) {
 /** Incremental SSE parser: feed text chunks, get parsed JSON events. */
 export function createSseParser() {
   let buffer = "";
+  const parseLine = (line, events) => {
+    const clean = line.replace(/\r$/, "");
+    if (!clean.startsWith("data:")) return;
+    const data = clean.slice(5).trim();
+    if (!data || data === "[DONE]") return;
+    try { events.push(JSON.parse(data)); } catch { /* partial line */ }
+  };
   return {
     push(chunk) {
       buffer += chunk;
       const events = [];
       let idx;
       while ((idx = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        parseLine(buffer.slice(0, idx), events);
         buffer = buffer.slice(idx + 1);
-        if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === "[DONE]") continue;
-        try { events.push(JSON.parse(data)); } catch { /* partial line */ }
       }
+      return events;
+    },
+    /** EOF: parse a final line that arrived without a trailing newline. */
+    flush() {
+      const events = [];
+      if (buffer) parseLine(buffer, events);
+      buffer = "";
       return events;
     },
   };
 }
 
-export function streamDeltaText(event) {
-  const choice = event?.choices?.[0];
-  const content = choice?.delta?.content ?? choice?.message?.content ?? "";
+function contentPartsText(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    return content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("");
+    return content.map((p) => (typeof p === "string" ? p
+      : p?.text || p?.content || "")).join("");
   }
   return "";
+}
+
+export function streamDeltaText(event) {
+  const choice = event?.choices?.[0];
+  return contentPartsText(choice?.delta?.content ?? choice?.message?.content ?? "");
+}
+
+/** Only real content/reasoning counts as progress; keepalive comments,
+ *  role-only deltas, empty chunks and usage-only events do not. */
+export function streamHasActivity(event) {
+  const delta = event?.choices?.[0]?.delta || {};
+  return Boolean(
+    contentPartsText(delta.content) ||
+    contentPartsText(delta.reasoning_content) ||
+    contentPartsText(delta.reasoning));
+}
+
+export function streamEventError(event) {
+  const err = event?.error;
+  if (!err) return null;
+  const status = Number(err.status || err.code);
+  return {
+    status: status >= 400 && status < 600 ? status : 0,
+    message: String(err.message || err.type || "stream error"),
+  };
 }
 
 export function usageTokens(usage) {
@@ -518,9 +636,21 @@ export async function extractPdfText(bytes) {
     const raw = new Uint8Array([...content].map((c) => c.charCodeAt(0) & 0xff));
     try {
       const ds = new DecompressionStream("deflate");
-      const decompressed = await new Response(
-        new Blob([raw]).stream().pipeThrough(ds)).arrayBuffer();
-      content = new TextDecoder("latin1").decode(decompressed);
+      const reader = new Blob([raw]).stream().pipeThrough(ds).getReader();
+      const parts = [];
+      let total = 0;
+      const CAP = 5 * 1024 * 1024; // decompression-bomb guard per stream
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > CAP) { try { await reader.cancel(); } catch { /* capped */ } break; }
+        parts.push(value);
+      }
+      const merged = new Uint8Array(parts.reduce((n, c) => n + c.byteLength, 0));
+      let off = 0;
+      for (const c of parts) { merged.set(c, off); off += c.byteLength; }
+      content = new TextDecoder("latin1").decode(merged);
     } catch { /* uncompressed stream: use as-is */ }
     for (const tm of content.matchAll(/\((?:\\.|[^()\\])*\)\s*Tj/g)) {
       texts.push(unescapePdfString(tm[0].slice(1, tm[0].lastIndexOf(")"))));
@@ -544,13 +674,14 @@ function unescapePdfString(s) {
 // ------------------------------------------------------------------- config
 
 function getConfig(env) {
+  const trim = (v) => String(v || "").trim();
   return {
-    token: env.CHATBOT_BOT_TOKEN || "",
+    token: trim(env.CHATBOT_BOT_TOKEN),
     ownerId: Number(env.OWNER_ID) || 0,
-    encMaterial: env.CHATBOT_ENCRYPTION_KEY || env.CHATBOT_BOT_TOKEN || "",
-    webhookSecret: env.CHATBOT_WEBHOOK_SECRET || "",
-    backupUrl: String(env.BACKUP_WORKER_URL || "").replace(/\/+$/, ""),
-    failoverAfter: Number(env.FAILOVER_AFTER_SECONDS) || 90,
+    encMaterial: trim(env.CHATBOT_ENCRYPTION_KEY) || trim(env.CHATBOT_BOT_TOKEN),
+    webhookSecret: trim(env.CHATBOT_WEBHOOK_SECRET),
+    backupUrl: trim(env.BACKUP_WORKER_URL).replace(/\/+$/, ""),
+    failoverAfter: clampFailoverThreshold(env.FAILOVER_AFTER_SECONDS),
     db: env.DB,
     queue: env.CHAT_QUEUE || null,
   };
@@ -596,6 +727,10 @@ const SCHEMA = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
      conversation_id INTEGER, payload TEXT, status TEXT,
      created_at INTEGER, updated_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_update_claims (
+     update_id INTEGER PRIMARY KEY, status TEXT, claimed_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_user_locks (
+     user_id INTEGER PRIMARY KEY, token TEXT, expires_at INTEGER)`,
   `CREATE INDEX IF NOT EXISTS chat_messages_conv ON chat_messages(conversation_id, id)`,
   `CREATE INDEX IF NOT EXISTS chat_conversations_user ON chat_conversations(user_id, updated_at)`,
 ];
@@ -647,11 +782,19 @@ async function getUser(cfg, telegramId) {
 }
 
 async function setPending(cfg, userId, kind, data = {}) {
+  // A pending API-key entry is never silently replaced by another
+  // ask-text flow; the user must finish or cancel it first.
+  const existing = await getPending(cfg, userId).catch(() => null);
+  if (existing && isSensitivePending(existing.kind) &&
+      !isSensitivePending(kind)) {
+    return false;
+  }
   await dbRun(cfg.db,
     `INSERT INTO chat_pending(user_id,kind,data,expires_at) VALUES(?,?,?,?)
      ON CONFLICT(user_id) DO UPDATE SET kind=excluded.kind,
        data=excluded.data, expires_at=excluded.expires_at`,
     userId, kind, JSON.stringify(data), nowSec() + PENDING_TTL);
+  return true;
 }
 async function getPending(cfg, userId) {
   const row = await dbFirst(cfg.db, "SELECT * FROM chat_pending WHERE user_id=?", userId);
@@ -676,12 +819,6 @@ async function listModels(cfg) {
      ORDER BY m.priority ASC, m.id ASC LIMIT 200`);
 }
 
-async function nextPriority(cfg) {
-  const row = await dbFirst(cfg.db,
-    "SELECT COALESCE(MAX(priority),0)+1 AS p FROM chat_models");
-  return Number(row?.p) || 1;
-}
-
 // ----------------------------------------------------------------- telegram
 
 async function tg(cfg, method, payload) {
@@ -689,6 +826,7 @@ async function tg(cfg, method, payload) {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(TG_TIMEOUT_MS),
   });
   const data = await res.json().catch(() => ({}));
   if (!data.ok) {
@@ -832,6 +970,7 @@ async function showProviders(cfg, chatId, page, messageId) {
   const per = 10;
   const total = Number((await dbFirst(cfg.db,
     "SELECT COUNT(*) AS c FROM chat_providers"))?.c) || 0;
+  page = clampPage(page, total, per);
   const rows = await dbAll(cfg.db,
     `SELECT p.*, (SELECT COUNT(*) FROM chat_models m WHERE m.provider_id=p.id) AS model_count
      FROM chat_providers p ORDER BY p.id ASC LIMIT ? OFFSET ?`,
@@ -854,13 +993,15 @@ async function showProvider(cfg, chatId, providerId, messageId) {
     "SELECT display_name, priority FROM chat_models WHERE provider_id=? ORDER BY priority LIMIT 20",
     providerId);
   const modelLines = models.length
-    ? models.map((m) => `- ${faNum(m.priority)}. ${m.display_name}`).join("\n")
+    ? models.map((m) => `- ${faNum(m.priority)}. ${mdSafe(m.display_name)}`).join("\n")
     : "مدلی ندارد.";
   await showScreen(cfg, chatId,
-    `# 🏢 ${p.name}\n\nآدرس: \`${p.base_url}\`\nوضعیت: **${Number(p.enabled) ? "فعال" : "غیرفعال"}**\nکلید API: 🔒 ذخیره‌شده (نمایش داده نمی‌شود)\n\n## مدل‌ها\n${modelLines}`,
+    `# 🏢 ${mdSafe(p.name)}\n\nآدرس: \`${codeSafe(p.base_url)}\`\nوضعیت: **${Number(p.enabled) ? "فعال" : "غیرفعال"}**\nکلید API: 🔒 ذخیره‌شده (نمایش داده نمی‌شود)\n\n## مدل‌ها\n${modelLines}`,
     kb([
       [btn("➕ افزودن مدل", CB.providerModels(p.id)),
-       btn(Number(p.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن", CB.providerToggle(p.id))],
+       btn("✏️ افزودن دستی مدل", CB.provManual(p.id))],
+      [btn(Number(p.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن",
+         CB.providerToggle(p.id, Number(p.enabled) ? 0 : 1))],
       [btn("✏️ تغییر آدرس", CB.providerBase(p.id)), btn("🔑 تعویض کلید", CB.providerKey(p.id))],
       [btn("🗑️ حذف ارائه‌دهنده", CB.providerDel(p.id))],
       [btn("🔙 ارائه‌دهنده‌ها", CB.providers(0)), ...homeRow()],
@@ -871,6 +1012,7 @@ async function showModelsList(cfg, chatId, page, messageId) {
   const per = 10;
   const total = Number((await dbFirst(cfg.db,
     "SELECT COUNT(*) AS c FROM chat_models"))?.c) || 0;
+  page = clampPage(page, total, per);
   const rows = await dbAll(cfg.db,
     `SELECT m.*, p.name AS provider_name, p.enabled AS provider_enabled
      FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id
@@ -900,18 +1042,20 @@ async function showModel(cfg, chatId, modelId, messageId) {
     `${Number(m[CAP_COLUMN[key]]) ? "✅" : "❌"} ${label}`).join("  ");
   const cooldown = Number(m.cooldown_until) > nowSec()
     ? `\n⏳ در استراحت تا ${jalaliDate(Number(m.cooldown_until))}` : "";
-  const lastError = m.last_error ? `\nآخرین خطا: ${truncateText(m.last_error, 120)}` : "";
+  const lastError = m.last_error ? `\nآخرین خطا: ${mdSafe(truncateText(m.last_error, 120))}` : "";
   const capButtons = [];
   for (let i = 0; i < CAP_LABELS.length; i += 3) {
     capButtons.push(CAP_LABELS.slice(i, i + 3).map(([code, key, label]) => btn(
-      `${Number(m[CAP_COLUMN[key]]) ? "✅" : "❌"} ${label}`, CB.modelCap(m.id, code))));
+      `${Number(m[CAP_COLUMN[key]]) ? "✅" : "❌"} ${label}`,
+      CB.modelCap(m.id, code, Number(m[CAP_COLUMN[key]]) ? 0 : 1))));
   }
   await showScreen(cfg, chatId,
-    `# ${faNum(m.priority)}. ${m.display_name}\n\n` +
-    `ارائه‌دهنده: **${m.provider_name}**\nشناسه مدل: \`${m.model_id}\`\n` +
+    `# ${faNum(m.priority)}. ${mdSafe(m.display_name)}\n\n` +
+    `ارائه‌دهنده: **${mdSafe(m.provider_name)}**\nشناسه مدل: \`${codeSafe(m.model_id)}\`\n` +
     `وضعیت: **${Number(m.enabled) ? "فعال" : "غیرفعال"}**${cooldown}${lastError}\n\nقابلیت‌ها: ${caps}`,
     kb([
-      [btn(Number(m.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن", CB.modelToggle(m.id)),
+      [btn(Number(m.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن",
+         CB.modelToggle(m.id, Number(m.enabled) ? 0 : 1)),
        btn("⬆️ بالاتر", CB.modelUp(m.id)), btn("⬇️ پایین‌تر", CB.modelDown(m.id))],
       ...capButtons,
       [btn("🧪 تست قابلیت‌ها", CB.modelTest(m.id)),
@@ -922,7 +1066,7 @@ async function showModel(cfg, chatId, modelId, messageId) {
 }
 
 async function fetchProviderModelIds(cfg, provider) {
-  const apiKey = await decryptSecret(cfg.encMaterial, provider.api_key_enc);
+  const apiKey = await decryptProviderKey(cfg, provider.api_key_enc);
   const res = await fetch(`${provider.base_url}/models`, {
     headers: { authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(20000),
@@ -939,15 +1083,15 @@ async function fetchProviderModelIds(cfg, provider) {
 /** After adding a provider (or pressing add-models): list or manual entry. */
 async function startProviderModelsFlow(cfg, chatId, userId, provider, messageId = null) {
   await showScreen(cfg, chatId,
-    `# 🏢 ${provider.name}\n\nدر حال گرفتن فهرست مدل‌ها از ارائه‌دهنده…`,
+    `# 🏢 ${mdSafe(provider.name)}\n\nدر حال گرفتن فهرست مدل‌ها از ارائه‌دهنده…`,
     kb([cancelRow()]), messageId);
   let ids;
   try {
     ids = await fetchProviderModelIds(cfg, provider);
-  } catch {
+  } catch (err) {
     await setPending(cfg, userId, `add_model_manual:${provider.id}`, {});
     await showScreen(cfg, chatId,
-      `# 🏢 ${provider.name}\n\nفهرست مدل‌ها گرفته نشد. شناسه مدل (model_id) را بفرست تا دستی اضافه کنم.`,
+      `# 🏢 ${mdSafe(provider.name)}\n\nفهرست مدل‌ها گرفته نشد (${mdSafe(truncateText(err.message, 120))}). شناسه مدل (model_id) را بفرست تا دستی اضافه کنم.`,
       kb([cancelRow()]));
     return;
   }
@@ -968,11 +1112,13 @@ async function showProviderModelsPage(cfg, chatId, userId, providerId, page, mes
   const selected = pending.data.selected || [];
   const existing = pending.data.existing || [];
   const per = 10;
+  page = clampPage(page, ids.length, per);
   const totalPages = Math.ceil(ids.length / per);
   const buttons = ids.slice(page * per, page * per + per).map((id, i) => {
     const idx = page * per + i;
     const mark = existing.includes(id) ? "✔️" : selected.includes(idx) ? "✅" : "⬜";
-    return [btn(`${mark} ${truncateText(id, 44)}`, CB.provModelToggle(providerId, idx))];
+    return [btn(`${mark} ${truncateText(id, 44)}`,
+      CB.provModelToggle(providerId, idx, selected.includes(idx) ? 0 : 1))];
   });
   if (totalPages > 1) {
     buttons.push(pageRow(page, totalPages, (p) => CB.provModelsPage(providerId, p)));
@@ -988,10 +1134,11 @@ async function showProviderModelsPage(cfg, chatId, userId, providerId, page, mes
 }
 
 async function addModelRow(cfg, providerId, modelId) {
-  const priority = await nextPriority(cfg);
+  // Priority computed inside the INSERT: no read-then-write race.
   await dbRun(cfg.db,
     `INSERT OR IGNORE INTO chat_models(provider_id,model_id,display_name,priority,created_at)
-     VALUES(?,?,?,?,?)`, providerId, modelId, modelId, priority, nowSec());
+     SELECT ?,?,?,COALESCE(MAX(priority),0)+1,? FROM chat_models`,
+    providerId, modelId, truncateDisplay(modelId, 80), nowSec());
 }
 
 // ---------------------------------------------------------- user management
@@ -1000,6 +1147,7 @@ async function showUsers(cfg, chatId, page, messageId) {
   const per = 10;
   const total = Number((await dbFirst(cfg.db,
     "SELECT COUNT(*) AS c FROM chat_users"))?.c) || 0;
+  page = clampPage(page, total, per);
   const rows = await dbAll(cfg.db,
     `SELECT * FROM chat_users ORDER BY is_owner DESC, telegram_id ASC
      LIMIT ? OFFSET ?`, per, page * per);
@@ -1020,8 +1168,10 @@ async function showUserDetail(cfg, chatId, telegramId, messageId) {
   const buttons = [];
   if (!isOwner) {
     buttons.push([
-      btn(Number(u.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن", CB.userToggle(telegramId)),
-      btn(`انتخاب دستی مدل: ${Number(u.allow_manual) ? "✅" : "❌"}`, CB.userManual(telegramId)),
+      btn(Number(u.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن",
+        CB.userToggle(telegramId, Number(u.enabled) ? 0 : 1)),
+      btn(`انتخاب دستی مدل: ${Number(u.allow_manual) ? "✅" : "❌"}`,
+        CB.userManual(telegramId, Number(u.allow_manual) ? 0 : 1)),
     ]);
     buttons.push([btn("🗑️ حذف کاربر", CB.userDel(telegramId))]);
   }
@@ -1062,6 +1212,7 @@ async function showConversations(cfg, chatId, user, page, messageId) {
   const total = Number((await dbFirst(cfg.db,
     "SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id=?",
     user.telegram_id))?.c) || 0;
+  page = clampPage(page, total, per);
   const rows = await dbAll(cfg.db,
     `SELECT * FROM chat_conversations WHERE user_id=?
      ORDER BY updated_at DESC LIMIT ? OFFSET ?`, user.telegram_id, per, page * per);
@@ -1088,7 +1239,7 @@ async function showConversation(cfg, chatId, user, convId, messageId) {
   const count = Number((await dbFirst(cfg.db,
     "SELECT COUNT(*) AS c FROM chat_messages WHERE conversation_id=?", convId))?.c) || 0;
   await showScreen(cfg, chatId,
-    `# 💬 ${conv.title || "بدون عنوان"}\n\n${faNum(count)} پیام · ${jalaliDate(conv.updated_at)}\n\nاین گفت‌وگو فعال شد؛ پیام بعدی‌ات همین‌جا ادامه پیدا می‌کند.`,
+    `# 💬 ${mdSafe(conv.title || "بدون عنوان")}\n\n${faNum(count)} پیام · ${jalaliDate(conv.updated_at)}\n\nاین گفت‌وگو فعال شد؛ پیام بعدی‌ات همین‌جا ادامه پیدا می‌کند.`,
     kb([
       [btn("✏️ تغییر نام", CB.convRename(convId)), btn("🗑️ حذف", CB.convDel(convId))],
       [btn("🔙 گفت‌وگوها", CB.convList(0)), ...homeRow()],
@@ -1101,6 +1252,7 @@ async function showSelectModel(cfg, chatId, user, page, messageId) {
   const per = 10;
   const models = (await listModels(cfg)).filter(
     (m) => Number(m.enabled) === 1 && Number(m.provider_enabled) === 1);
+  page = clampPage(page, models.length, per);
   const totalPages = Math.max(1, Math.ceil(models.length / per));
   const buttons = [[btn(
     `${user.mode === "auto" ? "✅ " : ""}🔄 اتوماتیک (قوی‌ترین مدل موجود)`, CB.selectAuto)]];
@@ -1127,13 +1279,28 @@ class ProviderError extends Error {
   }
 }
 
+/** Local setup problem (undecryptable key etc.): reported, never cooled down. */
+class SetupError extends Error {
+  constructor(message) { super(message); this.isSetup = true; }
+}
+
+async function decryptProviderKey(cfg, enc) {
+  try {
+    return await decryptSecret(cfg.encMaterial, enc);
+  } catch {
+    throw new SetupError("کلید API ارائه‌دهنده قابل خواندن نیست (خطای تنظیمات/رمزنگاری).");
+  }
+}
+
 function parseRetryAfter(res) {
   const v = Number(res.headers.get("retry-after"));
   return Number.isFinite(v) && v > 0 ? v : 0;
 }
 
-async function providerFetch(cfg, model, path, body, timeoutMs) {
-  const apiKey = await decryptSecret(cfg.encMaterial, model.api_key_enc);
+async function providerFetch(cfg, model, path, body, timeoutMs, signal = null) {
+  const apiKey = await decryptProviderKey(cfg, model.api_key_enc);
+  const signals = [AbortSignal.timeout(timeoutMs)];
+  if (signal) signals.push(signal);
   return fetch(`${model.base_url}${path}`, {
     method: "POST",
     headers: {
@@ -1141,7 +1308,8 @@ async function providerFetch(cfg, model, path, body, timeoutMs) {
       authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signals.length > 1 && AbortSignal.any
+      ? AbortSignal.any(signals) : signals[0],
   });
 }
 
@@ -1172,13 +1340,29 @@ async function attemptChat(cfg, model, messages,
     const body = { ...base, stream: true };
     if (includeUsage) body.stream_options = { include_usage: true };
     if (search) body.web_search_options = {};
+    // The progress deadline starts BEFORE response headers: a provider
+    // that hangs before answering counts against the same 60s.
+    const started = Date.now();
+    let lastActivity = started;
+    const controller = new AbortController();
+    let progressTimedOut = false;
+    const armProgressTimer = () => setTimeout(() => {
+      progressTimedOut = true;
+      controller.abort();
+    }, Math.max(1, progressDeadlineMs - (Date.now() - lastActivity)));
+    let progressTimer = armProgressTimer();
     let res;
     try {
-      res = await providerFetch(cfg, model, "/chat/completions", body, overallCapMs);
+      res = await providerFetch(cfg, model, "/chat/completions", body,
+        overallCapMs, controller.signal);
     } catch (err) {
+      clearTimeout(progressTimer);
+      if (err.isSetup) throw err;
+      if (progressTimedOut) throw new ProviderError(0, "timeout: no progress");
       throw new ProviderError(0, `network: ${err.message}`);
     }
     if (!res.ok) {
+      clearTimeout(progressTimer);
       const message = await readErrorBody(res);
       const lower = message.toLowerCase();
       if (search && lower.includes("web_search")) {
@@ -1190,51 +1374,65 @@ async function attemptChat(cfg, model, messages,
         includeUsage = false;
         continue;
       }
-      if ([400, 404, 422].includes(res.status) && lower.includes("stream")) {
+      // Definitive stream rejection: one non-stream retry (120s cap).
+      // 404/auth/quota are not stream problems and never fall back.
+      if ([400, 422].includes(res.status)) {
         return attemptChatNonStream(cfg, model, messages, search,
-          { maxTokens, timeoutMs: overallCapMs });
+          { maxTokens, timeoutMs: NONSTREAM_CAP_MS });
       }
       throw new ProviderError(res.status, message, parseRetryAfter(res));
     }
-    // Stream: 60s to first token, 60s no-progress thereafter.
+    if (!res.body) {
+      clearTimeout(progressTimer);
+      throw new ProviderError(0, "empty response");
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const parser = createSseParser();
     let text = "";
     let tokens = 0;
-    const started = Date.now();
+    const handleEvents = (events) => {
+      for (const event of events) {
+        const streamErr = streamEventError(event);
+        if (streamErr) {
+          throw new ProviderError(streamErr.status, streamErr.message);
+        }
+        if (streamHasActivity(event)) {
+          // Only content/reasoning resets the deadline; keepalive or
+          // empty chunks leave the timer running.
+          lastActivity = Date.now();
+          clearTimeout(progressTimer);
+          progressTimer = armProgressTimer();
+        }
+        text += streamDeltaText(event);
+        tokens = Math.max(tokens, usageTokens(event.usage));
+      }
+    };
     try {
       for (;;) {
         if (Date.now() - started > overallCapMs) {
           throw new ProviderError(0, "timeout: overall cap");
         }
-        let timer;
-        const chunk = await Promise.race([
-          reader.read(),
-          new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new ProviderError(0, "timeout: no progress")),
-              progressDeadlineMs);
-          }),
-        ]).finally(() => clearTimeout(timer));
-        if (chunk.done) break;
-        for (const event of parser.push(decoder.decode(chunk.value, { stream: true }))) {
-          text += streamDeltaText(event);
-          tokens = usageTokens(event.usage) || tokens;
-          if (event.error) {
-            throw new ProviderError(0, String(event.error.message || "stream error"));
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch (err) {
+          if (progressTimedOut) {
+            throw new ProviderError(0, "timeout: no progress");
           }
+          throw err;
         }
+        if (chunk.done) break;
+        handleEvents(parser.push(decoder.decode(chunk.value, { stream: true })));
       }
+      handleEvents(parser.flush()); // final line without trailing newline
     } catch (err) {
       try { await reader.cancel(); } catch { /* already closed */ }
-      if (!text && err instanceof ProviderError && err.message.includes("no progress")) {
-        throw err;
-      }
-      if (!text) throw err;
-      // Partial text then failure: treat as failure so fallback answers fully.
-      throw err instanceof ProviderError ? err
+      // Partial text then failure: fail so the fallback answers fully.
+      throw err instanceof ProviderError || err.isSetup ? err
         : new ProviderError(0, `network: ${err.message}`);
+    } finally {
+      clearTimeout(progressTimer);
     }
     if (!text.trim()) throw new ProviderError(0, "empty response");
     return { text, tokens };
@@ -1251,7 +1449,9 @@ async function attemptChatNonStream(cfg, model, messages, search,
   try {
     res = await providerFetch(cfg, model, "/chat/completions", body, timeoutMs);
   } catch (err) {
-    throw new ProviderError(0, `network: ${err.message}`);
+    if (err.isSetup) throw err;
+    const timedOut = err.name === "TimeoutError" || err.name === "AbortError";
+    throw new ProviderError(0, timedOut ? "timeout: no progress" : `network: ${err.message}`);
   }
   if (!res.ok) {
     const message = await readErrorBody(res);
@@ -1269,6 +1469,13 @@ async function attemptChatNonStream(cfg, model, messages, search,
 }
 
 async function markModelFailure(cfg, model, err) {
+  if (!(err instanceof ProviderError)) {
+    // Generic/setup errors are not the model's fault: record, no cooldown.
+    await dbRun(cfg.db,
+      "UPDATE chat_models SET last_error=? WHERE id=?",
+      truncateText(`setup: ${err.message}`, 200), model.id).catch(() => {});
+    return err.isSetup ? "setup" : "server";
+  }
   const { kind, cooldownSec } = classifyError(
     err.status || 0, err.message, err.retryAfter || 0);
   await dbRun(cfg.db,
@@ -1296,12 +1503,29 @@ async function downloadTelegramFile(cfg, fileId) {
   const res = await fetch(
     `https://api.telegram.org/file/bot${cfg.token}/${file.file_path}`,
     { signal: AbortSignal.timeout(60000) });
-  if (!res.ok) throw new Error("دانلود فایل از تلگرام ناموفق بود.");
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > MAX_MEDIA_BYTES) {
+  if (!res.ok || !res.body) throw new Error("دانلود فایل از تلگرام ناموفق بود.");
+  if (Number(res.headers.get("content-length")) > MAX_MEDIA_BYTES) {
     throw new Error("فایل بزرگ‌تر از ۲۰ مگابایت است.");
   }
-  return { bytes: new Uint8Array(buf), path: file.file_path };
+  // Stream with a hard cap: abort as soon as the limit is exceeded
+  // instead of buffering an unbounded body first.
+  const reader = res.body.getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_MEDIA_BYTES) {
+      try { await reader.cancel(); } catch { /* capped */ }
+      throw new Error("فایل بزرگ‌تر از ۲۰ مگابایت است.");
+    }
+    parts.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let off = 0;
+  for (const part of parts) { bytes.set(part, off); off += part.byteLength; }
+  return { bytes, path: file.file_path };
 }
 
 /** Build the OpenAI content part for a media attachment. */
@@ -1345,15 +1569,23 @@ async function maybeSummarize(cfg, conv, candidate) {
      FROM chat_messages WHERE conversation_id=? AND id>?`,
     conv.id, conv.summary_upto_id || 0);
   if (!needsSummary(Number(stats.c), Number(stats.chars))) return conv;
-  const older = await dbAll(cfg.db,
+  // Oldest first, excluding the 20 most recent messages. Taking the
+  // newest 200 (the old query) silently skipped the oldest messages
+  // beyond the limit while summary_upto_id jumped past them.
+  const boundary = await dbFirst(cfg.db,
+    `SELECT id FROM chat_messages WHERE conversation_id=? AND id>?
+     ORDER BY id DESC LIMIT 1 OFFSET 20`, conv.id, conv.summary_upto_id || 0);
+  if (!boundary) return conv;
+  const rows = await dbAll(cfg.db,
     `SELECT id, role, content FROM chat_messages
-     WHERE conversation_id=? AND id>?
-     ORDER BY id DESC LIMIT 200 OFFSET 20`, conv.id, conv.summary_upto_id || 0);
+     WHERE conversation_id=? AND id>? AND id<=?
+     ORDER BY id ASC LIMIT 200`,
+    conv.id, conv.summary_upto_id || 0, boundary.id);
+  const older = selectSummaryBatch(rows);
   if (!older.length) return conv;
-  older.reverse();
   const transcript = older
     .map((m) => `${m.role === "user" ? "کاربر" : "دستیار"}: ${truncateText(m.content, 2000)}`)
-    .join("\n").slice(0, 30000);
+    .join("\n");
   try {
     const { text } = await attemptChatNonStream(cfg, candidate, [
       { role: "system", content: "تو خلاصه‌ساز گفت‌وگو هستی." },
@@ -1371,11 +1603,12 @@ async function maybeSummarize(cfg, conv, candidate) {
   }
 }
 
-async function buildContext(cfg, conv, mediaPart, promptText) {
+async function buildContext(cfg, conv, mediaPart, promptText, excludeMsgId = null) {
   const rows = await dbAll(cfg.db,
     `SELECT role, content FROM chat_messages
-     WHERE conversation_id=? AND id>?
-     ORDER BY id DESC LIMIT 30`, conv.id, conv.summary_upto_id || 0);
+     WHERE conversation_id=? AND id>? AND id != ?
+     ORDER BY id DESC LIMIT 30`,
+    conv.id, conv.summary_upto_id || 0, excludeMsgId || -1);
   rows.reverse();
   let chars = 0;
   const history = [];
@@ -1384,16 +1617,19 @@ async function buildContext(cfg, conv, mediaPart, promptText) {
     if (chars > 30000 && history.length) break;
     history.unshift({ role: rows[i].role, content: rows[i].content });
   }
-  // The current user message is already saved; attach media to it.
-  if (mediaPart && history.length && history[history.length - 1].role === "user") {
-    history[history.length - 1] = {
-      role: "user",
-      content: [{ type: "text", text: promptText }, mediaPart],
-    };
-  }
+  // The current prompt is appended explicitly (its saved row is excluded
+  // above), so media always attaches to this turn — including on retry,
+  // where the saved row may no longer be the last history entry.
+  history.push({
+    role: "user",
+    content: mediaPart
+      ? [{ type: "text", text: promptText }, mediaPart]
+      : promptText,
+  });
   const messages = [{ role: "system", content: SYSTEM_PROMPT }];
   if (conv.summary) {
-    messages.push({ role: "system", content: `خلاصه بخش‌های قبلی گفت‌وگو:\n${conv.summary}` });
+    messages.push({ role: "system", content: `خلاصه بخش‌های قبلی گفت‌وگو:
+${conv.summary}` });
   }
   return [...messages, ...history];
 }
@@ -1408,25 +1644,49 @@ async function saveRequest(cfg, userId, convId, payload, status) {
   return Number(res.meta.last_row_id);
 }
 
+/** Create the request row, or update the existing one in place. */
+async function ensureRequest(cfg, userId, convId, payload, status) {
+  if (payload.request_id) {
+    await dbRun(cfg.db,
+      "UPDATE chat_requests SET status=?, payload=?, conversation_id=?, updated_at=? WHERE id=?",
+      status, JSON.stringify(payload), convId, nowSec(), payload.request_id);
+    return payload.request_id;
+  }
+  const id = await saveRequest(cfg, userId, convId, payload, status);
+  payload.request_id = id;
+  return id;
+}
+
 async function notifyOwner(cfg, text) {
   if (!cfg.ownerId) return;
   try { await tgSend(cfg, cfg.ownerId, text); } catch { /* owner unreachable */ }
 }
 
 async function sendAnswer(cfg, chatId, text, footer) {
-  const full = `${text}\n\n—\n${footer}`;
-  if (full.length <= RICH_MAX_LEN) {
+  const full = `${text}
+
+—
+${footer}`;
+  const keyboard = kb([
+    [btn("🆕 گفت‌وگوی جدید", CB.newConv), btn("💬 گفت‌وگوهای من", CB.convList(0))],
+    homeRow(),
+  ]);
+  const rich = markdownToRich(full);
+  // Length is judged on the final Rich HTML, not the markdown source.
+  if (rich.length <= RICH_MAX_LEN) {
     try {
-      await tgSendRich(cfg, chatId, markdownToRich(full));
+      await tgSendRich(cfg, chatId, rich, keyboard);
       return;
     } catch { /* classic fallback */ }
   }
-  const chunks = chunkText(markdownToClassic(full));
-  for (const chunk of chunks) {
-    await tg(cfg, "sendMessage", {
-      chat_id: chatId, text: chunk, parse_mode: "HTML",
+  const chunks = classicAnswerChunks(full);
+  for (let i = 0; i < chunks.length; i++) {
+    const payload = {
+      chat_id: chatId, text: chunks[i], parse_mode: "HTML",
       disable_web_page_preview: true,
-    });
+    };
+    if (i === chunks.length - 1) payload.reply_markup = keyboard;
+    await tg(cfg, "sendMessage", payload);
   }
 }
 
@@ -1435,7 +1695,7 @@ async function sendAnswer(cfg, chatId, text, footer) {
  * {kind:'chat', text, media_kind, file_id, file_name, mime,
  *  forced_model_id, saved_user_msg_id, conversation_id}
  */
-async function processChat(cfg, user, chatId, payload) {
+async function processChatInner(cfg, user, chatId, payload) {
   const db = cfg.db;
   let conv = null;
   if (payload.conversation_id) {
@@ -1451,37 +1711,46 @@ async function processChat(cfg, user, chatId, payload) {
   const promptText = (payload.text || "").trim() ||
     MEDIA_DEFAULT_PROMPT[mediaKind] || "";
   const models = await listModels(cfg);
-  const cap = mediaKind || "text";
+  // Extractable documents (text/PDF) are routed as text: their content is
+  // extracted locally, so no file-capable model is required.
+  const extractable = mediaKind === "file" &&
+    isExtractableDocument(payload.file_name || "", payload.mime || "");
+  const cap = extractable ? "text" : mediaKind || "text";
+  const now = nowSec();
+  const { ordered, ready, earliestCooldown } =
+    orderCandidates(models, user, { cap, nowSec: now });
 
-  // Unsupported-media prompt: first candidate lacks the capability.
-  if (mediaKind && !payload.forced_model_id) {
-    const first = firstCandidate(models, user);
-    if (first && Number(first[CAP_COLUMN[cap]]) !== 1) {
-      const requestId = payload.request_id ||
-        await saveRequest(cfg, user.telegram_id, conv.id, payload, "awaiting_media_choice");
+  // Unsupported-media prompt, judged from READY candidates: only offer a
+  // switch when a capable model is actually ready to take it. If every
+  // capable model is in cooldown, fall through to the wait message.
+  if (mediaKind && cap !== "text" && !payload.forced_model_id && ready.length) {
+    const firstReady = orderCandidates(models, user, { cap: "text", nowSec: now })
+      .ready[0];
+    if (firstReady && Number(firstReady[CAP_COLUMN[cap]]) !== 1) {
+      const requestId = await ensureRequest(
+        cfg, user.telegram_id, conv.id, payload, "awaiting_media_choice");
       await tgSend(cfg, chatId,
-        `مدل فعلی «${first.display_name}» ${MEDIA_FA[cap]} را پشتیبانی نمی‌کند.`,
+        `مدل فعلی «${mdSafe(firstReady.display_name)}» ${MEDIA_FA[cap]} را پشتیبانی نمی‌کند.`,
         kb([[btn("🔄 تغییر مدل و ارسال", CB.mediaSwitch(requestId)),
              btn("✖️ لغو و نوشتن متن", CB.mediaCancel(requestId))]]));
       return;
     }
   }
 
-  const { ordered, ready, earliestCooldown } =
-    orderCandidates(models, user, { cap, nowSec: nowSec() });
   let candidates = ready;
   if (payload.forced_model_id) {
     const forced = ordered.find((m) => Number(m.id) === Number(payload.forced_model_id));
-    candidates = forced
+    // A forced model in cooldown is skipped, not attempted.
+    candidates = forced && Number(forced.cooldown_until || 0) <= now
       ? [forced, ...ready.filter((m) => Number(m.id) !== Number(forced.id))]
       : ready;
   }
 
   if (!ordered.length) {
-    const requestId = payload.request_id ||
-      await saveRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+    const requestId = await ensureRequest(
+      cfg, user.telegram_id, conv.id, payload, "failed");
     await tgSend(cfg, chatId,
-      mediaKind
+      mediaKind && cap !== "text"
         ? `هیچ مدل فعالی ${MEDIA_FA[cap]} را پشتیبانی نمی‌کند.`
         : "هنوز مدل فعالی اضافه نشده است. مالک باید از بخش «مدل‌ها» یک ارائه‌دهنده و مدل اضافه کند.",
       kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
@@ -1491,8 +1760,8 @@ async function processChat(cfg, user, chatId, payload) {
     return;
   }
   if (!candidates.length) {
-    const requestId = payload.request_id ||
-      await saveRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+    const requestId = await ensureRequest(
+      cfg, user.telegram_id, conv.id, payload, "failed");
     await tgSend(cfg, chatId,
       `همه مدل‌ها موقتاً در استراحت‌اند. زودترین زمان بازگشت: ${jalaliDate(earliestCooldown)}`,
       kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
@@ -1508,7 +1777,10 @@ async function processChat(cfg, user, chatId, payload) {
         name: payload.file_name || "", mime: payload.mime || "",
       });
     } catch (err) {
-      await tgSend(cfg, chatId, `❌ ${err.message}`);
+      const requestId = await ensureRequest(
+        cfg, user.telegram_id, conv.id, payload, "failed");
+      await tgSend(cfg, chatId, `❌ ${mdSafe(err.message)}`,
+        kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
       return;
     }
   }
@@ -1529,9 +1801,12 @@ async function processChat(cfg, user, chatId, payload) {
   }
   await dbRun(db, "UPDATE chat_conversations SET updated_at=? WHERE id=?",
     nowSec(), conv.id);
+  // Request persisted (with saved_user_msg_id) before any attempt.
+  await ensureRequest(cfg, user.telegram_id, conv.id, payload, "processing");
 
   conv = await maybeSummarize(cfg, conv, candidates[0]);
-  const messages = await buildContext(cfg, conv, mediaPart, promptText);
+  const messages = await buildContext(
+    cfg, conv, mediaPart, promptText, payload.saved_user_msg_id);
 
   // Status message with estimated progress.
   const jobStart = Date.now();
@@ -1554,103 +1829,137 @@ async function processChat(cfg, user, chatId, payload) {
         { chat_id: chatId, message_id: statusId, text: statusText() });
     } catch { /* ignore */ }
   }, 5000);
+  const stopStatus = async () => {
+    clearInterval(timer);
+    if (statusId) {
+      try {
+        await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: statusId });
+      } catch { /* ignore */ }
+      statusId = null;
+    }
+  };
 
   const failures = [];
-  try {
-    const attempts = candidates.slice(0, MAX_ATTEMPTS);
-    for (let i = 0; i < attempts.length; i++) {
-      const model = attempts[i];
-      currentModel = model;
-      const started = Date.now();
-      try {
-        const { text, tokens } = await attemptChat(cfg, model, messages,
-          { useSearch: true });
-        const latency = Date.now() - started;
-        await markModelSuccess(cfg, model, latency);
-        await dbRun(db,
-          `INSERT INTO chat_messages(conversation_id,user_id,role,content,
-             model_name,tokens,created_at) VALUES(?,?,'assistant',?,?,?,?)`,
-          conv.id, user.telegram_id, text, model.display_name, tokens, nowSec());
-        await dbRun(db, "UPDATE chat_conversations SET updated_at=? WHERE id=?",
-          nowSec(), conv.id);
-        if (payload.request_id) {
-          await dbRun(db,
-            "UPDATE chat_requests SET status='done', payload=?, updated_at=? WHERE id=?",
-            JSON.stringify(payload), nowSec(), payload.request_id);
-        }
-        clearInterval(timer);
-        if (statusId) {
-          try {
-            await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: statusId });
-          } catch { /* ignore */ }
-        }
-        const footer = `🤖 ${model.display_name} · ⏱️ ${faNum((latency / 1000).toFixed(1))} ثانیه` +
-          (tokens ? ` · 🎟️ ${faNum(tokens)} توکن` : "");
-        await sendAnswer(cfg, chatId, text, footer);
-        return;
-      } catch (err) {
-        const kind = await markModelFailure(cfg, model, err);
-        failures.push(`${model.display_name}: ${errorReasonFa(kind)}`);
-        const next = attempts[i + 1];
-        if (next) {
-          currentModel = next;
-          try {
-            await tgSend(cfg, chatId,
-              `⚠️ مدل «${model.display_name}» کار نکرد (${errorReasonFa(kind)}). ادامه چت به مدل «${next.display_name}» منتقل شد.`);
-          } catch { /* ignore */ }
-        }
+  const attempts = candidates.slice(0, MAX_ATTEMPTS);
+  for (let i = 0; i < attempts.length; i++) {
+    const model = attempts[i];
+    currentModel = model;
+    const started = Date.now();
+    let result;
+    try {
+      // Generation only in this try: a delivery/DB failure afterwards
+      // must not mark the model failed or trigger regeneration.
+      result = await attemptChat(cfg, model, messages, { useSearch: true });
+    } catch (err) {
+      const kind = await markModelFailure(cfg, model, err);
+      failures.push(`${model.display_name}: ${errorReasonFa(kind)}`);
+      const next = attempts[i + 1];
+      if (next) {
+        currentModel = next;
+        try {
+          await tgSend(cfg, chatId,
+            `⚠️ مدل «${mdSafe(model.display_name)}» کار نکرد (${errorReasonFa(kind)}). ادامه چت به مدل «${mdSafe(next.display_name)}» منتقل شد.`);
+        } catch { /* ignore */ }
       }
+      continue;
     }
-  } finally {
-    clearInterval(timer);
+    const latency = Date.now() - started;
+    await stopStatus();
+    try {
+      await markModelSuccess(cfg, model, latency);
+      await dbRun(db,
+        `INSERT INTO chat_messages(conversation_id,user_id,role,content,
+           model_name,tokens,created_at) VALUES(?,?,'assistant',?,?,?,?)`,
+        conv.id, user.telegram_id, result.text, model.display_name,
+        result.tokens, nowSec());
+      await dbRun(db, "UPDATE chat_conversations SET updated_at=? WHERE id=?",
+        nowSec(), conv.id);
+      const footer = `🤖 ${mdSafe(model.display_name)} · ⏱️ ${faNum((latency / 1000).toFixed(1))} ثانیه` +
+        (result.tokens ? ` · 🎟️ ${faNum(result.tokens)} توکن` : "");
+      await sendAnswer(cfg, chatId, result.text, footer);
+      await ensureRequest(cfg, user.telegram_id, conv.id, payload, "done");
+    } catch (err) {
+      // Answer generated but delivery/persistence failed: request failed
+      // with retry; the model is not blamed and no fallback regenerates.
+      const requestId = await ensureRequest(
+        cfg, user.telegram_id, conv.id, payload, "failed").catch(() => payload.request_id);
+      await tgSend(cfg, chatId,
+        "⚠️ پاسخ ساخته شد ولی ارسالش ناموفق بود. می‌توانی دوباره تلاش کنی.",
+        kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]])).catch(() => {});
+    }
+    return;
   }
 
-  if (statusId) {
-    try {
-      await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: statusId });
-    } catch { /* ignore */ }
-  }
-  const requestId = payload.request_id ||
-    await saveRequest(cfg, user.telegram_id, conv.id, payload, "failed");
-  if (payload.request_id) {
-    await dbRun(db,
-      "UPDATE chat_requests SET status='failed', payload=?, updated_at=? WHERE id=?",
-      JSON.stringify(payload), nowSec(), requestId);
-  }
+  await stopStatus();
+  const requestId = await ensureRequest(
+    cfg, user.telegram_id, conv.id, payload, "failed");
   await tgSend(cfg, chatId,
-    "❌ همه مدل‌ها ناموفق بودند. پیامت ذخیره شده؛ می‌توانی دوباره تلاش کنی.",
+    "❌ همه مدل‌ها ناموفق بودند. پیامت ذخیره شده؛ می‌توانی دوباره تلاش کنی." +
+    (failures.length
+      ? `\n\n${failures.map((f) => `- ${mdSafe(f)}`).join("\n")}` : ""),
     kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
   if (Number(user.is_owner) !== 1) {
     await notifyOwner(cfg,
-      `⚠️ همه مدل‌ها برای یک کاربر ناموفق بودند:\n${failures.map((f) => `- ${f}`).join("\n")}`);
+      `⚠️ همه مدل‌ها برای یک کاربر ناموفق بودند:\n${failures.map((f) => `- ${mdSafe(f)}`).join("\n")}`);
   }
 }
 
+
 // ---------------------------------------------------------- image generation
 
-async function processImageGen(cfg, user, chatId, prompt, requestId = null) {
+async function processImageGenInner(cfg, user, chatId, prompt, requestId = null) {
+  const conv = await activeConversation(cfg, user);
+  const payload = { kind: "image_gen", prompt, request_id: requestId || undefined };
   const models = await listModels(cfg);
-  const { ready, ordered } = orderCandidates(models, user,
+  const { ready, ordered, earliestCooldown } = orderCandidates(models, user,
     { cap: "image_gen", nowSec: nowSec() });
   if (!ordered.length) {
+    const reqId = await ensureRequest(cfg, user.telegram_id, conv.id, payload, "failed");
     await tgSend(cfg, chatId,
-      "هیچ مدل فعالی ساخت عکس را پشتیبانی نمی‌کند. مالک باید قابلیت «ساخت عکس» یک مدل را فعال کند.");
+      "هیچ مدل فعالی ساخت عکس را پشتیبانی نمی‌کند. مالک باید قابلیت «ساخت عکس» یک مدل را فعال کند.",
+      kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))]]));
     return;
   }
+  if (!ready.length) {
+    const reqId = await ensureRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+    await tgSend(cfg, chatId,
+      `همه مدل‌های ساخت عکس موقتاً در استراحت‌اند. زودترین زمان بازگشت: ${jalaliDate(earliestCooldown)}`,
+      kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))]]));
+    return;
+  }
+  // Persisted before attempts.
+  await ensureRequest(cfg, user.telegram_id, conv.id, payload, "processing");
   const failures = [];
   const attempts = ready.slice(0, MAX_ATTEMPTS);
   for (let i = 0; i < attempts.length; i++) {
     const model = attempts[i];
+    let item;
     try {
+      // Generation only: delivery failure below is not a model failure.
       await tg(cfg, "sendChatAction", { chat_id: chatId, action: "upload_photo" })
         .catch(() => {});
       const res = await providerFetch(cfg, model, "/images/generations",
-        { model: model.model_id, prompt, n: 1 }, NONSTREAM_CAP_MS);
+        { model: model.model_id, prompt, n: 1 }, IMAGE_GEN_TIMEOUT_MS);
       if (!res.ok) {
         throw new ProviderError(res.status, await readErrorBody(res), parseRetryAfter(res));
       }
       const data = await res.json();
-      const item = data.data?.[0] || {};
+      item = data.data?.[0] || {};
+      if (!item.b64_json && !item.url) {
+        throw new ProviderError(0, "empty image response");
+      }
+    } catch (err) {
+      const kind = await markModelFailure(cfg, model, err);
+      failures.push(`${model.display_name}: ${errorReasonFa(kind)}`);
+      const next = attempts[i + 1];
+      if (next) {
+        await tgSend(cfg, chatId,
+          `⚠️ مدل «${mdSafe(model.display_name)}» برای ساخت عکس کار نکرد. ادامه با مدل «${mdSafe(next.display_name)}».`)
+          .catch(() => {});
+      }
+      continue;
+    }
+    try {
       if (item.b64_json) {
         const bytes = b64ToBytes(item.b64_json);
         const form = new FormData();
@@ -1658,46 +1967,102 @@ async function processImageGen(cfg, user, chatId, prompt, requestId = null) {
         form.append("photo", new Blob([bytes], { type: "image/png" }), "image.png");
         form.append("caption", `🎨 ${model.display_name}`);
         const up = await fetch(`${TELEGRAM_API}${cfg.token}/sendPhoto`,
-          { method: "POST", body: form });
+          { method: "POST", body: form, signal: AbortSignal.timeout(TG_TIMEOUT_MS) });
         const upData = await up.json().catch(() => ({}));
         if (!upData.ok) throw new Error(upData.description || "sendPhoto failed");
-      } else if (item.url) {
+      } else {
         await tg(cfg, "sendPhoto",
           { chat_id: chatId, photo: item.url, caption: `🎨 ${model.display_name}` });
-      } else {
-        throw new ProviderError(0, "empty image response");
       }
       await dbRun(cfg.db,
         "UPDATE chat_models SET cooldown_until=0, last_error=NULL WHERE id=?",
         model.id).catch(() => {});
-      if (requestId) {
-        await dbRun(cfg.db,
-          "UPDATE chat_requests SET status='done', updated_at=? WHERE id=?",
-          nowSec(), requestId);
-      }
-      return;
-    } catch (err) {
-      const kind = err instanceof ProviderError
-        ? await markModelFailure(cfg, model, err) : "server";
-      failures.push(`${model.display_name}: ${errorReasonFa(kind)}`);
-      const next = attempts[i + 1];
-      if (next) {
-        await tgSend(cfg, chatId,
-          `⚠️ مدل «${model.display_name}» برای ساخت عکس کار نکرد. ادامه با مدل «${next.display_name}».`)
-          .catch(() => {});
-      }
+      await ensureRequest(cfg, user.telegram_id, conv.id, payload, "done");
+    } catch {
+      const reqId = await ensureRequest(
+        cfg, user.telegram_id, conv.id, payload, "failed").catch(() => payload.request_id);
+      await tgSend(cfg, chatId,
+        "⚠️ عکس ساخته شد ولی ارسالش ناموفق بود. می‌توانی دوباره تلاش کنی.",
+        kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))]])).catch(() => {});
     }
+    return;
   }
-  const conv = await activeConversation(cfg, user);
-  const reqId = requestId || await saveRequest(cfg, user.telegram_id, conv.id,
-    { kind: "image_gen", prompt }, "failed");
-  await tgSend(cfg, chatId, "❌ ساخت عکس با همه مدل‌ها ناموفق بود.",
+  const reqId = await ensureRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+  await tgSend(cfg, chatId, "❌ ساخت عکس با همه مدل‌ها ناموفق بود." +
+    (failures.length
+      ? `\n\n${failures.map((f) => `- ${mdSafe(f)}`).join("\n")}` : ""),
     kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))]]));
   if (Number(user.is_owner) !== 1) {
     await notifyOwner(cfg,
-      `⚠️ ساخت عکس برای یک کاربر ناموفق بود:\n${failures.map((f) => `- ${f}`).join("\n")}`);
+      `⚠️ ساخت عکس برای یک کاربر ناموفق بود:\n${failures.map((f) => `- ${mdSafe(f)}`).join("\n")}`);
   }
 }
+
+// -------------------------------------------------- per-user serialization
+// Best-effort D1 lock row with expiry around chat/image jobs, so two
+// concurrent jobs for one user do not interleave history/requests.
+
+export async function acquireUserLock(cfg, userId, ttlSec = 1800) {
+  const token = crypto.randomUUID();
+  const expires = nowSec() + ttlSec;
+  let res = await dbRun(cfg.db,
+    "INSERT OR IGNORE INTO chat_user_locks(user_id,token,expires_at) VALUES(?,?,?)",
+    userId, token, expires);
+  if (Number(res.meta?.changes)) return token;
+  res = await dbRun(cfg.db,
+    `UPDATE chat_user_locks SET token=?, expires_at=?
+     WHERE user_id=? AND expires_at<=?`,
+    token, expires, userId, nowSec());
+  return Number(res.meta?.changes) ? token : null;
+}
+
+export async function releaseUserLock(cfg, userId, token) {
+  if (!token) return;
+  await dbRun(cfg.db,
+    "DELETE FROM chat_user_locks WHERE user_id=? AND token=?", userId, token)
+    .catch(() => {});
+}
+
+async function withUserLock(cfg, user, chatId, busyPayload, fn) {
+  let token = await acquireUserLock(cfg, user.telegram_id).catch(() => "nolock");
+  const deadline = Date.now() + 180000;
+  while (!token && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 3000));
+    token = await acquireUserLock(cfg, user.telegram_id).catch(() => null);
+  }
+  if (!token) {
+    const convId = busyPayload.conversation_id || 0;
+    const reqId = await ensureRequest(
+      cfg, user.telegram_id, convId, busyPayload, "failed").catch(() => null);
+    await tgSend(cfg, chatId,
+      "⏳ درخواست قبلی‌ات هنوز در حال انجام است؛ کمی بعد دوباره تلاش کن.",
+      reqId ? kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))]]) : null).catch(() => {});
+    return;
+  }
+  const renew = token === "nolock" ? null : setInterval(() => {
+    dbRun(cfg.db,
+      "UPDATE chat_user_locks SET expires_at=? WHERE user_id=? AND token=?",
+      nowSec() + 1800, user.telegram_id, token).catch(() => {});
+  }, 60000);
+  try {
+    return await fn();
+  } finally {
+    if (renew) clearInterval(renew);
+    if (token !== "nolock") await releaseUserLock(cfg, user.telegram_id, token);
+  }
+}
+
+async function processChat(cfg, user, chatId, payload) {
+  return withUserLock(cfg, user, chatId, payload,
+    () => processChatInner(cfg, user, chatId, payload));
+}
+
+async function processImageGen(cfg, user, chatId, prompt, requestId = null) {
+  const busy = { kind: "image_gen", prompt, request_id: requestId || undefined };
+  return withUserLock(cfg, user, chatId, busy,
+    () => processImageGenInner(cfg, user, chatId, prompt, requestId));
+}
+
 
 // ---------------------------------------------------------- capability tests
 
@@ -1735,19 +2100,22 @@ async function capabilityProbe(cfg, model, content, stream = false) {
     }
     return { outcome: "yes", error: "" };
   } catch (err) {
+    if (err.isSetup) {
+      return { outcome: "unknown", error: truncateText(err.message, 120) };
+    }
     return { outcome: capabilityOutcome(err.status || 0, err.message),
              error: truncateText(err.message, 80) };
   }
 }
 
-async function runCapabilityTests(cfg, chatId, modelId, messageId) {
+async function runCapabilityTestsInner(cfg, chatId, modelId, messageId) {
   const model = await dbFirst(cfg.db,
     `SELECT m.*, p.base_url, p.api_key_enc, p.enabled AS provider_enabled
      FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id WHERE m.id=?`,
     modelId);
   if (!model) return;
   await showScreen(cfg, chatId,
-    `# 🧪 تست قابلیت‌های ${model.display_name}\n\nدر حال تست متن، عکس، فایل و صوت…`,
+    `# 🧪 تست قابلیت‌های ${mdSafe(model.display_name)}\n\nدر حال تست متن، عکس، فایل و صوت…`,
     kb([cancelRow()]), messageId);
   const probes = [
     ["text", "متن", "فقط بگو: سلام", true],
@@ -1769,53 +2137,77 @@ async function runCapabilityTests(cfg, chatId, modelId, messageId) {
   const icons = { yes: "✅", no: "❌", unknown: "⚠️" };
   for (const [cap, label, content, stream] of probes) {
     const { outcome, error } = await capabilityProbe(cfg, model, content, stream);
-    if (outcome !== "unknown") { // transient: keep previous cap value
+    if (outcome === "yes") { // success also clears any cooldown
       await dbRun(cfg.db,
-        `UPDATE chat_models SET ${CAP_COLUMN[cap]}=? WHERE id=?`,
-        outcome === "yes" ? 1 : 0, modelId);
-    }
+        `UPDATE chat_models SET ${CAP_COLUMN[cap]}=1, cooldown_until=0,
+           last_error=NULL WHERE id=?`, modelId);
+    } else if (outcome === "no") {
+      await dbRun(cfg.db,
+        `UPDATE chat_models SET ${CAP_COLUMN[cap]}=0 WHERE id=?`, modelId);
+    } // unknown/transient: keep previous cap value
     lines.push(`${icons[outcome]} ${label}` +
       `${outcome === "unknown" ? " نامشخص/موقت" : ""}` +
-      `${error ? ` — ${error}` : ""}`);
+      `${error ? ` — ${mdSafe(error)}` : ""}`);
   }
   lines.push("", "⚠️ یعنی خطای موقت (کندی/شلوغی مدل)؛ مقدار قبلی آن قابلیت دست‌نخورده ماند و بعداً دوباره تست کن.",
     "جست‌وجو خودکار تست نمی‌شود؛ دستی فعالش کن. اگر نتیجه‌ای اشتباه بود، از صفحه مدل دستی اصلاحش کن.");
   await showScreen(cfg, chatId,
-    `# 🧪 نتیجه تست ${model.display_name}\n\n${lines.join("\n")}`,
+    `# 🧪 نتیجه تست ${mdSafe(model.display_name)}\n\n${lines.join("\n")}`,
     kb([[btn("🔙 صفحه مدل", CB.model(modelId)), ...homeRow()]]));
 }
 
-async function runImageGenTest(cfg, chatId, modelId) {
+async function runImageGenTestInner(cfg, chatId, modelId) {
   const model = await dbFirst(cfg.db,
     `SELECT m.*, p.base_url, p.api_key_enc
      FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id WHERE m.id=?`,
     modelId);
   if (!model) return;
-  await tgSend(cfg, chatId, `🎨 در حال تست ساخت عکس با «${model.display_name}»…`);
+  await tgSend(cfg, chatId, `🎨 در حال تست ساخت عکس با «${mdSafe(model.display_name)}»…`);
   try {
     const res = await providerFetch(cfg, model, "/images/generations",
       { model: model.model_id, prompt: "a small red circle on white background", n: 1 },
-      NONSTREAM_CAP_MS);
+      IMAGE_GEN_TIMEOUT_MS);
     if (!res.ok) throw new ProviderError(res.status, await readErrorBody(res));
     const data = await res.json();
     if (!data.data?.[0]?.b64_json && !data.data?.[0]?.url) {
       throw new ProviderError(0, "empty image response");
     }
-    await dbRun(cfg.db, "UPDATE chat_models SET cap_image_gen=1 WHERE id=?", modelId);
-    await tgSend(cfg, chatId, `✅ ساخت عکس با «${model.display_name}» کار می‌کند.`,
+    await dbRun(cfg.db,
+      "UPDATE chat_models SET cap_image_gen=1, cooldown_until=0, last_error=NULL WHERE id=?",
+      modelId);
+    await tgSend(cfg, chatId, `✅ ساخت عکس با «${mdSafe(model.display_name)}» کار می‌کند.`,
       kb([[btn("🔙 صفحه مدل", CB.model(modelId))]]));
   } catch (err) {
-    const outcome = capabilityOutcome(err.status || 0, err.message);
+    const outcome = err.isSetup ? "unknown"
+      : capabilityOutcome(err.status || 0, err.message);
     if (outcome !== "unknown") {
       await dbRun(cfg.db, "UPDATE chat_models SET cap_image_gen=0 WHERE id=?", modelId);
     }
     await tgSend(cfg, chatId,
-      `${outcome === "unknown" ? "⚠️ ساخت عکس نامشخص/موقت" : "❌ ساخت عکس ناموفق بود"}: ${truncateText(err.message, 160)}`,
+      `${outcome === "unknown" ? "⚠️ ساخت عکس نامشخص/موقت" : "❌ ساخت عکس ناموفق بود"}: ${mdSafe(truncateText(err.message, 160))}`,
       kb([[btn("🔙 صفحه مدل", CB.model(modelId))]]));
   }
 }
 
 // ------------------------------------------------------------ update handling
+
+const capTestsInFlight = new Set();
+async function withCapTestGuard(cfg, chatId, modelId, fn) {
+  if (capTestsInFlight.has(modelId)) {
+    await tgSend(cfg, chatId, "⏳ تست این مدل همین حالا در حال انجام است.").catch(() => {});
+    return;
+  }
+  capTestsInFlight.add(modelId);
+  try { return await fn(); } finally { capTestsInFlight.delete(modelId); }
+}
+async function runCapabilityTests(cfg, chatId, modelId, messageId) {
+  return withCapTestGuard(cfg, chatId, modelId,
+    () => runCapabilityTestsInner(cfg, chatId, modelId, messageId));
+}
+async function runImageGenTest(cfg, chatId, modelId) {
+  return withCapTestGuard(cfg, chatId, modelId,
+    () => runImageGenTestInner(cfg, chatId, modelId));
+}
 
 function validBaseUrl(text) {
   try {
@@ -1866,7 +2258,7 @@ async function handlePendingText(cfg, user, chatId, text, messageId) {
     await clearPending(cfg, user.telegram_id);
     const provider = await dbFirst(cfg.db,
       "SELECT * FROM chat_providers WHERE id=?", Number(res.meta.last_row_id));
-    await tgSend(cfg, chatId, `✅ ارائه‌دهنده «${provider.name}» اضافه شد.`);
+    await tgSend(cfg, chatId, `✅ ارائه‌دهنده «${mdSafe(provider.name)}» اضافه شد.`);
     await startProviderModelsFlow(cfg, chatId, user.telegram_id, provider);
     return true;
   }
@@ -1901,7 +2293,7 @@ async function handlePendingText(cfg, user, chatId, text, messageId) {
     const providerId = Number(kind.split(":")[1]);
     await addModelRow(cfg, providerId, text.trim());
     await clearPending(cfg, user.telegram_id);
-    await tgSend(cfg, chatId, `✅ مدل «${text.trim()}» اضافه شد.`);
+    await tgSend(cfg, chatId, `✅ مدل «${mdSafe(truncateDisplay(text.trim(), 80))}» اضافه شد.`);
     await showProvider(cfg, chatId, providerId);
     return true;
   }
@@ -1976,6 +2368,7 @@ async function handleMessage(cfg, msg) {
     return;
   }
   if (text === "/new") {
+    await clearPending(cfg, fromId);
     await createConversation(cfg, fromId);
     await tgSend(cfg, chatId, "🆕 گفت‌وگوی جدید شروع شد. پیامت را بفرست.",
       mainMenu(user));
@@ -2011,6 +2404,7 @@ async function handleMessage(cfg, msg) {
       mainMenu(user));
     return;
   }
+  if (media) await clearPending(cfg, fromId); // media supersedes any pending ask
   if (media && media.file_size > MAX_MEDIA_BYTES) {
     await tgSend(cfg, chatId, "❌ حجم فایل بیشتر از ۲۰ مگابایت است و نمی‌توانم پردازشش کنم.");
     return;
@@ -2024,7 +2418,8 @@ async function handleMessage(cfg, msg) {
  *  internal dispatch tokens used below. */
 export function translateCallback(data) {
   const parts = String(data || "").split(":");
-  const [a, b, c, d] = parts;
+  const [a, b, c, d, e] = parts;
+  const desired = (v) => (v === "0" || v === "1" ? `:${v}` : "");
   const capCode = { tx: "tx", im: "im", fi: "fi", vo: "vo", se: "se", ig: "ig" };
   switch (a) {
     case "home": return "h";
@@ -2042,8 +2437,8 @@ export function translateCallback(data) {
     case "model":
       if (!b || /^\d+$/.test(b)) return `mdt:${b}`;
       return {
-        t: `mtg:${c}`, up: `mup:${c}`, dn: `mdn:${c}`,
-        cap: `mcap:${c}:${capCode[d] || d}`, test: `mtest:${c}`,
+        t: `mtg:${c}${desired(d)}`, up: `mup:${c}`, dn: `mdn:${c}`,
+        cap: `mcap:${c}:${capCode[d] || d}${desired(e)}`, test: `mtest:${c}`,
         igt: `mtestg:${c}`, igty: `mtestgY:${c}`, ren: `mrn:${c}`,
         d: `mdel:${c}`, dy: `mdelY:${c}`,
       }[b] || "h";
@@ -2052,23 +2447,37 @@ export function translateCallback(data) {
       if (b === "add") return "pva";
       if (/^\d+$/.test(b || "")) return `pvd:${b}`;
       return {
-        t: `pve:${c}`, base: `pvb:${c}`, key: `pvk:${c}`,
+        t: `pve:${c}${desired(d)}`, base: `pvb:${c}`, key: `pvk:${c}`,
         models: `pvm:${c}`, manual: `pmanual:${c}`,
         d: `pvdel:${c}`, dy: `pvdelY:${c}`,
       }[b] || "h";
     case "pm":
-      return { t: `pmt:${c}:${d}`, p: `pm:${c}:${d}`, ok: `pmdone:${c}` }[b] || "h";
+      return { t: `pmt:${c}:${d}${desired(e)}`, p: `pm:${c}:${d}`, ok: `pmdone:${c}` }[b] || "h";
     case "users": return `us:${b || 0}`;
     case "user":
       if (b === "add") return "usa";
       if (/^\d+$/.test(b || "")) return `usd:${b}`;
-      return { t: `ust:${c}`, am: `usm:${c}`, d: `usdel:${c}`, dy: `usdelY:${c}` }[b] || "h";
+      return { t: `ust:${c}${desired(d)}`, am: `usm:${c}${desired(d)}`, d: `usdel:${c}`, dy: `usdelY:${c}` }[b] || "h";
     case "selmodel": return `sel:${b || 0}`;
     case "sel": return b === "auto" ? "sela" : `selm:${b}`;
     case "retry": return `rt:${b}`;
     case "media": return b === "go" ? `msw:${c}` : `mcan:${c}`;
     default: return data;
   }
+}
+
+/** Atomic claim: only failed/awaiting requests can move to processing. */
+export async function claimRequest(cfg, requestId, userId, payload = null) {
+  const res = payload
+    ? await dbRun(cfg.db,
+        `UPDATE chat_requests SET status='processing', payload=?, updated_at=?
+         WHERE id=? AND user_id=? AND status IN ('failed','awaiting_media_choice')`,
+        JSON.stringify(payload), nowSec(), requestId, userId)
+    : await dbRun(cfg.db,
+        `UPDATE chat_requests SET status='processing', updated_at=?
+         WHERE id=? AND user_id=? AND status IN ('failed','awaiting_media_choice')`,
+        nowSec(), requestId, userId);
+  return Number(res.meta?.changes) > 0;
 }
 
 async function handleCallback(cfg, query) {
@@ -2089,8 +2498,24 @@ async function handleCallback(cfg, query) {
     await tgSend(cfg, chatId, "این بخش فقط برای مالک است.");
     return true;
   };
-  const [head, arg1, arg2] = data.split(":");
+  const [head, arg1, arg2, arg3] = data.split(":");
   const n1 = Number(arg1);
+  // Navigation clears any pending ask, except the provider-models flow
+  // (pm/pmt/pmdone) and callbacks that themselves set a pending ask.
+  const pmFlow = ["pm", "pmt", "pmdone"].includes(head);
+  const askSetters = ["crn", "ig", "pva", "pvk", "pvb", "pvm", "pmanual",
+    "usa", "mrn"];
+  const pendingNow = await getPending(cfg, fromId).catch(() => null);
+  if (pendingNow && isSensitivePending(pendingNow.kind) &&
+      askSetters.includes(head)) {
+    // A key entry in progress is not replaced by another ask-text flow.
+    await tgSend(cfg, chatId,
+      "اول کلید API را بفرست یا با «لغو» از ورود کلید بیرون بیا؛ بعد سراغ کار دیگر برو.");
+    return;
+  }
+  if (!pmFlow && !askSetters.includes(head) && head !== "noop") {
+    await clearPending(cfg, fromId);
+  }
 
   switch (head) {
     case "h":
@@ -2150,6 +2575,9 @@ async function handleCallback(cfg, query) {
       }
       return showSelectModel(cfg, chatId, user, n1 || 0, messageId);
     case "sela":
+      if (!isOwner && !Number(user.allow_manual)) {
+        return tgSend(cfg, chatId, "انتخاب دستی مدل برای تو فعال نیست.");
+      }
       await dbRun(cfg.db,
         "UPDATE chat_users SET mode='auto', selected_model_id=NULL WHERE telegram_id=?",
         fromId);
@@ -2158,6 +2586,12 @@ async function handleCallback(cfg, query) {
     case "selm": {
       if (!isOwner && !Number(user.allow_manual)) {
         return tgSend(cfg, chatId, "انتخاب دستی مدل برای تو فعال نیست.");
+      }
+      const chosen = await dbFirst(cfg.db,
+        `SELECT m.id FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id
+         WHERE m.id=? AND m.enabled=1 AND p.enabled=1`, n1);
+      if (!chosen) {
+        return tgSend(cfg, chatId, "این مدل فعال نیست یا پیدا نشد.");
       }
       await dbRun(cfg.db,
         "UPDATE chat_users SET mode='manual', selected_model_id=? WHERE telegram_id=?",
@@ -2170,6 +2604,9 @@ async function handleCallback(cfg, query) {
         "SELECT * FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
       if (!req) return tgSend(cfg, chatId, "این درخواست پیدا نشد.");
       const payload = JSON.parse(req.payload || "{}");
+      if (!(await claimRequest(cfg, n1, fromId))) {
+        return tgSend(cfg, chatId, "این درخواست همین حالا در حال انجام است یا تمام شده.");
+      }
       if (payload.kind === "image_gen") {
         return processImageGen(cfg, user, chatId, payload.prompt || "", n1);
       }
@@ -2182,8 +2619,11 @@ async function handleCallback(cfg, query) {
       if (!req) return tgSend(cfg, chatId, "این درخواست پیدا نشد.");
       const payload = JSON.parse(req.payload || "{}");
       const models = await listModels(cfg);
-      const capKind = { photo: "image", document: "file", voice: "voice",
+      const rawKind = { photo: "image", document: "file", voice: "voice",
         audio: "voice" }[payload.media_kind];
+      const capKind = rawKind === "file" &&
+        isExtractableDocument(payload.file_name || "", payload.mime || "")
+        ? "text" : rawKind;
       const { ready } = orderCandidates(models, user,
         { cap: capKind, nowSec: nowSec() });
       if (!ready.length) {
@@ -2192,15 +2632,19 @@ async function handleCallback(cfg, query) {
       }
       payload.forced_model_id = ready[0].id;
       payload.request_id = n1;
-      await dbRun(cfg.db,
-        "UPDATE chat_requests SET status='processing', payload=?, updated_at=? WHERE id=?",
-        JSON.stringify(payload), nowSec(), n1);
+      if (!(await claimRequest(cfg, n1, fromId, payload))) {
+        return tgSend(cfg, chatId, "این درخواست همین حالا در حال انجام است یا تمام شده.");
+      }
       return processChat(cfg, user, chatId, payload);
     }
     case "mcan": {
-      await dbRun(cfg.db,
-        "UPDATE chat_requests SET status='cancelled', updated_at=? WHERE id=? AND user_id=?",
+      const res = await dbRun(cfg.db,
+        `UPDATE chat_requests SET status='cancelled', updated_at=?
+         WHERE id=? AND user_id=? AND status='awaiting_media_choice'`,
         nowSec(), n1, fromId);
+      if (!Number(res.meta?.changes)) {
+        return tgSend(cfg, chatId, "این درخواست دیگر در انتظار انتخاب نیست.");
+      }
       return showScreen(cfg, chatId,
         "لغو شد. می‌توانی متنت را بنویسی.", mainMenu(user), messageId);
     }
@@ -2218,8 +2662,14 @@ async function handleCallback(cfg, query) {
         kb([cancelRow()]), messageId);
     case "pvd": return showProvider(cfg, chatId, n1, messageId);
     case "pve": {
-      await dbRun(cfg.db,
-        "UPDATE chat_providers SET enabled=1-enabled WHERE id=?", n1);
+      const desired = parseDesired(arg2);
+      if (desired === null) {
+        await dbRun(cfg.db,
+          "UPDATE chat_providers SET enabled=1-enabled WHERE id=?", n1);
+      } else {
+        await dbRun(cfg.db,
+          "UPDATE chat_providers SET enabled=? WHERE id=?", desired, n1);
+      }
       return showProvider(cfg, chatId, n1, messageId);
     }
     case "pvk":
@@ -2255,7 +2705,11 @@ async function handleCallback(cfg, query) {
       }
       const idx = Number(arg2);
       const selected = new Set(pending.data.selected || []);
-      if (selected.has(idx)) selected.delete(idx); else selected.add(idx);
+      const desired = parseDesired(arg3);
+      if (desired === 1) selected.add(idx);
+      else if (desired === 0) selected.delete(idx);
+      else if (selected.has(idx)) selected.delete(idx);
+      else selected.add(idx);
       pending.data.selected = [...selected];
       await setPending(cfg, fromId, pending.kind, pending.data);
       return showProviderModelsPage(cfg, chatId, fromId, n1,
@@ -2285,9 +2739,22 @@ async function handleCallback(cfg, query) {
         kb([cancelRow()]), messageId);
     case "ml": return showModelsList(cfg, chatId, n1 || 0, messageId);
     case "mdt": return showModel(cfg, chatId, n1, messageId);
-    case "mtg":
-      await dbRun(cfg.db, "UPDATE chat_models SET enabled=1-enabled WHERE id=?", n1);
+    case "mtg": {
+      const desired = parseDesired(arg2);
+      if (desired === null) {
+        // Toggling on also clears cooldown (RHS reads pre-update values).
+        await dbRun(cfg.db,
+          `UPDATE chat_models SET enabled=1-enabled,
+             cooldown_until=CASE WHEN enabled=0 THEN 0 ELSE cooldown_until END
+           WHERE id=?`, n1);
+      } else {
+        await dbRun(cfg.db,
+          `UPDATE chat_models SET enabled=?,
+             cooldown_until=CASE WHEN ?=1 THEN 0 ELSE cooldown_until END
+           WHERE id=?`, desired, desired, n1);
+      }
       return showModel(cfg, chatId, n1, messageId);
+    }
     case "mup":
     case "mdn": {
       const model = await dbFirst(cfg.db,
@@ -2311,10 +2778,15 @@ async function handleCallback(cfg, query) {
     }
     case "mcap": {
       const cap = capByCode(arg2);
-      if (cap) {
+      const desired = parseDesired(arg3);
+      if (cap && desired === null) {
         await dbRun(cfg.db,
           `UPDATE chat_models SET ${CAP_COLUMN[cap[1]]}=1-${CAP_COLUMN[cap[1]]} WHERE id=?`,
           n1);
+      } else if (cap) {
+        await dbRun(cfg.db,
+          `UPDATE chat_models SET ${CAP_COLUMN[cap[1]]}=? WHERE id=?`,
+          desired, n1);
       }
       return showModel(cfg, chatId, n1, messageId);
     }
@@ -2343,14 +2815,29 @@ async function handleCallback(cfg, query) {
         "# ➕ افزودن کاربر\n\nآیدی عددی تلگرام کاربر را بفرست (فقط عدد). اگر نمی‌داند، از او بخواه به ربات پیام بدهد؛ ربات آیدی‌اش را نشانش می‌دهد.",
         kb([cancelRow()]), messageId);
     case "usd": return showUserDetail(cfg, chatId, n1, messageId);
-    case "ust":
-      await dbRun(cfg.db,
-        "UPDATE chat_users SET enabled=1-enabled WHERE telegram_id=? AND is_owner=0", n1);
+    case "ust": {
+      const desired = parseDesired(arg2);
+      if (desired === null) {
+        await dbRun(cfg.db,
+          "UPDATE chat_users SET enabled=1-enabled WHERE telegram_id=? AND is_owner=0", n1);
+      } else {
+        await dbRun(cfg.db,
+          "UPDATE chat_users SET enabled=? WHERE telegram_id=? AND is_owner=0",
+          desired, n1);
+      }
       return showUserDetail(cfg, chatId, n1, messageId);
-    case "usm":
-      await dbRun(cfg.db,
-        "UPDATE chat_users SET allow_manual=1-allow_manual WHERE telegram_id=?", n1);
+    }
+    case "usm": {
+      const desired = parseDesired(arg2);
+      if (desired === null) {
+        await dbRun(cfg.db,
+          "UPDATE chat_users SET allow_manual=1-allow_manual WHERE telegram_id=?", n1);
+      } else {
+        await dbRun(cfg.db,
+          "UPDATE chat_users SET allow_manual=? WHERE telegram_id=?", desired, n1);
+      }
       return showUserDetail(cfg, chatId, n1, messageId);
+    }
     case "usdel":
       return showScreen(cfg, chatId, `کاربر ${n1} حذف شود؟`,
         kb([[btn("🗑️ بله، حذف کن", CB.userDelYes(n1)),
@@ -2364,16 +2851,55 @@ async function handleCallback(cfg, query) {
   }
 }
 
+/** Atomic per-update claim. Returns "claimed" | "duplicate".
+ *  Throws on a concurrent in-flight claim so the queue retries later. */
+export async function claimUpdate(cfg, updateId) {
+  const res = await dbRun(cfg.db,
+    "INSERT OR IGNORE INTO chat_update_claims(update_id,status,claimed_at) VALUES(?,'processing',?)",
+    updateId, nowSec());
+  if (Number(res.meta?.changes)) return "claimed";
+  const row = await dbFirst(cfg.db,
+    "SELECT status, claimed_at FROM chat_update_claims WHERE update_id=?", updateId);
+  if (!row || row.status === "done") return "duplicate";
+  // Stale processing claim (worker died mid-update): steal it atomically.
+  if (nowSec() - Number(row.claimed_at || 0) > 600) {
+    const steal = await dbRun(cfg.db,
+      `UPDATE chat_update_claims SET claimed_at=? WHERE update_id=?
+       AND status='processing' AND claimed_at=?`,
+      nowSec(), updateId, row.claimed_at);
+    if (Number(steal.meta?.changes)) return "claimed";
+  }
+  throw new Error("update already in flight");
+}
+
 async function processUpdate(cfg, update) {
   await ensureSchema(cfg.db);
   const updateId = Number(update.update_id) || 0;
   if (updateId) {
-    const last = Number(await getState(cfg.db, "last_update_id")) || 0;
-    if (updateId <= last) return;
-    await setState(cfg.db, "last_update_id", updateId);
+    const claim = await claimUpdate(cfg, updateId);
+    if (claim === "duplicate") return;
   }
-  if (update.message) await handleMessage(cfg, update.message);
-  else if (update.callback_query) await handleCallback(cfg, update.callback_query);
+  try {
+    if (update.message) await handleMessage(cfg, update.message);
+    else if (update.callback_query) await handleCallback(cfg, update.callback_query);
+  } catch (err) {
+    // Release the claim so the queue retry can actually reprocess;
+    // the caller must not ack on transient failure.
+    if (updateId) {
+      await dbRun(cfg.db,
+        "DELETE FROM chat_update_claims WHERE update_id=? AND status='processing'",
+        updateId).catch(() => {});
+    }
+    throw err;
+  }
+  if (updateId) {
+    await dbRun(cfg.db,
+      "UPDATE chat_update_claims SET status='done' WHERE update_id=?", updateId)
+      .catch(() => {});
+    // Watermark for handback to the primary.
+    const last = Number(await getState(cfg.db, "last_update_id")) || 0;
+    if (updateId > last) await setState(cfg.db, "last_update_id", updateId);
+  }
 }
 
 // ------------------------------------------------------------------- failover
@@ -2410,18 +2936,37 @@ async function runCron(cfg) {
     const decision = failoverDecision({
       now: nowSec(), heartbeatAt, mode, threshold: cfg.failoverAfter,
     });
-    if (decision !== "takeover") return; // idle, or primary reclaims itself
-    if (!cfg.backupUrl || cfg.backupUrl.includes("REPLACE_ME")) return;
+    if (decision !== "takeover" && decision !== "reassert") {
+      return; // idle, or primary reclaims itself
+    }
+    // Refuse takeover with incomplete config; recorded as cron_last_error
+    // by the catch below instead of silently doing nothing.
+    const missing = [];
+    if (!cfg.token) missing.push("CHATBOT_BOT_TOKEN");
+    if (!cfg.webhookSecret) missing.push("CHATBOT_WEBHOOK_SECRET");
+    if (!cfg.backupUrl || cfg.backupUrl.includes("REPLACE_ME")) {
+      missing.push("BACKUP_WORKER_URL");
+    }
+    if (missing.length) {
+      throw new Error(`failover refused, missing: ${missing.join(", ")}`);
+    }
+    // Idempotent: safe to re-assert every cron tick while stale, so a
+    // lost webhook does not leave the backup idle forever.
     await tg(cfg, "setWebhook", {
       url: `${cfg.backupUrl}/webhook`,
-      secret_token: await telegramSecretToken(cfg.webhookSecret) || undefined,
+      secret_token: await telegramSecretToken(cfg.webhookSecret),
       allowed_updates: ["message", "callback_query"],
       drop_pending_updates: false,
     });
     await setState(cfg.db, "active_mode", "backup");
     await setState(cfg.db, "cron_last_error", "");
-    await notifyOwner(cfg,
-      "🟡 سرور اصلی چت‌بات در دسترس نیست؛ پشتیبان روی Cloudflare فعال شد.");
+    await dbRun(cfg.db,
+      "DELETE FROM chat_update_claims WHERE claimed_at<?",
+      nowSec() - 7 * 86400).catch(() => {});
+    if (decision === "takeover") {
+      await notifyOwner(cfg,
+        "🟡 سرور اصلی چت‌بات در دسترس نیست؛ پشتیبان روی Cloudflare فعال شد.");
+    }
   } catch (err) {
     // Record the failure in D1 so a stuck failover is diagnosable without
     // Worker logs; the next cron tick retries the takeover.
@@ -2484,23 +3029,14 @@ export default {
     for (const message of batch.messages) {
       try {
         await processUpdate(cfg, message.body);
+        message.ack(); // success or duplicate claim
       } catch (err) {
-        // Dedupe state is written before processing, so a queue retry would
-        // be skipped anyway; ack to avoid poison-message loops. Never log
+        // Transient handling failure: do NOT ack; the claim was released
+        // in processUpdate, so the queue retry can reprocess. Never log
         // payloads (they may contain provider keys in flow messages).
-        console.error("chatbot queue error:", String(err?.message || err).slice(0, 200));
-        // Never fail silently: tell the user (no internals), best-effort.
-        try {
-          const src = message.body?.message
-            || message.body?.callback_query?.message;
-          const chatId = src?.chat?.id;
-          if (chatId) {
-            await tgSend(cfg, chatId,
-              "⚠️ یک خطای داخلی پیش آمد و درخواستت انجام نشد. دوباره تلاش کن؛ اگر تکرار شد به مالک ربات خبر بده.");
-          }
-        } catch { /* best-effort only */ }
+        console.error("chatbot queue error:", sanitizeCronError(err));
+        if (message.retry) message.retry();
       }
-      message.ack();
     }
   },
 };

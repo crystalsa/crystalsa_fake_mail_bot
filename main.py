@@ -13,6 +13,7 @@ crystalsa-email-telegram-bot
   webhook حذف و کنترل به همین ربات برمی‌گردد. وضعیت مشترک در جدول
   bot_state دیتابیس D1 نگه داشته می‌شود.
 """
+import atexit
 import datetime
 import hashlib
 import hmac
@@ -2369,23 +2370,64 @@ class Bot:
                 backoff = min(backoff * 2, 60)
 
 
+_chatbot_child = None
+
+
+def _chatbot_missing_env():
+    """Full chatbot env validation (mirrors chatbot/main.py Config)."""
+    missing = []
+    for key in ("CHATBOT_BOT_TOKEN", "CF_API_TOKEN", "CF_ACCOUNT_ID",
+                "CF_D1_DATABASE_ID"):
+        if not (os.environ.get(key) or "").strip():
+            missing.append(key)
+    try:
+        if int(os.environ.get("OWNER_ID") or 0) <= 0:
+            missing.append("OWNER_ID")
+    except ValueError:
+        missing.append("OWNER_ID")
+    return missing
+
+
+def _terminate_chatbot_child():
+    proc = _chatbot_child
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def _chatbot_supervisor():
     """Run the separate AI chatbot (chatbot/main.py) beside the email bot.
 
     Isolated in its own process: a chatbot crash/restart never takes the
-    email bot down. Disabled until CHATBOT_BOT_TOKEN is set in .env, so
-    deploying this code before the new bot exists changes nothing.
+    email bot down. Disabled until the full chatbot env is set in .env,
+    so deploying this code before the new bot exists changes nothing.
     """
+    global _chatbot_child
+    missing = _chatbot_missing_env()
+    if missing:
+        print("chatbot: missing env %s; chatbot disabled (email bot "
+              "unaffected)" % ", ".join(missing))
+        return
     script = os.path.join(BASE_DIR, "chatbot", "main.py")
     if not os.path.isfile(script):
         print("chatbot: chatbot/main.py not found; chatbot disabled")
         return
+    atexit.register(_terminate_chatbot_child)
     backoff = 15
     while True:
         started = time.time()
         try:
-            proc = subprocess.Popen([sys.executable, "-B", script], cwd=BASE_DIR)
+            proc = subprocess.Popen([sys.executable, "-u", "-B", script],
+                                    cwd=BASE_DIR)
+            _chatbot_child = proc
             rc = proc.wait()
+            _chatbot_child = None
             if time.time() - started > 300:
                 backoff = 15  # healthy run: forget old crash backoff
             print("chatbot process exited rc=%s; restarting in %ss"
@@ -2398,9 +2440,10 @@ def _chatbot_supervisor():
 
 def start_chatbot_if_configured():
     load_dotenv()
-    if not (os.environ.get("CHATBOT_BOT_TOKEN") or "").strip():
-        print("chatbot: CHATBOT_BOT_TOKEN not set; chatbot disabled "
-              "(email bot unaffected)")
+    missing = _chatbot_missing_env()
+    if missing:
+        print("chatbot: missing env %s; chatbot disabled "
+              "(email bot unaffected)" % ", ".join(missing))
         return False
     threading.Thread(target=_chatbot_supervisor, daemon=True,
                      name="chatbot-supervisor").start()

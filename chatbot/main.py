@@ -50,6 +50,10 @@ CAP_TEST_MAX_TOKENS = 256       # room for reasoning before visible content
 PENDING_TTL = 15 * 60
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_FILE_TEXT_CHARS = 60000
+MAX_PDF_STREAM_BYTES = 2 * 1024 * 1024  # decompression output cap per stream
+SUMMARY_FETCH_LIMIT = 200
+SUMMARY_TRANSCRIPT_CHARS = 40000
+SENSITIVE_PENDING_PREFIXES = ("add_provider_key", "edit_provider_key")
 SYSTEM_PROMPT = ("تو یک دستیار هوش مصنوعی فارسی‌زبان هستی. دقیق، مفید و "
                  "روشن جواب بده؛ اگر سؤال فارسی است فارسی جواب بده.")
 CAP_COLUMNS = {"tx": "cap_text", "im": "cap_image", "fi": "cap_file",
@@ -100,6 +104,31 @@ def chunk_text(text, limit=MAX_TG_LEN):
     if rest:
         chunks.append(rest)
     return chunks
+
+
+def chunk_escaped(text, limit=MAX_TG_LEN):
+    """Escape first, then chunk so every chunk is within the limit and no
+    HTML entity (&amp; etc.) is split across chunks."""
+    escaped = esc(text)
+    chunks = chunk_text(escaped, limit)
+    fixed = []
+    carry = ""
+    for chunk in chunks:
+        chunk = carry + chunk
+        carry = ""
+        # If chunk ends inside an entity, move the partial entity onward.
+        amp = chunk.rfind("&")
+        if amp > chunk.rfind(";") and len(chunk) - amp <= 10:
+            carry = chunk[amp:]
+            chunk = chunk[:amp].rstrip()
+        if chunk:
+            fixed.append(chunk)
+    if carry:
+        if fixed and len(fixed[-1]) + 1 + len(carry) <= limit:
+            fixed[-1] = fixed[-1] + " " + carry
+        else:
+            fixed.append(carry)
+    return fixed
 
 
 def paginate(total, page, per_page):
@@ -255,7 +284,8 @@ def _inline_rich(text):
                   lambda m: stash("<code>%s</code>" % esc(m.group(1))), text)
     text = esc(text)
     text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
-                  r'<a href="\2">\1</a>', text)
+                  lambda m: '<a href="%s">%s</a>' % (
+                      m.group(2).replace('"', "&quot;"), m.group(1)), text)
     text = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"__([^_\n]+)__", r"<b>\1</b>", text)
     text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", text)
@@ -336,10 +366,12 @@ def classify_error(status, message="", retry_after=None):
     """-> (kind, cooldown_seconds, short_reason_fa)."""
     msg = str(message or "").lower()
     if status == 429 or "rate limit" in msg or "quota" in msg \
-            or "insufficient" in msg:
+            or "insufficient_quota" in msg or "insufficient quota" in msg \
+            or "balance" in msg or "insufficient credit" in msg:
         cooldown = int(retry_after) if retry_after else 1800
         return "quota", max(60, min(cooldown, 86400)), "سهمیه تمام شده"
     if status in (401, 403):
+        # includes "insufficient permissions" with 401/403 -> auth
         return "auth", 86400, "کلید یا دسترسی رد شد"
     if status == 404:
         return "notfound", 86400, "مدل پیدا نشد"
@@ -437,9 +469,10 @@ def pdf_extract_text(data, limit=MAX_FILE_TEXT_CHARS):
                              re.S):
         raw = match.group(1)
         try:
-            content = zlib.decompress(raw)
+            content = zlib.decompressobj().decompress(
+                raw, MAX_PDF_STREAM_BYTES)
         except Exception:
-            content = raw
+            content = raw[:MAX_PDF_STREAM_BYTES]
         for s in re.findall(rb"\((?:\\.|[^()\\])*\)\s*Tj", content):
             texts.append(_pdf_unescape(s[1:s.rfind(b")")]))
         for arr in re.findall(rb"\[(.*?)\]\s*TJ", content, re.S):
@@ -473,6 +506,73 @@ def tiny_wav_b64():
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def document_is_extractable(file_name="", mime=""):
+    """Text/PDF documents are extracted locally and sent as text, so they
+    need cap_text, not cap_file."""
+    ext = os.path.splitext(str(file_name or "").lower())[1]
+    mime = str(mime or "").lower()
+    return (ext == ".pdf" or mime == "application/pdf" or ext in TEXT_EXTS
+            or mime.startswith("text/")
+            or mime in ("application/json", "application/xml"))
+
+
+def media_capability(media_kind, file_name="", mime=""):
+    if media_kind == "document" and document_is_extractable(file_name, mime):
+        return "cap_text"
+    return MEDIA_CAP.get(media_kind)
+
+
+def audio_format(mime="", file_name=""):
+    mime = str(mime or "").lower()
+    ext = os.path.splitext(str(file_name or "").lower())[1].lstrip(".")
+    if ext in ("m4a", "aac", "webm", "wav", "mp3", "ogg", "flac"):
+        return ext
+    for needle, fmt in (("mp4", "m4a"), ("m4a", "m4a"), ("aac", "aac"),
+                        ("webm", "webm"), ("wav", "wav"), ("mpeg", "mp3"),
+                        ("mp3", "mp3"), ("flac", "flac"), ("ogg", "ogg")):
+        if needle in mime:
+            return fmt
+    return "ogg"
+
+
+def extract_content_text(content):
+    """OpenAI content: plain string or list of parts -> text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, dict):
+                    text = text.get("value")
+                if text:
+                    parts.append(str(text))
+        return "".join(parts)
+    return ""
+
+
+def usage_tokens(usage):
+    usage = usage or {}
+    total = int(usage.get("total_tokens") or 0)
+    if total:
+        return total
+    return (int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+            + int(usage.get("completion_tokens")
+                  or usage.get("output_tokens") or 0))
+
+
+def loads_payload(raw):
+    """Guarded json.loads for stored request payloads -> dict or None."""
+    try:
+        payload = json.loads(raw or "{}")
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 # ----------------------------------------------------------------- callbacks
 # Short prefixes, numeric IDs only, always <= 64 bytes (tested).
 
@@ -485,10 +585,14 @@ def cb_conv_del(cid):     return "conv:d:%d" % int(cid)
 def cb_conv_del_yes(cid): return "conv:dy:%d" % int(cid)
 def cb_models(page):      return "models:%d" % int(page)
 def cb_model(mid):        return "model:%d" % int(mid)
-def cb_model_toggle(mid): return "model:t:%d" % int(mid)
+def cb_model_toggle(mid, state=None):
+    return "model:t:%d" % int(mid) if state is None else \
+        "model:t:%d:%d" % (int(mid), int(state))
 def cb_model_up(mid):     return "model:up:%d" % int(mid)
 def cb_model_down(mid):   return "model:dn:%d" % int(mid)
-def cb_model_cap(mid, cap): return "model:cap:%d:%s" % (int(mid), cap)
+def cb_model_cap(mid, cap, state=None):
+    return "model:cap:%d:%s" % (int(mid), cap) if state is None else \
+        "model:cap:%d:%s:%d" % (int(mid), cap, int(state))
 def cb_model_test(mid):   return "model:test:%d" % int(mid)
 def cb_model_ig_test(mid): return "model:igt:%d" % int(mid)
 def cb_model_ig_test_yes(mid): return "model:igty:%d" % int(mid)
@@ -498,21 +602,29 @@ def cb_model_del_yes(mid): return "model:dy:%d" % int(mid)
 def cb_providers(page):   return "providers:%d" % int(page)
 def cb_provider(pid):     return "prov:%d" % int(pid)
 def cb_provider_add():    return "prov:add"
-def cb_provider_toggle(pid): return "prov:t:%d" % int(pid)
+def cb_provider_toggle(pid, state=None):
+    return "prov:t:%d" % int(pid) if state is None else \
+        "prov:t:%d:%d" % (int(pid), int(state))
 def cb_provider_base(pid): return "prov:base:%d" % int(pid)
 def cb_provider_key(pid): return "prov:key:%d" % int(pid)
 def cb_provider_models(pid): return "prov:models:%d" % int(pid)
 def cb_provider_manual(pid): return "prov:manual:%d" % int(pid)
 def cb_provider_del(pid): return "prov:d:%d" % int(pid)
 def cb_provider_del_yes(pid): return "prov:dy:%d" % int(pid)
-def cb_pm_toggle(pid, idx): return "pm:t:%d:%d" % (int(pid), int(idx))
+def cb_pm_toggle(pid, idx, state=None):
+    return "pm:t:%d:%d" % (int(pid), int(idx)) if state is None else \
+        "pm:t:%d:%d:%d" % (int(pid), int(idx), int(state))
 def cb_pm_page(pid, page): return "pm:p:%d:%d" % (int(pid), int(page))
 def cb_pm_ok(pid):        return "pm:ok:%d" % int(pid)
 def cb_users(page):       return "users:%d" % int(page)
 def cb_user(uid):         return "user:%d" % int(uid)
 def cb_user_add():        return "user:add"
-def cb_user_toggle(uid):  return "user:t:%d" % int(uid)
-def cb_user_allow_manual(uid): return "user:am:%d" % int(uid)
+def cb_user_toggle(uid, state=None):
+    return "user:t:%d" % int(uid) if state is None else \
+        "user:t:%d:%d" % (int(uid), int(state))
+def cb_user_allow_manual(uid, state=None):
+    return "user:am:%d" % int(uid) if state is None else \
+        "user:am:%d:%d" % (int(uid), int(state))
 def cb_user_del(uid):     return "user:d:%d" % int(uid)
 def cb_user_del_yes(uid): return "user:dy:%d" % int(uid)
 def cb_select_page(page): return "selmodel:%d" % int(page)
@@ -629,10 +741,12 @@ def _drop_connection(scheme, host, port):
 def _http_raw(url, method, data, headers, timeout, redirects=3):
     """One HTTP request over a pooled connection -> (status, raw, headers).
 
-    A reused connection that turns out to be stale (server closed it while
-    idle) is retried once on a fresh connection; a failure on a fresh
-    connection is raised as-is, so a request is never silently duplicated
-    after a genuine network error mid-flight on a new socket.
+    A reused connection that turns out to be stale is retried once on a
+    fresh connection only when the request provably was not processed:
+    an idempotent GET/HEAD, or a failure while still sending the request
+    (the server closed the idle socket before this request). A POST that
+    fails waiting for the response is ambiguous and is never retried.
+    Redirects to another host strip Authorization.
     """
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme or "https"
@@ -649,12 +763,14 @@ def _http_raw(url, method, data, headers, timeout, redirects=3):
         hdrs["Content-Length"] = str(len(data))
     for attempt in (0, 1):
         conn, reused = _pooled_connection(scheme, host, port, timeout)
+        phase = "request"
         try:
             if conn.sock is not None:
                 conn.sock.settimeout(timeout)
             else:
                 conn.timeout = timeout
             conn.request(method, path, body=data, headers=hdrs)
+            phase = "response"
             resp = conn.getresponse()
             raw = resp.read()
             status = resp.status
@@ -664,12 +780,21 @@ def _http_raw(url, method, data, headers, timeout, redirects=3):
                 _drop_connection(scheme, host, port)
         except Exception:
             _drop_connection(scheme, host, port)
-            if reused and attempt == 0:
+            if reused and attempt == 0 and (
+                    method.upper() in ("GET", "HEAD") or phase == "request"):
                 continue
             raise
         if location and redirects > 0:
-            return _http_raw(urllib.parse.urljoin(url, location), method,
-                             data, headers, timeout, redirects - 1)
+            target = urllib.parse.urljoin(url, location)
+            next_headers = dict(headers or {})
+            target_parsed = urllib.parse.urlparse(target)
+            if (target_parsed.hostname, target_parsed.port,
+                    target_parsed.scheme) != (host, parsed.port, scheme):
+                for key in list(next_headers):
+                    if key.lower() in ("authorization", "cookie"):
+                        del next_headers[key]
+            return _http_raw(target, method, data, next_headers, timeout,
+                             redirects - 1)
         return status, raw, resp_headers
     raise ApiError("unreachable")  # pragma: no cover
 
@@ -694,7 +819,10 @@ def http_json(url, method="GET", body=None, headers=None, timeout=35):
         except Exception:
             pass
         raise ApiError(detail or ("HTTP %s" % status), status=status)
-    return json.loads(raw.decode("utf-8", "replace") or "{}")
+    try:
+        return json.loads(raw.decode("utf-8", "replace") or "{}")
+    except Exception:
+        raise ApiError("malformed JSON response", status=status)
 
 
 # ------------------------------------------------------------------ telegram
@@ -744,7 +872,7 @@ class Telegram:
                 self._rich_disabled_until = time.time() + 600
         return self.send(chat_id, html_text, keyboard)
 
-    def edit(self, chat_id, message_id, text, keyboard=None):
+    def edit(self, chat_id, message_id, text, keyboard=None, fallback=True):
         payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
                    "parse_mode": "HTML", "disable_web_page_preview": True}
         if keyboard is not None:
@@ -754,6 +882,8 @@ class Telegram:
         except ApiError as e:
             if "not modified" in str(e).lower():
                 return None
+            if not fallback:
+                raise
             return self.send(chat_id, text, keyboard)
 
     def delete(self, chat_id, message_id):
@@ -867,6 +997,14 @@ def _provider_error_body(raw):
         return raw.decode("utf-8", "replace")[:300]
 
 
+def _error_status(code):
+    try:
+        status = int(code)
+    except (TypeError, ValueError):
+        return None
+    return status if 100 <= status <= 599 else None
+
+
 class ProviderClient:
     """OpenAI-compatible chat/images calls for one provider."""
 
@@ -892,7 +1030,13 @@ class ProviderClient:
             raise ModelError(_provider_error_body(raw) or "HTTP %s" % status,
                              status=status,
                              retry_after=_retry_after(headers))
-        return json.loads(raw.decode("utf-8", "replace") or "{}")
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            raise ModelError("malformed JSON response", status=status)
+        if not isinstance(payload, dict):
+            raise ModelError("malformed JSON response", status=status)
+        return payload
 
     def list_models(self, timeout=30):
         payload = self._json_call("GET", "/models", timeout=timeout)
@@ -908,12 +1052,20 @@ class ProviderClient:
         body["stream"] = False
         data = self._json_call("POST", "/chat/completions", body,
                                timeout=timeout)
+        if data.get("error"):
+            err = data["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            code = err.get("code") if isinstance(err, dict) else None
+            raise ModelError(str(msg or code or "provider error"),
+                             status=_error_status(code))
         choices = data.get("choices") or []
         content = ""
         if choices:
-            content = str((choices[0].get("message") or {}).get("content") or "")
-        usage = data.get("usage") or {}
-        return content, int(usage.get("total_tokens") or 0), bool(choices)
+            message = choices[0].get("message") or {}
+            content = extract_content_text(message.get("content"))
+            if not content:
+                content = extract_content_text(choices[0].get("text"))
+        return content, usage_tokens(data.get("usage")), bool(choices)
 
     def chat_stream(self, payload, on_progress=None,
                     progress_deadline=PROGRESS_DEADLINE,
@@ -950,7 +1102,56 @@ class ProviderClient:
                                  retry_after=_retry_after(resp.headers))
             sock = conn.sock
             buffer = b""
-            while True:
+            done = False
+
+            def process_line(raw_line):
+                nonlocal tokens, got_tokens, last_progress, done
+                line = raw_line.strip()
+                if not line:
+                    return
+                # Any provider activity (keepalive comment, role,
+                # tool_calls, reasoning, ...) resets the progress clock.
+                last_progress = time.time()
+                if not line.startswith(b"data:"):
+                    return
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                    return
+                try:
+                    obj = json.loads(data.decode("utf-8", "replace"))
+                except Exception:
+                    return
+                if not isinstance(obj, dict):
+                    return
+                if obj.get("error"):
+                    err = obj["error"]
+                    if isinstance(err, dict):
+                        msg = err.get("message") or err.get("code") or ""
+                        status = _error_status(
+                            err.get("status") or err.get("code"))
+                    else:
+                        msg, status = str(err), None
+                    raise ModelError(str(msg or "provider error"),
+                                     status=status, got_tokens=got_tokens)
+                tokens = usage_tokens(obj.get("usage")) or tokens
+                choices = obj.get("choices") or []
+                if not choices:
+                    return
+                choice = choices[0]  # first choice only
+                delta = choice.get("delta") or choice.get("message") or {}
+                piece = extract_content_text(delta.get("content"))
+                if not piece:
+                    piece = extract_content_text(choice.get("text"))
+                if piece:
+                    content_parts.append(piece)
+                    if piece.strip():
+                        got_tokens = True
+                    last_progress = time.time()
+                    if on_progress:
+                        on_progress()
+
+            while not done:
                 now = time.time()
                 if now - started > overall_cap:
                     raise ModelError("timeout overall", got_tokens=got_tokens)
@@ -969,37 +1170,15 @@ class ProviderClient:
                                      got_tokens=got_tokens)
                 if not chunk:
                     break
+                last_progress = time.time()  # any provider bytes = activity
                 buffer += chunk
-                while b"\n" in buffer:
+                while b"\n" in buffer and not done:
                     line, buffer = buffer.split(b"\n", 1)
-                    line = line.strip()
-                    if not line.startswith(b"data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == b"[DONE]":
-                        buffer = b""
-                        chunk = b""
-                        break
-                    try:
-                        obj = json.loads(data.decode("utf-8", "replace"))
-                    except Exception:
-                        continue
-                    usage = obj.get("usage") or {}
-                    if usage.get("total_tokens"):
-                        tokens = int(usage["total_tokens"])
-                    for choice in obj.get("choices") or []:
-                        delta = choice.get("delta") or choice.get("message") or {}
-                        piece = delta.get("content") or ""
-                        if piece:
-                            content_parts.append(str(piece))
-                            got_tokens = True
-                            last_progress = time.time()
-                            if on_progress:
-                                on_progress()
-                        elif delta.get("reasoning_content"):
-                            last_progress = time.time()
-                if chunk == b"" and buffer == b"":
-                    break
+                    process_line(line)
+            if not done and buffer.strip():
+                # Flush a final SSE line that arrived without a newline.
+                for line in buffer.split(b"\n"):
+                    process_line(line)
         except ModelError:
             raise
         except (socket.timeout, TimeoutError):
@@ -1012,7 +1191,7 @@ class ProviderClient:
             except Exception:
                 pass
         content = "".join(content_parts)
-        if not content:
+        if not content.strip():
             raise ModelError("empty response", got_tokens=got_tokens)
         return content, tokens
 
@@ -1115,24 +1294,36 @@ class Bot:
         self._active_mode = "primary"
         self._schema_ready = False
         self._write_queue = queue.Queue()
+        self._cap_test_inflight = set()
+        self._cap_test_lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="chatbot-bg")
         threading.Thread(target=self._writer_loop, daemon=True,
                          name="chatbot-writer").start()
 
     # ----- ordered background D1 writer -----
-    def _enqueue_write(self, label, fn):
-        self._write_queue.put((label, fn))
+    def _enqueue_write(self, label, fn, done=None):
+        self._write_queue.put((label, fn, done))
+
+    def _enqueue_write_sync(self, label, fn, timeout=20):
+        """Ordered like write-behind, but the caller waits for persistence
+        (sensitive key pending state must survive an immediate failover)."""
+        done = threading.Event()
+        self._enqueue_write(label, fn, done)
+        if not done.wait(timeout):
+            print("chatbot sync write %s timed out" % label)
 
     def _writer_loop(self):
         while True:
             # Block until work arrives (was a 0.25s poll = 4 wakeups/sec
             # forever). _persist_last_update enqueues a wake-up sentinel.
-            label, fn = self._write_queue.get()
+            label, fn, done = self._write_queue.get()
             if fn is not None:
                 try:
                     self._run_write(label, fn)
                 finally:
+                    if done is not None:
+                        done.set()
                     self._write_queue.task_done()
             # last_update_id is coalesced: only the newest value is written,
             # and only after queued pending/user writes, so a failover never
@@ -1184,7 +1375,7 @@ class Bot:
             else:
                 wake = False
         if wake:
-            self._write_queue.put((None, None))  # wake the writer thread
+            self._write_queue.put((None, None, None))  # wake writer thread
 
     def _invalidate_caches(self):
         with self._cache_lock:
@@ -1316,10 +1507,7 @@ class Bot:
             self._user_cache[uid] = (row, now + USER_CACHE_TTL)
             if uid not in self._pending_cache:
                 if p_kind:
-                    try:
-                        data = json.loads(p_data or "{}")
-                    except Exception:
-                        data = {}
+                    data = loads_payload(p_data) or {}
                     self._pending_cache[uid] = {
                         "user_id": uid, "kind": p_kind, "data": data,
                         "expires_at": p_expires}
@@ -1353,12 +1541,16 @@ class Bot:
         with self._cache_lock:
             self._pending_cache[uid] = row
         payload = json.dumps(row["data"])
-        self._enqueue_write("set_pending", lambda: self.db.query(
+        write = lambda: self.db.query(  # noqa: E731
             "INSERT INTO chat_pending (user_id, kind, data, expires_at)"
             " VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
             " kind=excluded.kind, data=excluded.data,"
             " expires_at=excluded.expires_at",
-            [uid, kind, payload, expires]))
+            [uid, kind, payload, expires])
+        if str(kind).startswith(SENSITIVE_PENDING_PREFIXES):
+            self._enqueue_write_sync("set_pending", write)
+        else:
+            self._enqueue_write("set_pending", write)
 
     def get_pending(self, user_id):
         uid = int(user_id)
@@ -1369,10 +1561,7 @@ class Bot:
             fetched = self.db.one(
                 "SELECT * FROM chat_pending WHERE user_id=?", [uid])
             if fetched:
-                try:
-                    fetched["data"] = json.loads(fetched.get("data") or "{}")
-                except Exception:
-                    fetched["data"] = {}
+                fetched["data"] = loads_payload(fetched.get("data")) or {}
             with self._cache_lock:
                 # A concurrent set_pending wins over this stale read.
                 row = self._pending_cache.setdefault(uid, fetched)
@@ -1391,9 +1580,25 @@ class Bot:
             if self._pending_cache.get(uid) is None and \
                     uid in self._pending_cache:
                 return  # already known-empty; nothing to delete in D1
+            known = uid in self._pending_cache
+            current = self._pending_cache.get(uid)
             self._pending_cache[uid] = None
-        self._enqueue_write("clear_pending", lambda: self.db.query(
-            "DELETE FROM chat_pending WHERE user_id=?", [uid]))
+        write = lambda: self.db.query(  # noqa: E731
+            "DELETE FROM chat_pending WHERE user_id=?", [uid])
+        sensitive = (not known) or bool(
+            current and str(current.get("kind") or "").startswith(
+                SENSITIVE_PENDING_PREFIXES))
+        if sensitive:
+            self._enqueue_write_sync("clear_pending", write)
+        else:
+            self._enqueue_write("clear_pending", write)
+
+    def sensitive_pending(self, user_id):
+        pending = self.get_pending(user_id)
+        if pending and str(pending.get("kind") or "").startswith(
+                SENSITIVE_PENDING_PREFIXES):
+            return pending
+        return None
 
     # ----- models / providers -----
     def all_models(self):
@@ -1594,7 +1799,8 @@ class Bot:
     def show_select_model(self, chat_id, user, page, message_id=None):
         models = [m for m in self.all_models()
                   if int(m.get("enabled") or 0)
-                  and int(m.get("provider_enabled") or 0)]
+                  and int(m.get("provider_enabled") or 0)
+                  and int(m.get("cap_text") or 0)]
         page, total_pages, offset = paginate(len(models), page, 10)
         mode = user.get("mode") or "auto"
         selected = int(user.get("selected_model_id") or 0)
@@ -1673,17 +1879,17 @@ class Bot:
                    esc(m.get("provider_name") or ""), esc(m["model_id"]),
                    "فعال ✅" if int(m.get("enabled") or 0) else "غیرفعال ⛔",
                    cool_text, err, caps))
-        cap_row1 = [{"text": "%s %s" % ("✅" if int(m.get(CAP_COLUMNS[k]) or 0)
-                                        else "❌", CAP_LABELS[k]),
-                     "callback_data": cb_model_cap(model_id, k)}
-                    for k in ("tx", "im", "fi")]
-        cap_row2 = [{"text": "%s %s" % ("✅" if int(m.get(CAP_COLUMNS[k]) or 0)
-                                        else "❌", CAP_LABELS[k]),
-                     "callback_data": cb_model_cap(model_id, k)}
-                    for k in ("vo", "se", "ig")]
+        def cap_btn(k):
+            on = int(m.get(CAP_COLUMNS[k]) or 0)
+            return {"text": "%s %s" % ("✅" if on else "❌", CAP_LABELS[k]),
+                    "callback_data": cb_model_cap(model_id, k, 0 if on else 1)}
+        cap_row1 = [cap_btn(k) for k in ("tx", "im", "fi")]
+        cap_row2 = [cap_btn(k) for k in ("vo", "se", "ig")]
         keyboard = [
             [{"text": "⛔ غیرفعال کن" if int(m.get("enabled") or 0)
-              else "✅ فعال کن", "callback_data": cb_model_toggle(model_id)},
+              else "✅ فعال کن",
+              "callback_data": cb_model_toggle(
+                  model_id, 0 if int(m.get("enabled") or 0) else 1)},
              {"text": "⬆️ بالاتر", "callback_data": cb_model_up(model_id)},
              {"text": "⬇️ پایین‌تر", "callback_data": cb_model_down(model_id)}],
             cap_row1, cap_row2,
@@ -1754,13 +1960,20 @@ class Bot:
             [{"text": "🔗 تغییر آدرس", "callback_data": cb_provider_base(provider_id)},
              {"text": "🔑 تعویض کلید", "callback_data": cb_provider_key(provider_id)}],
             [{"text": "⛔ غیرفعال کن" if int(p.get("enabled") or 0)
-              else "✅ فعال کن", "callback_data": cb_provider_toggle(provider_id)},
+              else "✅ فعال کن",
+              "callback_data": cb_provider_toggle(
+                  provider_id, 0 if int(p.get("enabled") or 0) else 1)},
              {"text": "🗑️ حذف", "callback_data": cb_provider_del(provider_id)}],
             self.back_row(cb_providers(0)),
         ]
         self.show_screen(chat_id, text, keyboard, message_id)
 
     def start_provider_models(self, chat_id, user, provider_id, message_id=None):
+        if self.sensitive_pending(user["telegram_id"]):
+            self.tg.send(chat_id,
+                         "🔑 اول کلید API را بفرست یا با «لغو» این مرحله را "
+                         "تمام کن؛ بعد سراغ کار دیگری می‌رویم.")
+            return
         p = self.db.one("SELECT * FROM chat_providers WHERE id=?",
                         [int(provider_id)])
         if not p:
@@ -1803,7 +2016,9 @@ class Bot:
         for idx in range(offset, min(offset + 10, len(ids))):
             mark = "✅ " if idx in selected else "⬜ "
             keyboard.append([{"text": mark + str(ids[idx])[:50],
-                              "callback_data": cb_pm_toggle(provider_id, idx)}])
+                              "callback_data": cb_pm_toggle(
+                                  provider_id, idx,
+                                  0 if idx in selected else 1)}])
         keyboard += page_nav(page, total_pages, "pm:p:%d:" % int(provider_id))
         keyboard.append([
             {"text": "✅ افزودن انتخاب‌شده‌ها (%s)" % fa_digits(len(selected)),
@@ -1850,24 +2065,37 @@ class Bot:
             keyboard.append([
                 {"text": "⛔ غیرفعال کن" if int(u.get("enabled") or 0)
                  else "✅ فعال کن",
-                 "callback_data": cb_user_toggle(telegram_id)},
+                 "callback_data": cb_user_toggle(
+                     telegram_id, 0 if int(u.get("enabled") or 0) else 1)},
                 {"text": "🤖 انتخاب دستی: %s"
                  % ("روشن" if int(u.get("allow_manual") or 0) else "خاموش"),
-                 "callback_data": cb_user_allow_manual(telegram_id)}])
+                 "callback_data": cb_user_allow_manual(
+                     telegram_id,
+                     0 if int(u.get("allow_manual") or 0) else 1)}])
             keyboard.append([{"text": "🗑️ حذف کاربر",
                               "callback_data": cb_user_del(telegram_id)}])
         keyboard.append(self.back_row(cb_users(0)))
         self.show_screen(chat_id, text, keyboard, message_id)
 
-    def confirm_screen(self, chat_id, text, yes_cb, back_cb, message_id=None):
-        keyboard = [[{"text": "✅ بله، حذف کن", "callback_data": yes_cb},
+    def confirm_screen(self, chat_id, text, yes_cb, back_cb, message_id=None,
+                       yes_label="✅ بله، حذف کن"):
+        keyboard = [[{"text": yes_label, "callback_data": yes_cb},
                      {"text": "✖️ نه", "callback_data": back_cb}]]
         self.show_screen(chat_id, text, keyboard, message_id)
 
     def ask_text(self, chat_id, user, kind, prompt, data=None):
+        existing = self.sensitive_pending(user["telegram_id"])
+        if existing and existing["kind"] != kind:
+            # Never replace a pending API-key prompt: the next text the
+            # user sends must not be captured by a different flow.
+            self.tg.send(chat_id,
+                         "🔑 اول کلید API را بفرست یا با «لغو» این مرحله را "
+                         "تمام کن؛ بعد سراغ کار دیگری می‌رویم.")
+            return False
         self.set_pending(user["telegram_id"], kind, data)
         self.tg.send_screen(chat_id, prompt,
                             [[{"text": "✖️ لغو", "callback_data": cb_cancel()}]])
+        return True
 
 
     # ----- chat engine -----
@@ -1936,17 +2164,29 @@ class Bot:
     def maybe_summarize(self, conv, candidates):
         rows = self.db.query(
             "SELECT * FROM chat_messages WHERE conversation_id=? AND id>?"
-            " ORDER BY id",
-            [int(conv["id"]), int(conv.get("summary_upto_id") or 0)])
+            " ORDER BY id LIMIT ?",
+            [int(conv["id"]), int(conv.get("summary_upto_id") or 0),
+             SUMMARY_FETCH_LIMIT])
         total_chars = sum(len(r.get("content") or "") for r in rows)
         if not summary_needed(len(rows), total_chars) or len(rows) <= 20:
             return conv
-        older = rows[:-20]
-        transcript = "\n".join(
-            "%s: %s" % ("کاربر" if r.get("role") == "user" else "دستیار",
-                        (r.get("content") or "")[:2000]) for r in older)
+        # Bounded batch: only messages actually included in the transcript
+        # may be marked summarized; the rest wait for the next round.
+        included, lines, size = [], [], 0
+        for r in rows[:-20]:
+            line = "%s: %s" % ("کاربر" if r.get("role") == "user" else "دستیار",
+                               (r.get("content") or "")[:2000])
+            if included and size + len(line) > SUMMARY_TRANSCRIPT_CHARS:
+                break
+            included.append(r)
+            lines.append(line)
+            size += len(line)
+        if not included:
+            return conv
+        older = included
+        transcript = "\n".join(lines)
         prompt = ("گفت‌وگوی زیر را به فارسی خلاصه کن؛ نکته‌های مهم، تصمیم‌ها و "
-                  "ترجیح‌های کاربر را نگه دار و کوتاه بنویس:\n\n" + transcript[:40000])
+                  "ترجیح‌های کاربر را نگه دار و کوتاه بنویس:\n\n" + transcript)
         if conv.get("summary"):
             prompt = "خلاصه قبلی:\n%s\n\n%s" % (conv["summary"], prompt)
         for model in candidates[:2]:
@@ -1982,11 +2222,7 @@ class Bot:
                     "image_url": {"url": "data:%s;base64,%s"
                                   % (mime or "image/jpeg", b64)}}, ""
         if kind in ("voice", "audio"):
-            fmt = "ogg"
-            if "wav" in mime or name.lower().endswith(".wav"):
-                fmt = "wav"
-            elif "mpeg" in mime or name.lower().endswith(".mp3"):
-                fmt = "mp3"
+            fmt = audio_format(mime, name)
             return {"type": "input_audio",
                     "input_audio": {"data": base64.b64encode(data).decode("ascii"),
                                     "format": fmt}}, ""
@@ -2048,18 +2284,27 @@ class Bot:
 
     def mark_model_failure(self, model, error):
         kind, cooldown, reason = classify_error(
-            error.status, str(error), error.retry_after)
-        self.db.query(
-            "UPDATE chat_models SET cooldown_until=?, last_error=? WHERE id=?",
-            [int(time.time()) + cooldown,
-             short_error("%s: %s" % (kind, error)), int(model["id"])])
+            getattr(error, "status", None), str(error),
+            getattr(error, "retry_after", None))
+        try:
+            self.db.query(
+                "UPDATE chat_models SET cooldown_until=?, last_error=?"
+                " WHERE id=?",
+                [int(time.time()) + cooldown,
+                 short_error("%s: %s" % (kind, error)), int(model["id"])])
+        except Exception as e:
+            print("chatbot mark failure write failed: %s" % short_error(str(e)))
         return kind, reason
 
     def mark_model_success(self, model, latency_ms):
         old = int(model.get("avg_latency_ms") or 0)
         avg = int(old * 0.7 + latency_ms * 0.3) if old else int(latency_ms)
-        self.db.query("UPDATE chat_models SET avg_latency_ms=?, last_error='',"
-                      " cooldown_until=0 WHERE id=?", [avg, int(model["id"])])
+        try:
+            self.db.query(
+                "UPDATE chat_models SET avg_latency_ms=?, last_error='',"
+                " cooldown_until=0 WHERE id=?", [avg, int(model["id"])])
+        except Exception as e:
+            print("chatbot mark success write failed: %s" % short_error(str(e)))
 
     def notify_owner_failure(self, user, failures):
         if int(user["telegram_id"]) == self.cfg.owner_id:
@@ -2077,6 +2322,59 @@ class Bot:
         with self.user_lock(user["telegram_id"]):
             self._run_chat_locked(user, chat_id, payload, request_id)
 
+    def deliver_answer(self, chat_id, answer):
+        """Send a generated answer. Rich first (length checked on the
+        escaped rich HTML), classic chunks escaped before chunking.
+        Raises only if classic delivery also fails."""
+        content = answer.get("content") or ""
+        footer = "\n\n🤖 %s | ⏱ %s ثانیه | 🔢 %s توکن" % (
+            answer.get("model_name") or "مدل",
+            fa_digits(max(1, int(answer.get("latency_ms") or 0) // 1000)),
+            fa_digits(answer.get("tokens") or 0))
+        keyboard = [[{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
+                     {"text": "💬 گفت‌وگوها", "callback_data": cb_convs(0)},
+                     {"text": "🏠 منو", "callback_data": cb_home()}]]
+        rich = markdown_to_rich(content) + \
+            "<footer>%s</footer>" % esc(footer.strip())
+        if len(rich) <= RICH_MAX_LEN:
+            try:
+                self.tg.send_rich(chat_id, rich, keyboard)
+                return
+            except Exception:
+                pass
+        chunks = chunk_escaped(content + footer)
+        for i, chunk in enumerate(chunks):
+            self.tg.send(chat_id, chunk,
+                         keyboard if i == len(chunks) - 1 else None)
+
+    def _finish_delivery(self, user, chat_id, payload, request_id):
+        """Deliver payload['answer']; done only after delivery succeeds.
+        Delivery failure -> failed + retry that redelivers, never
+        regenerates."""
+        try:
+            self.deliver_answer(chat_id, payload["answer"])
+        except Exception as e:
+            print("chatbot answer delivery failed: %s" % short_error(str(e)))
+            try:
+                self.update_request(request_id, payload, "failed")
+            except Exception:
+                pass
+            try:
+                self.tg.send(
+                    chat_id,
+                    "⚠️ پاسخ آماده شد ولی ارسالش خراب شد؛ با «تلاش دوباره» "
+                    "همان پاسخ را دوباره می‌فرستم.",
+                    [[{"text": "🔁 تلاش دوباره",
+                       "callback_data": cb_retry(request_id)}]])
+            except Exception:
+                pass
+            return False
+        try:
+            self.update_request(request_id, payload, "done")
+        except Exception:
+            pass
+        return True
+
     def _run_chat_locked(self, user, chat_id, payload, request_id=None):
         conv = None
         if payload.get("conversation_id"):
@@ -2086,26 +2384,34 @@ class Bot:
         if not conv:
             conv = self.active_conversation(user)
         payload["conversation_id"] = int(conv["id"])
+        # A stored answer means generation already happened; a retry only
+        # redelivers it.
+        if payload.get("answer") and request_id is not None:
+            self._finish_delivery(user, chat_id, payload, request_id)
+            return
         media_kind = payload.get("media_kind") or ""
-        capability = MEDIA_CAP.get(media_kind)
+        capability = media_capability(media_kind, payload.get("file_name"),
+                                      payload.get("mime")) or "cap_text"
         models = self.all_models()
         candidates, earliest = candidate_order(
             models, user, capability=capability,
             forced_id=payload.get("forced_model_id"))
         if not candidates:
             if request_id is None:
-                request_id = self.save_request(user, conv["id"], payload)
+                request_id = self.save_request(user, conv["id"], payload,
+                                               status="failed")
             else:
                 self.update_request(request_id, payload, "failed")
             if earliest:
                 wait_min = max(1, (earliest - int(time.time()) + 59) // 60)
                 text = ("⏸️ همه مدل‌ها در استراحت‌اند؛ حدود %s دقیقه دیگر "
                         "دوباره تلاش کن." % fa_digits(wait_min))
-            elif capability:
+            elif capability == "cap_text":
+                text = ("❌ هیچ مدل فعالِ متن‌پشتیبانی اضافه نشده است؛ "
+                        "مالک ربات باید یک مدل متنی فعال کند.")
+            else:
                 text = ("❌ هیچ مدل فعالی %s را پشتیبانی نمی‌کند."
                         % MEDIA_LABEL.get(media_kind, "این رسانه"))
-            else:
-                text = "❌ هنوز مدل فعالی اضافه نشده است."
             self.tg.send(chat_id, text,
                          [[{"text": "🔁 تلاش دوباره",
                             "callback_data": cb_retry(request_id)}],
@@ -2136,9 +2442,10 @@ class Bot:
                           " WHERE id=?", [title, now, int(conv["id"])])
             conv["title"] = title
         if request_id is None:
-            request_id = self.save_request(user, conv["id"], payload)
+            request_id = self.save_request(user, conv["id"], payload,
+                                           status="processing")
         else:
-            self.update_request(request_id, payload, "pending")
+            self.update_request(request_id, payload, "processing")
 
         conv = self.maybe_summarize(conv, candidates)
         messages = self.build_context(conv, exclude_msg_id=saved_id)
@@ -2163,32 +2470,35 @@ class Bot:
         status = StatusMessage(self.tg, chat_id, candidates[0])
         failures = []
         answer = None
-        for idx, model in enumerate(candidates):
-            status.set_model(model)
-            started = time.time()
-            try:
-                content, tokens = self.attempt_model(model, messages)
-                latency_ms = int((time.time() - started) * 1000)
-                self.mark_model_success(model, latency_ms)
-                answer = (model, content, tokens, latency_ms)
-                break
-            except ModelError as e:
-                kind, reason = self.mark_model_failure(model, e)
-                failures.append((model_display(model), reason))
-                if idx + 1 < len(candidates):
-                    nxt = candidates[idx + 1]
-                    try:
-                        self.tg.send(
-                            chat_id,
-                            "⚠️ مدل «%s» کار نکرد (%s)؛ ادامه چت به مدل "
-                            "«%s» منتقل شد."
-                            % (esc(model_display(model)), esc(reason),
-                               esc(model_display(nxt))))
-                    except Exception:
-                        pass
-            except Exception as e:  # decrypt/config errors etc.
-                failures.append((model_display(model), short_error(str(e))))
-        status.delete()
+        try:
+            for idx, model in enumerate(candidates):
+                status.set_model(model)
+                started = time.time()
+                try:
+                    content, tokens = self.attempt_model(model, messages)
+                    latency_ms = int((time.time() - started) * 1000)
+                    self.mark_model_success(model, latency_ms)
+                    answer = (model, content, tokens, latency_ms)
+                    break
+                except Exception as e:
+                    # Generic errors (decrypt/config/...) get the same
+                    # cooldown + last_error + switch notice as ModelError.
+                    error = e if isinstance(e, ModelError) else ModelError(str(e))
+                    kind, reason = self.mark_model_failure(model, error)
+                    failures.append((model_display(model), reason))
+                    if idx + 1 < len(candidates):
+                        nxt = candidates[idx + 1]
+                        try:
+                            self.tg.send(
+                                chat_id,
+                                "⚠️ مدل «%s» کار نکرد (%s)؛ ادامه چت به مدل "
+                                "«%s» منتقل شد."
+                                % (esc(model_display(model)), esc(reason),
+                                   esc(model_display(nxt))))
+                        except Exception:
+                            pass
+        finally:
+            status.delete()
 
         if not answer:
             self.update_request(request_id, payload, "failed")
@@ -2203,35 +2513,26 @@ class Bot:
             return
 
         model, content, tokens, latency_ms = answer
+        payload["answer"] = {"content": content,
+                             "model_name": model_display(model),
+                             "tokens": int(tokens or 0),
+                             "latency_ms": int(latency_ms)}
         now = int(time.time())
-        self.db.query(
-            "INSERT INTO chat_messages (conversation_id, user_id, role,"
-            " content, model_name, tokens, created_at)"
-            " VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
-            [int(conv["id"]), int(user["telegram_id"]), content,
-             model_display(model), int(tokens or 0), now])
-        self.db.query("UPDATE chat_conversations SET updated_at=? WHERE id=?",
-                      [now, int(conv["id"])])
-        self.update_request(request_id, payload, "done")
-        footer = "\n\n🤖 %s | ⏱ %s ثانیه | 🔢 %s توکن" % (
-            model_display(model), fa_digits(max(1, latency_ms // 1000)),
-            fa_digits(tokens or 0))
-        keyboard = [[{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
-                     {"text": "💬 گفت‌وگوها", "callback_data": cb_convs(0)},
-                     {"text": "🏠 منو", "callback_data": cb_home()}]]
-        full = content + footer
-        if len(full) <= RICH_MAX_LEN:
-            try:
-                rich = markdown_to_rich(content) + \
-                    "<footer>%s</footer>" % esc(footer.strip())
-                self.tg.send_rich(chat_id, rich, keyboard)
-                return
-            except Exception:
-                pass
-        chunks = chunk_text(full)
-        for i, chunk in enumerate(chunks):
-            self.tg.send(chat_id, esc(chunk),
-                         keyboard if i == len(chunks) - 1 else None)
+        try:
+            self.db.query(
+                "INSERT INTO chat_messages (conversation_id, user_id, role,"
+                " content, model_name, tokens, created_at)"
+                " VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                [int(conv["id"]), int(user["telegram_id"]), content,
+                 model_display(model), int(tokens or 0), now])
+            self.db.query(
+                "UPDATE chat_conversations SET updated_at=? WHERE id=?",
+                [now, int(conv["id"])])
+            # Persist the answer before delivery so a retry redelivers it.
+            self.update_request(request_id, payload, "processing")
+        except Exception as e:
+            print("chatbot answer persist failed: %s" % short_error(str(e)))
+        self._finish_delivery(user, chat_id, payload, request_id)
 
     def run_image_gen(self, user, chat_id, prompt, request_id=None):
         with self.user_lock(user["telegram_id"]):
@@ -2239,7 +2540,8 @@ class Bot:
             candidates, earliest = candidate_order(
                 self.all_models(), user, capability="cap_image_gen")
             if request_id is None:
-                request_id = self.save_request(user, 0, payload)
+                request_id = self.save_request(user, 0, payload,
+                                               status="processing")
             if not candidates:
                 self.update_request(request_id, payload, "failed")
                 text = ("⏸️ مدل‌های ساخت عکس در استراحت‌اند؛ کمی بعد تلاش کن."
@@ -2252,53 +2554,124 @@ class Bot:
             status = StatusMessage(self.tg, chat_id, candidates[0],
                                    verb="در حال ساخت عکس")
             failures = []
-            for idx, model in enumerate(candidates):
-                status.set_model(model)
-                try:
-                    client = self.provider_client(model)
-                    kind, data = client.generate_image(model["model_id"], prompt)
+            try:
+                for idx, model in enumerate(candidates):
+                    status.set_model(model)
+                    started = time.time()
+                    try:
+                        client = self.provider_client(model)
+                        kind, data = client.generate_image(
+                            model["model_id"], prompt)
+                    except Exception as e:
+                        error = e if isinstance(e, ModelError) \
+                            else ModelError(str(e))
+                        kind_err, reason = self.mark_model_failure(model, error)
+                        failures.append((model_display(model), reason))
+                        if idx + 1 < len(candidates):
+                            try:
+                                self.tg.send(
+                                    chat_id,
+                                    "⚠️ مدل «%s» عکس نساخت (%s)؛ ادامه با مدل "
+                                    "«%s»." % (esc(model_display(model)),
+                                               esc(reason),
+                                               esc(model_display(
+                                                   candidates[idx + 1]))))
+                            except Exception:
+                                pass
+                        continue
+                    # Generation succeeded: delivery failure must not
+                    # regenerate on the next model.
+                    self.mark_model_success(
+                        model, int((time.time() - started) * 1000))
                     status.delete()
                     caption = "🎨 %s" % model_display(model)
-                    if kind == "b64":
-                        self.tg.send_photo_bytes(
-                            chat_id, base64.b64decode(data), caption)
-                    else:
-                        self.tg.send_photo_url(chat_id, data, caption)
-                    self.update_request(request_id, payload, "done")
-                    return
-                except ModelError as e:
-                    kind_err, reason = self.mark_model_failure(model, e)
-                    failures.append((model_display(model), reason))
-                    if idx + 1 < len(candidates):
+                    try:
+                        if kind == "b64":
+                            self.tg.send_photo_bytes(
+                                chat_id, base64.b64decode(data), caption)
+                        else:
+                            self.tg.send_photo_url(chat_id, data, caption)
+                    except Exception as e:
+                        print("chatbot image delivery failed: %s"
+                              % short_error(str(e)))
+                        try:
+                            self.update_request(request_id, payload, "failed")
+                        except Exception:
+                            pass
                         try:
                             self.tg.send(
                                 chat_id,
-                                "⚠️ مدل «%s» عکس نساخت (%s)؛ ادامه با مدل "
-                                "«%s»." % (esc(model_display(model)), esc(reason),
-                                           esc(model_display(candidates[idx + 1]))))
+                                "⚠️ عکس ساخته شد ولی ارسالش خراب شد؛ دوباره "
+                                "تلاش کن.",
+                                [[{"text": "🔁 تلاش دوباره",
+                                   "callback_data": cb_retry(request_id)}]])
                         except Exception:
                             pass
-                except Exception as e:
-                    failures.append((model_display(model), short_error(str(e))))
-            status.delete()
+                        return
+                    try:
+                        self.update_request(request_id, payload, "done")
+                    except Exception:
+                        pass
+                    return
+            finally:
+                status.delete()
             self.update_request(request_id, payload, "failed")
             self.tg.send(chat_id, "❌ ساخت عکس با همه مدل‌ها خراب شد.",
                          [[{"text": "🔁 تلاش دوباره",
                             "callback_data": cb_retry(request_id)}]])
             self.notify_owner_failure(user, failures)
 
-    def run_capability_test(self, chat_id, model_id, image_gen_only=False):
+    def _try_acquire_cap_test(self, model_id):
+        lock = getattr(self, "_cap_test_lock", None)
+        if lock is None:
+            lock = self._cap_test_lock = threading.Lock()
+            self._cap_test_inflight = set()
+        with lock:
+            if int(model_id) in self._cap_test_inflight:
+                return False
+            self._cap_test_inflight.add(int(model_id))
+            return True
+
+    def _release_cap_test(self, model_id):
+        lock = getattr(self, "_cap_test_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._cap_test_inflight.discard(int(model_id))
+
+    def run_capability_test(self, chat_id, model_id, image_gen_only=False,
+                            _acquired=False):
+        if not _acquired and not self._try_acquire_cap_test(model_id):
+            return  # double-tap: a test for this model is already running
+        try:
+            self._run_capability_test(chat_id, model_id, image_gen_only)
+        finally:
+            self._release_cap_test(model_id)
+
+    def _run_capability_test(self, chat_id, model_id, image_gen_only=False):
         model = self.get_model(model_id)
         if not model:
+            self.tg.send(chat_id, "❌ مدل پیدا نشد؛ تست انجام نشد.")
             return
-        client = self.provider_client(model)
+        try:
+            client = self.provider_client(model)
+        except Exception as e:
+            self.tg.send(chat_id,
+                         "❌ تست شروع نشد (%s). کلید ارائه‌دهنده را بررسی کن."
+                         % esc(short_error(str(e))))
+            return
         results = []  # (label, "yes"|"no"|"unknown", detail)
 
         def record(cap_key, outcome, detail=""):
-            if outcome != "unknown":  # transient: keep previous cap value
-                self.db.query("UPDATE chat_models SET %s=? WHERE id=?"
-                              % CAP_COLUMNS[cap_key],
-                              [1 if outcome == "yes" else 0, int(model_id)])
+            if outcome == "yes":
+                self.db.query(
+                    "UPDATE chat_models SET %s=1, cooldown_until=0,"
+                    " last_error='' WHERE id=?" % CAP_COLUMNS[cap_key],
+                    [int(model_id)])
+            elif outcome == "no":
+                self.db.query("UPDATE chat_models SET %s=0 WHERE id=?"
+                              % CAP_COLUMNS[cap_key], [int(model_id)])
+            # unknown (transient): keep previous cap value
             results.append((CAP_LABELS[cap_key], outcome, detail))
 
         def check(cap_key, messages, stream=False):
@@ -2311,8 +2684,8 @@ class Bot:
                             payload, progress_deadline=CAP_TEST_PROGRESS,
                             overall_cap=CAP_TEST_OVERALL)
                     except ModelError as e:
-                        if e.status in (400, 404, 422) and not e.got_tokens \
-                                and "stream" in str(e).lower():
+                        if e.status in (400, 404, 422) and not e.got_tokens:
+                            # Stream rejected: retry same probe non-streaming.
                             content, _, _ = client.chat_nonstream(
                                 payload, timeout=CAP_TEST_OVERALL)
                         else:
@@ -2395,10 +2768,13 @@ class Bot:
         return user
 
     def handle_message(self, msg):
-        chat_id = (msg.get("chat") or {}).get("id")
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
         sender = msg.get("from") or {}
         if not chat_id or not sender.get("id"):
             return
+        if chat.get("type") and chat.get("type") != "private":
+            return  # private chats only
         user = self.authorized_user(sender["id"], chat_id)
         if not user:
             return
@@ -2407,13 +2783,19 @@ class Bot:
             self.clear_pending(user["telegram_id"])
             self.show_home(chat_id, user)
             return
+        if text.startswith("/cancel"):
+            self.clear_pending(user["telegram_id"])
+            self.tg.send(chat_id, "✖️ لغو شد.", self.main_keyboard(user))
+            return
         if text.startswith("/new"):
+            self.clear_pending(user["telegram_id"])
             self.new_conversation(user)
             self.tg.send(chat_id, "🆕 گفت‌وگوی جدید شروع شد. پیامت را بنویس.",
                          self.main_keyboard(user))
             return
         media = self.extract_media(msg)
         if media:
+            self.clear_pending(user["telegram_id"])
             self.handle_media(user, chat_id, media)
             return
         if not text:
@@ -2429,7 +2811,9 @@ class Bot:
     def extract_media(msg):
         caption = (msg.get("caption") or "").strip()
         if msg.get("photo"):
-            photo = max(msg["photo"], key=lambda p: int(p.get("file_size") or 0))
+            photo = max(msg["photo"], key=lambda p: (
+                int(p.get("width") or 0) * int(p.get("height") or 0),
+                int(p.get("file_size") or 0)))
             return {"media_kind": "photo", "file_id": photo["file_id"],
                     "file_size": int(photo.get("file_size") or 0),
                     "mime": "image/jpeg", "file_name": "", "text": caption}
@@ -2458,15 +2842,34 @@ class Bot:
                    "file_id": media["file_id"],
                    "file_name": media.get("file_name") or "",
                    "mime": media.get("mime") or ""}
-        capability = MEDIA_CAP[media["media_kind"]]
+        capability = media_capability(media["media_kind"],
+                                      media.get("file_name"),
+                                      media.get("mime"))
+        label = ("متن این فایل" if capability == "cap_text"
+                 and media["media_kind"] == "document"
+                 else MEDIA_LABEL[media["media_kind"]])
         models = self.all_models()
-        first_candidates, _ = candidate_order(models, user)
-        capable, _ = candidate_order(models, user, capability=capability)
+        first_candidates, _ = candidate_order(models, user,
+                                              capability="cap_text")
+        capable, earliest = candidate_order(models, user,
+                                            capability=capability)
         if not capable:
-            self.tg.send(chat_id,
-                         "❌ هیچ مدل فعالی %s را پشتیبانی نمی‌کند."
-                         % MEDIA_LABEL[media["media_kind"]],
-                         self.main_keyboard(user))
+            if earliest:
+                request_id = self.save_request(user, 0, payload,
+                                               status="failed")
+                wait_min = max(1, (earliest - int(time.time()) + 59) // 60)
+                self.tg.send(
+                    chat_id,
+                    "⏸️ مدل پشتیبانی‌کننده %s در استراحت است؛ حدود %s دقیقه "
+                    "دیگر با «تلاش دوباره» همین را بفرست."
+                    % (label, fa_digits(wait_min)),
+                    [[{"text": "🔁 تلاش دوباره",
+                       "callback_data": cb_retry(request_id)}],
+                     self.back_row(cb_home())])
+            else:
+                self.tg.send(chat_id,
+                             "❌ هیچ مدل فعالی %s را پشتیبانی نمی‌کند." % label,
+                             self.main_keyboard(user))
             return
         first = first_candidates[0] if first_candidates else None
         if first and not int(first.get(capability) or 0):
@@ -2475,7 +2878,7 @@ class Bot:
             self.tg.send(
                 chat_id,
                 "مدل فعلی «%s» %s را پشتیبانی نمی‌کند."
-                % (esc(model_display(first)), MEDIA_LABEL[media["media_kind"]]),
+                % (esc(model_display(first)), label),
                 [[{"text": "🔄 تغییر مدل و ارسال",
                    "callback_data": cb_media_go(request_id)}],
                  [{"text": "✖️ لغو و نوشتن متن",
@@ -2515,6 +2918,12 @@ class Bot:
             self._bg_pool.submit(self.tg.delete, chat_id,
                                  msg.get("message_id"))
             self.clear_pending(uid)
+            if not valid_base_url(data.get("base_url") or ""):
+                self.tg.send(chat_id,
+                             "❌ آدرس ارائه‌دهنده معتبر نیست؛ ارائه‌دهنده "
+                             "اضافه نشد. از اول شروع کن.")
+                self.show_providers(chat_id, 0)
+                return True
             provider_id = int(self.db.one(
                 "INSERT INTO chat_providers (name, base_url, api_key_enc,"
                 " created_at) VALUES (?, ?, ?, ?) RETURNING id",
@@ -2527,13 +2936,24 @@ class Bot:
             return True
         if kind.startswith("add_model_manual:"):
             provider_id = int(kind.split(":", 1)[1])
+            if not text.strip():
+                self.tg.send(chat_id, "❌ model_id خالی است؛ دوباره بفرست:")
+                return True
+            if not self.db.one("SELECT id FROM chat_providers WHERE id=?",
+                               [provider_id]):
+                self.clear_pending(uid)
+                self.tg.send(chat_id,
+                             "❌ این ارائه‌دهنده دیگر وجود ندارد؛ مدل اضافه "
+                             "نشد.")
+                self.show_providers(chat_id, 0)
+                return True
             model_db_id = self.add_model(provider_id, text)
             self.clear_pending(uid)
             if model_db_id:
                 self.tg.send(chat_id, "✅ مدل اضافه شد.")
                 self.show_model(chat_id, model_db_id)
             else:
-                self.tg.send(chat_id, "❌ model_id خالی است.")
+                self.tg.send(chat_id, "❌ مدل اضافه نشد؛ دوباره تلاش کن.")
             return True
         if kind == "add_user":
             self.clear_pending(uid)
@@ -2568,6 +2988,13 @@ class Bot:
             self._bg_pool.submit(self.tg.delete, chat_id,
                                  msg.get("message_id"))
             self.clear_pending(uid)
+            if not self.db.one("SELECT id FROM chat_providers WHERE id=?",
+                               [provider_id]):
+                self.tg.send(chat_id,
+                             "❌ این ارائه‌دهنده دیگر وجود ندارد؛ کلید ذخیره "
+                             "نشد.")
+                self.show_providers(chat_id, 0)
+                return True
             self.db.query("UPDATE chat_providers SET api_key_enc=? WHERE id=?",
                           [encrypt_secret(self.cfg.key_material, text.strip()),
                            provider_id])
@@ -2581,6 +3008,13 @@ class Bot:
                 self.tg.send(chat_id, "❌ آدرس معتبر نیست. دوباره بفرست:")
                 return True
             self.clear_pending(uid)
+            if not self.db.one("SELECT id FROM chat_providers WHERE id=?",
+                               [provider_id]):
+                self.tg.send(chat_id,
+                             "❌ این ارائه‌دهنده دیگر وجود ندارد؛ آدرس عوض "
+                             "نشد.")
+                self.show_providers(chat_id, 0)
+                return True
             self.db.query("UPDATE chat_providers SET base_url=? WHERE id=?",
                           [base, provider_id])
             self.show_provider(chat_id, provider_id)
@@ -2588,6 +3022,11 @@ class Bot:
         if kind.startswith("edit_model_name:"):
             model_id = int(kind.split(":", 1)[1])
             self.clear_pending(uid)
+            if not self.get_model(model_id):
+                self.tg.send(chat_id,
+                             "❌ این مدل دیگر وجود ندارد؛ نام عوض نشد.")
+                self.show_models(chat_id, 0)
+                return True
             self.db.query("UPDATE chat_models SET display_name=? WHERE id=?",
                           [text[:80], model_id])
             self.show_model(chat_id, model_id)
@@ -2595,7 +3034,11 @@ class Bot:
         return False
 
     def handle_callback(self, cb):
-        chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+        chat = (cb.get("message") or {}).get("chat") or {}
+        chat_id = chat.get("id")
+        if chat.get("type") and chat.get("type") != "private":
+            self.tg.answer(cb.get("id"))
+            return
         message_id = (cb.get("message") or {}).get("message_id")
         sender = cb.get("from") or {}
         data = cb.get("data") or ""
@@ -2621,8 +3064,25 @@ class Bot:
             except (IndexError, ValueError):
                 return default
 
+        def desired(index):
+            """Absolute toggle state from callback, or None (old format)."""
+            if len(parts) > index and parts[index] in ("0", "1"):
+                return int(parts[index])
+            return None
+
         if data == "noop":
             return
+        # Any navigation callback that is not part of the pending flow
+        # abandons that flow (pm:* keeps provider-models selection;
+        # flow-starting callbacks go through ask_text, which protects a
+        # pending API-key prompt instead of replacing it).
+        flow_start = (
+            parts[:2] in (["conv", "r"], ["model", "ren"], ["prov", "base"],
+                          ["prov", "key"], ["prov", "manual"],
+                          ["prov", "models"])
+            or data in (cb_image_gen(), cb_provider_add(), cb_user_add()))
+        if parts[0] != "pm" and not flow_start:
+            self.clear_pending(uid)
         if data == cb_home():
             self.clear_pending(uid)
             self.show_home(chat_id, user, message_id)
@@ -2655,7 +3115,10 @@ class Bot:
         elif data == cb_profile():
             self.show_phase3(chat_id, "پروفایل من", message_id)
         elif data == cb_settings():
-            self.show_settings(chat_id, user, message_id)
+            if owner:
+                self.show_settings(chat_id, user, message_id)
+            else:
+                self.show_home(chat_id, user, message_id)
         elif data == cb_cancel():
             self.clear_pending(uid)
             self.show_home(chat_id, user, message_id)
@@ -2665,28 +3128,50 @@ class Bot:
         elif parts[0] == "selmodel":
             if owner or int(user.get("allow_manual") or 0):
                 self.show_select_model(chat_id, user, num(1), message_id)
+            else:
+                self.show_home(chat_id, user, message_id)
         elif data == cb_select_auto():
-            self.db.query("UPDATE chat_users SET mode='auto' WHERE telegram_id=?",
-                          [uid])
-            user["mode"] = "auto"
-            self.show_select_model(chat_id, user, 0, message_id)
+            if owner or int(user.get("allow_manual") or 0):
+                self.db.query(
+                    "UPDATE chat_users SET mode='auto' WHERE telegram_id=?",
+                    [uid])
+                user["mode"] = "auto"
+                self.show_select_model(chat_id, user, 0, message_id)
+            else:
+                self.show_home(chat_id, user, message_id)
         elif parts[0] == "sel" and len(parts) == 2:
             if owner or int(user.get("allow_manual") or 0):
-                self.db.query("UPDATE chat_users SET mode='manual',"
-                              " selected_model_id=? WHERE telegram_id=?",
-                              [num(1), uid])
-                user["mode"] = "manual"
-                user["selected_model_id"] = num(1)
+                model = self.get_model(num(1))
+                if model and int(model.get("enabled") or 0) \
+                        and int(model.get("provider_enabled") or 0) \
+                        and int(model.get("cap_text") or 0):
+                    self.db.query("UPDATE chat_users SET mode='manual',"
+                                  " selected_model_id=? WHERE telegram_id=?",
+                                  [num(1), uid])
+                    user["mode"] = "manual"
+                    user["selected_model_id"] = num(1)
+                else:
+                    self.tg.send(chat_id,
+                                 "⚠️ این مدل فعال نیست یا متن را پشتیبانی "
+                                 "نمی‌کند؛ مدل دیگری انتخاب کن.")
                 self.show_select_model(chat_id, user, 0, message_id)
+            else:
+                self.show_home(chat_id, user, message_id)
         elif parts[0] == "retry":
             self.retry_request(user, chat_id, num(1))
         elif parts[:2] == ["media", "go"]:
             self.media_go(user, chat_id, num(2), message_id)
         elif parts[:2] == ["media", "cancel"]:
-            self.db.query("UPDATE chat_requests SET status='cancelled'"
-                          " WHERE id=? AND user_id=?", [num(2), uid])
-            self.show_screen(chat_id, "✖️ لغو شد. پیام متنی‌ات را بنویس.",
-                             self.main_keyboard(user), message_id)
+            row = self.db.one(
+                "UPDATE chat_requests SET status='cancelled', updated_at=?"
+                " WHERE id=? AND user_id=?"
+                " AND status='awaiting_media_choice' RETURNING id",
+                [int(time.time()), num(2), uid])
+            if row:
+                self.show_screen(chat_id, "✖️ لغو شد. پیام متنی‌ات را بنویس.",
+                                 self.main_keyboard(user), message_id)
+            else:
+                self.tg.send(chat_id, "⚠️ این درخواست دیگر قابل لغو نیست.")
         elif not owner:
             self.show_home(chat_id, user, message_id)
         elif parts[0] == "models":
@@ -2694,8 +3179,18 @@ class Bot:
         elif parts[0] == "model" and len(parts) == 2:
             self.show_model(chat_id, num(1), message_id)
         elif parts[:2] == ["model", "t"]:
-            self.db.query("UPDATE chat_models SET enabled=1-enabled,"
-                          " cooldown_until=0 WHERE id=?", [num(2)])
+            state = desired(3)
+            if state is None:  # old format: toggle; enabling clears cooldown
+                self.db.query(
+                    "UPDATE chat_models SET enabled=1-enabled,"
+                    " cooldown_until=CASE WHEN enabled=0 THEN 0"
+                    " ELSE cooldown_until END WHERE id=?", [num(2)])
+            elif state == 1:
+                self.db.query("UPDATE chat_models SET enabled=1,"
+                              " cooldown_until=0 WHERE id=?", [num(2)])
+            else:
+                self.db.query("UPDATE chat_models SET enabled=0 WHERE id=?",
+                              [num(2)])
             self.show_model(chat_id, num(2), message_id)
         elif parts[:2] == ["model", "up"]:
             self.move_model(num(2), -1)
@@ -2703,23 +3198,38 @@ class Bot:
         elif parts[:2] == ["model", "dn"]:
             self.move_model(num(2), 1)
             self.show_model(chat_id, num(2), message_id)
-        elif parts[:2] == ["model", "cap"] and parts[3] in CAP_COLUMNS:
-            col = CAP_COLUMNS[parts[3]]
-            self.db.query("UPDATE chat_models SET %s=1-%s WHERE id=?"
-                          % (col, col), [num(2)])
+        elif parts[:2] == ["model", "cap"]:
+            if len(parts) >= 4 and parts[3] in CAP_COLUMNS:
+                col = CAP_COLUMNS[parts[3]]
+                state = desired(4)
+                if state is None:
+                    self.db.query("UPDATE chat_models SET %s=1-%s WHERE id=?"
+                                  % (col, col), [num(2)])
+                else:
+                    self.db.query("UPDATE chat_models SET %s=? WHERE id=?"
+                                  % col, [state, num(2)])
             self.show_model(chat_id, num(2), message_id)
         elif parts[:2] == ["model", "test"]:
-            self.tg.send(chat_id, "🧪 تست قابلیت‌ها شروع شد؛ کمی صبر کن…")
-            self.run_job(self.run_capability_test, chat_id, num(2), False)
+            if self._try_acquire_cap_test(num(2)):
+                self.tg.send(chat_id, "🧪 تست قابلیت‌ها شروع شد؛ کمی صبر کن…")
+                self.run_job(self.run_capability_test, chat_id, num(2),
+                             False, True)
+            else:
+                self.tg.send(chat_id, "🧪 تست این مدل در حال انجام است…")
         elif parts[:2] == ["model", "igt"]:
             self.confirm_screen(
                 chat_id,
                 "🎨 تست ساخت عکس یک عکس واقعی می‌سازد و ممکن است از سهمیه‌ات "
                 "کم کند. ادامه بدهم؟",
-                cb_model_ig_test_yes(num(2)), cb_model(num(2)), message_id)
+                cb_model_ig_test_yes(num(2)), cb_model(num(2)), message_id,
+                yes_label="✅ بله، تست کن")
         elif parts[:2] == ["model", "igty"]:
-            self.tg.send(chat_id, "🎨 تست ساخت عکس شروع شد…")
-            self.run_job(self.run_capability_test, chat_id, num(2), True)
+            if self._try_acquire_cap_test(num(2)):
+                self.tg.send(chat_id, "🎨 تست ساخت عکس شروع شد…")
+                self.run_job(self.run_capability_test, chat_id, num(2),
+                             True, True)
+            else:
+                self.tg.send(chat_id, "🎨 تست این مدل در حال انجام است…")
         elif parts[:2] == ["model", "ren"]:
             self.ask_text(chat_id, user, "edit_model_name:%d" % num(2),
                           "✏️ نام نمایشی جدید مدل را بفرست:")
@@ -2738,8 +3248,13 @@ class Bot:
         elif parts[0] == "prov" and len(parts) == 2:
             self.show_provider(chat_id, num(1), message_id)
         elif parts[:2] == ["prov", "t"]:
-            self.db.query("UPDATE chat_providers SET enabled=1-enabled"
-                          " WHERE id=?", [num(2)])
+            state = desired(3)
+            if state is None:
+                self.db.query("UPDATE chat_providers SET enabled=1-enabled"
+                              " WHERE id=?", [num(2)])
+            else:
+                self.db.query("UPDATE chat_providers SET enabled=?"
+                              " WHERE id=?", [state, num(2)])
             self.show_provider(chat_id, num(2), message_id)
         elif parts[:2] == ["prov", "base"]:
             self.ask_text(chat_id, user, "edit_provider_base:%d" % num(2),
@@ -2762,7 +3277,8 @@ class Bot:
             self.db.query("DELETE FROM chat_providers WHERE id=?", [num(2)])
             self.show_providers(chat_id, 0, message_id)
         elif parts[:2] == ["pm", "t"]:
-            self.pm_toggle(user, chat_id, num(2), num(3), message_id)
+            self.pm_toggle(user, chat_id, num(2), num(3), message_id,
+                           desired(4))
         elif parts[:2] == ["pm", "p"]:
             pending = self.get_pending(uid)
             if pending and pending["kind"] == "provider_models:%d" % num(2):
@@ -2780,13 +3296,25 @@ class Bot:
         elif parts[0] == "user" and len(parts) == 2:
             self.show_user(chat_id, num(1), message_id)
         elif parts[:2] == ["user", "t"]:
-            self.db.query("UPDATE chat_users SET enabled=1-enabled"
-                          " WHERE telegram_id=? AND is_owner=0", [num(2)])
+            state = desired(3)
+            if state is None:
+                self.db.query("UPDATE chat_users SET enabled=1-enabled"
+                              " WHERE telegram_id=? AND is_owner=0", [num(2)])
+            else:
+                self.db.query("UPDATE chat_users SET enabled=?"
+                              " WHERE telegram_id=? AND is_owner=0",
+                              [state, num(2)])
             self.invalidate_user(num(2))
             self.show_user(chat_id, num(2), message_id)
         elif parts[:2] == ["user", "am"]:
-            self.db.query("UPDATE chat_users SET allow_manual=1-allow_manual"
-                          " WHERE telegram_id=?", [num(2)])
+            state = desired(3)
+            if state is None:
+                self.db.query(
+                    "UPDATE chat_users SET allow_manual=1-allow_manual"
+                    " WHERE telegram_id=?", [num(2)])
+            else:
+                self.db.query("UPDATE chat_users SET allow_manual=?"
+                              " WHERE telegram_id=?", [state, num(2)])
             self.invalidate_user(num(2))
             self.show_user(chat_id, num(2), message_id)
         elif parts[:2] == ["user", "d"]:
@@ -2801,17 +3329,23 @@ class Bot:
         else:
             self.show_home(chat_id, user, message_id)
 
-    def pm_toggle(self, user, chat_id, provider_id, idx, message_id):
+    def pm_toggle(self, user, chat_id, provider_id, idx, message_id,
+                  state=None):
         pending = self.get_pending(user["telegram_id"])
         if not pending or pending["kind"] != "provider_models:%d" % provider_id:
             self.show_provider(chat_id, provider_id, message_id)
             return
         data = pending["data"]
         selected = set(data.get("selected") or [])
-        if idx in selected:
-            selected.discard(idx)
-        else:
+        if state is None:
+            if idx in selected:
+                selected.discard(idx)
+            else:
+                selected.add(idx)
+        elif state:
             selected.add(idx)
+        else:
+            selected.discard(idx)
         data["selected"] = sorted(selected)
         self.set_pending(user["telegram_id"], pending["kind"], data)
         self.show_provider_models(chat_id, user, provider_id, message_id)
@@ -2823,39 +3357,100 @@ class Bot:
             return
         data = pending["data"]
         ids = data.get("models") or []
+        selected = [i for i in sorted(data.get("selected") or [])
+                    if 0 <= i < len(ids)]
+        if not selected:
+            self.tg.send(chat_id, "⚠️ اول حداقل یک مدل را انتخاب کن.")
+            self.show_provider_models(chat_id, user, provider_id, message_id)
+            return
+        if not self.db.one("SELECT id FROM chat_providers WHERE id=?",
+                           [int(provider_id)]):
+            self.clear_pending(user["telegram_id"])
+            self.tg.send(chat_id,
+                         "❌ این ارائه‌دهنده دیگر وجود ندارد؛ مدلی اضافه نشد.")
+            self.show_providers(chat_id, 0, message_id)
+            return
         added = 0
-        for idx in sorted(data.get("selected") or []):
-            if 0 <= idx < len(ids) and self.add_model(provider_id, ids[idx]):
+        for idx in selected:
+            if self.add_model(provider_id, ids[idx]):
                 added += 1
+        if not added:
+            self.tg.send(chat_id, "⚠️ هیچ مدلی اضافه نشد؛ دوباره انتخاب کن.")
+            self.show_provider_models(chat_id, user, provider_id, message_id)
+            return
         self.clear_pending(user["telegram_id"])
         self.show_screen(chat_id, "✅ %s مدل اضافه شد." % fa_digits(added),
                          [[{"text": "🤖 مدل‌ها", "callback_data": cb_models(0)}],
                           self.back_row(cb_provider(provider_id))], message_id)
 
+    def _claim_request(self, user, request_id):
+        """Atomically claim a failed/awaiting request for (re)processing.
+        Returns the payload dict, or None if another tap already claimed
+        it (or it is done/cancelled/gone)."""
+        row = self.db.one(
+            "UPDATE chat_requests SET status='processing', updated_at=?"
+            " WHERE id=? AND user_id=?"
+            " AND status IN ('failed', 'awaiting_media_choice')"
+            " RETURNING id, payload",
+            [int(time.time()), int(request_id), int(user["telegram_id"])])
+        if not row:
+            return None
+        payload = loads_payload(row.get("payload"))
+        if payload is None:
+            self.update_request(request_id, {}, "failed")
+            return {}
+        return payload
+
     def media_go(self, user, chat_id, request_id, message_id):
+        # Peek first so a cooldown/no-model outcome keeps the request
+        # awaiting a choice instead of consuming the claim.
         row = self.db.one("SELECT * FROM chat_requests WHERE id=? AND user_id=?",
                           [int(request_id), int(user["telegram_id"])])
         if not row:
             self.show_home(chat_id, user, message_id)
             return
-        payload = json.loads(row.get("payload") or "{}")
-        capability = MEDIA_CAP.get(payload.get("media_kind") or "")
-        capable, _ = candidate_order(self.all_models(), user,
-                                     capability=capability)
+        peek = loads_payload(row.get("payload"))
+        if peek is None:
+            self.tg.send(chat_id, "❌ این درخواست خراب شده و قابل ارسال نیست.")
+            return
+        capability = media_capability(peek.get("media_kind") or "",
+                                      peek.get("file_name"), peek.get("mime"))
+        capable, earliest = candidate_order(self.all_models(), user,
+                                            capability=capability)
         if not capable:
-            self.tg.send(chat_id, "❌ مدل پشتیبانی‌کننده‌ای پیدا نشد.")
+            if earliest:
+                wait_min = max(1, (earliest - int(time.time()) + 59) // 60)
+                self.tg.send(
+                    chat_id,
+                    "⏸️ مدل پشتیبانی‌کننده در استراحت است؛ حدود %s دقیقه "
+                    "دیگر دوباره تلاش کن." % fa_digits(wait_min),
+                    [[{"text": "🔁 تلاش دوباره",
+                       "callback_data": cb_media_go(request_id)}],
+                     [{"text": "✖️ لغو",
+                       "callback_data": cb_media_cancel(request_id)}]])
+            else:
+                self.tg.send(chat_id, "❌ مدل پشتیبانی‌کننده‌ای پیدا نشد.")
+            return
+        payload = self._claim_request(user, request_id)
+        if payload is None:
+            return  # double-tap: already claimed
+        if not payload:
+            self.tg.send(chat_id, "❌ این درخواست خراب شده و قابل ارسال نیست.")
             return
         payload["forced_model_id"] = int(capable[0]["id"])  # this message only
-        self.update_request(request_id, payload, "pending")
+        self.update_request(request_id, payload, "processing")
         self.run_job(self.run_chat, user, chat_id, payload, request_id)
 
     def retry_request(self, user, chat_id, request_id):
-        row = self.db.one("SELECT * FROM chat_requests WHERE id=? AND user_id=?",
-                          [int(request_id), int(user["telegram_id"])])
-        if not row:
-            self.tg.send(chat_id, "❌ این درخواست پیدا نشد.")
+        payload = self._claim_request(user, request_id)
+        if payload is None:
+            self.tg.send(chat_id,
+                         "⚠️ این درخواست در حال انجام است یا دیگر قابل تلاش "
+                         "نیست.")
             return
-        payload = json.loads(row.get("payload") or "{}")
+        if not payload:
+            self.tg.send(chat_id, "❌ این درخواست خراب شده و قابل تلاش نیست.")
+            return
         if payload.get("kind") == "image_gen":
             self.run_job(self.run_image_gen, user, chat_id,
                          payload.get("prompt") or "", request_id)
@@ -2934,7 +3529,12 @@ class Bot:
 
 
 class StatusMessage:
-    """'model is answering' message with estimated progress; deleted at end."""
+    """'model is answering' message with estimated progress; deleted at end.
+
+    Edits never fall back to sending a new message, stop permanently on a
+    permanent Telegram error, and are serialized with delete() so an edit
+    can never resurrect/race the deletion.
+    """
 
     def __init__(self, tg, chat_id, model, verb="در حال پاسخ"):
         self.tg = tg
@@ -2944,6 +3544,8 @@ class StatusMessage:
         self.started = time.time()
         self.message_id = None
         self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._deleted = False
         try:
             sent = tg.send(chat_id, self._text(1))
             self.message_id = (sent or {}).get("message_id")
@@ -2958,30 +3560,63 @@ class StatusMessage:
             progress_bar(pct), fa_digits(pct))
 
     def set_model(self, model):
-        if int(model["id"]) != int(self.model["id"]):
-            self.model = model
-            self.started = time.time()
+        with self._lock:
+            if self._deleted or self._stop.is_set():
+                return
+            changed = int(model["id"]) != int(self.model["id"])
+            if changed:
+                self.model = model
+                self.started = time.time()
+        if changed:
             self._edit()
 
+    @staticmethod
+    def _is_permanent(error):
+        if getattr(error, "status", None) in (400, 403):
+            return True
+        msg = str(error).lower()
+        return any(x in msg for x in (
+            "message to edit not found", "message_id_invalid",
+            "chat not found", "bot was blocked", "message can't be edited",
+            "message can not be edited"))
+
     def _edit(self):
-        if not self.message_id:
-            return
-        pct = estimate_pct((time.time() - self.started) * 1000,
-                           self.model.get("avg_latency_ms"))
-        try:
-            self.tg.edit(self.chat_id, self.message_id, self._text(pct))
-        except Exception:
-            pass
+        with self._lock:
+            if self._deleted or self._stop.is_set() or not self.message_id:
+                return
+            pct = estimate_pct((time.time() - self.started) * 1000,
+                               self.model.get("avg_latency_ms"))
+            try:
+                self.tg.edit(self.chat_id, self.message_id, self._text(pct),
+                             fallback=False)
+            except TypeError:
+                # Minimal fake/older edit() without the fallback kwarg.
+                try:
+                    self.tg.edit(self.chat_id, self.message_id,
+                                 self._text(pct))
+                except Exception as e:
+                    if self._is_permanent(e):
+                        self._stop.set()
+                        self.message_id = None
+            except Exception as e:
+                if self._is_permanent(e):
+                    self._stop.set()
+                    self.message_id = None
 
     def _loop(self):
         while not self._stop.wait(5):
             self._edit()
 
     def delete(self):
-        self._stop.set()
-        if self.message_id:
-            self.tg.delete(self.chat_id, self.message_id)
+        with self._lock:
+            if self._deleted:
+                return
+            self._deleted = True
+            self._stop.set()
+            message_id = self.message_id
             self.message_id = None
+        if message_id:
+            self.tg.delete(self.chat_id, message_id)
 
 def main():
     cfg = Config()

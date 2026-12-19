@@ -263,19 +263,38 @@ class FakeDB:
 class FakeTG:
     def __init__(self):
         self.sent = []
+        self.keyboards = []
+        self.rich = []
         self.answered = []
         self.deleted = []
+        self.photos = []
 
     def send(self, chat_id, text, keyboard=None):
         self.sent.append((chat_id, text))
+        self.keyboards.append(keyboard)
         return {"message_id": 1}
 
     def send_screen(self, chat_id, text, keyboard=None):
         self.sent.append((chat_id, text))
+        self.keyboards.append(keyboard)
         return {"message_id": 1}
 
-    def edit(self, chat_id, message_id, text, keyboard=None):
+    def send_rich(self, chat_id, rich_html, keyboard=None):
+        self.rich.append((chat_id, rich_html))
+        self.keyboards.append(keyboard)
+        return {"message_id": 2}
+
+    def send_photo_bytes(self, chat_id, data, caption=None):
+        self.photos.append((chat_id, data, caption))
+        return {"message_id": 3}
+
+    def send_photo_url(self, chat_id, url, caption=None):
+        self.photos.append((chat_id, url, caption))
+        return {"message_id": 3}
+
+    def edit(self, chat_id, message_id, text, keyboard=None, fallback=True):
         self.sent.append((chat_id, text))
+        self.keyboards.append(keyboard)
         return {"message_id": message_id}
 
     def answer(self, callback_id, text=None):
@@ -347,10 +366,10 @@ class CacheTest(unittest.TestCase):
         started = time.time()
         bot.set_pending(42, "add_provider_base", {"name": "x"})
         bot.clear_pending(42)
-        bot.set_pending(42, "add_provider_key", {"name": "x"})
+        bot.set_pending(42, "add_user", {"name": "x"})
         # Returns immediately even though D1 writes are blocked.
         self.assertLess(time.time() - started, 1)
-        self.assertEqual(bot.get_pending(42)["kind"], "add_provider_key")
+        self.assertEqual(bot.get_pending(42)["kind"], "add_user")
         release.set()
         self.assertTrue(bot._flush_writes(5))
         self.assertEqual([w[0] for w in writes],
@@ -386,8 +405,8 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(order, ["pending", ("state", "101")])
 
     def test_warm_pending_reply_has_no_blocking_d1(self):
-        row = user_row(_p_kind="add_provider_base",
-                       _p_data=json.dumps({"name": "Sandbase"}),
+        row = user_row(_p_kind="add_provider_name",
+                       _p_data=json.dumps({}),
                        _p_expires=int(time.time()) + 600)
         release = threading.Event()
 
@@ -400,13 +419,13 @@ class CacheTest(unittest.TestCase):
         bot = make_bot(db)
         bot.get_user(42)  # warm caches (one query)
         db.queries.clear()
-        msg = {"chat": {"id": 42}, "from": {"id": 42},
-               "text": "https://api.sandbase.ai/v1", "message_id": 9}
+        msg = {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+               "text": "Sandbase", "message_id": 9}
         started = time.time()
         bot.handle_message(msg)
         self.assertLess(time.time() - started, 1)
-        self.assertEqual(len(bot.tg.sent), 1)  # asked for the API key
-        self.assertIn("کلید API", bot.tg.sent[0][1])
+        self.assertEqual(len(bot.tg.sent), 1)  # asked for base_url
+        self.assertIn("base_url", bot.tg.sent[0][1])
         release.set()
         self.assertTrue(bot._flush_writes(5))
 
@@ -566,9 +585,10 @@ class CapabilityTestTest(unittest.TestCase):
         self.assertFalse(any("cap_image" in q for q in sqls))     # 502 kept
         self.assertTrue(any("cap_file" in q for q in sqls))       # no -> 0
         self.assertFalse(any("cap_voice" in q for q in sqls))     # timeout kept
-        params = {q.split("SET ")[1].split("=")[0]: prm[0]
-                  for q, prm in updates}
-        self.assertEqual(params, {"cap_text": 1, "cap_file": 0})
+        sqls_joined = " ".join(sqls)
+        self.assertIn("cap_text=1", sqls_joined)
+        self.assertIn("cooldown_until=0", sqls_joined)  # success clears it
+        self.assertIn("cap_file=0", sqls_joined)
         self.assertIn("✅ متن", sent[0])
         self.assertIn("⚠️ عکس نامشخص/موقت", sent[0])
         self.assertIn("❌ فایل", sent[0])
@@ -581,6 +601,666 @@ class CapabilityTestTest(unittest.TestCase):
         self.assertEqual(cb.capability_outcome(400, "unsupported content"), "no")
         self.assertEqual(cb.capability_outcome(404, "model not found"), "no")
         self.assertEqual(cb.capability_outcome(401, "bad key"), "no")
+
+
+
+class ClassifyQuotaAuthTest(unittest.TestCase):
+    def test_insufficient_quota_and_balance_are_quota(self):
+        self.assertEqual(cb.classify_error(403, "insufficient_quota")[0], "quota")
+        self.assertEqual(cb.classify_error(400, "insufficient balance")[0], "quota")
+        self.assertEqual(cb.classify_error(402, "balance too low")[0], "quota")
+
+    def test_insufficient_permissions_with_401_403_is_auth(self):
+        self.assertEqual(
+            cb.classify_error(403, "insufficient permissions")[0], "auth")
+        self.assertEqual(
+            cb.classify_error(401, "insufficient permissions")[0], "auth")
+
+
+class ChunkRichPdfTest(unittest.TestCase):
+    def test_chunk_after_escaping_within_limit_and_no_split_entity(self):
+        text = ("<b>&amp;</b> " * 900) + "پایان"
+        chunks = cb.chunk_escaped(text)
+        self.assertTrue(all(len(c) <= cb.MAX_TG_LEN for c in chunks))
+        for c in chunks:
+            self.assertNotRegex(c, r"&[a-z#0-9]*$")
+        import html as _html
+        joined = " ".join(chunks)
+        self.assertIn("پایان", _html.unescape(joined))
+
+    def test_rich_href_quote_escaped(self):
+        rich = cb.markdown_to_rich('[x](https://e.com/a"b)')
+        self.assertIn('href="https://e.com/a&quot;b"', rich)
+
+    def test_pdf_decompression_capped(self):
+        bomb = zlib.compress(b"(Hi) Tj " + b"0" * (10 * 1024 * 1024))
+        pdf = b"%PDF\nstream\n" + bomb + b"\nendstream"
+        text = cb.pdf_extract_text(pdf)
+        self.assertLessEqual(len(text), cb.MAX_FILE_TEXT_CHARS)
+
+
+class MediaRoutingTest(unittest.TestCase):
+    def test_extractable_document_is_text_capability(self):
+        self.assertEqual(cb.media_capability("document", "a.txt", ""), "cap_text")
+        self.assertEqual(
+            cb.media_capability("document", "a.pdf", "application/pdf"),
+            "cap_text")
+        self.assertEqual(
+            cb.media_capability("document", "a.zip", "application/zip"),
+            "cap_file")
+        self.assertEqual(cb.media_capability("photo"), "cap_image")
+
+    def test_audio_format_map(self):
+        self.assertEqual(cb.audio_format("audio/mp4", ""), "m4a")
+        self.assertEqual(cb.audio_format("", "x.aac"), "aac")
+        self.assertEqual(cb.audio_format("audio/webm", ""), "webm")
+        self.assertEqual(cb.audio_format("audio/ogg", ""), "ogg")
+
+    def test_photo_largest_dimensions_not_file_size(self):
+        msg = {"photo": [
+            {"file_id": "compressed-big", "file_size": 999,
+             "width": 100, "height": 100},
+            {"file_id": "large-dims", "file_size": 10,
+             "width": 2000, "height": 1000}]}
+        self.assertEqual(cb.Bot.extract_media(msg)["file_id"], "large-dims")
+
+    def test_content_parts_and_usage_fallback(self):
+        self.assertEqual(cb.extract_content_text(
+            [{"type": "text", "text": "سلام "},
+             {"type": "text", "text": {"value": "دنیا"}}]), "سلام دنیا")
+        self.assertEqual(cb.usage_tokens(
+            {"prompt_tokens": 3, "completion_tokens": 4}), 7)
+        self.assertEqual(cb.usage_tokens({"total_tokens": 9,
+                                          "prompt_tokens": 3}), 9)
+
+
+class _StreamResp:
+    status = 200
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    def read1(self, n):
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def read(self, n=-1):
+        return b""
+
+
+def stream_client(chunks):
+    client = cb.ProviderClient("http://example.com/v1", "key")
+    orig = cb.http.client.HTTPConnection
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None):
+            self.sock = None
+
+        def request(self, *a, **kw):
+            pass
+
+        def getresponse(self):
+            return _StreamResp(chunks)
+
+        def close(self):
+            pass
+
+    cb.http.client.HTTPConnection = FakeConn
+    return client, orig
+
+
+class StreamingTest(unittest.TestCase):
+    def tearDown(self):
+        if hasattr(self, "_orig"):
+            cb.http.client.HTTPConnection = self._orig
+
+    def _run(self, chunks):
+        client, self._orig = stream_client(chunks)
+        return client.chat_stream({"model": "m", "messages": []})
+
+    def test_final_line_without_newline_and_list_parts_and_usage(self):
+        body = (b': keepalive\n'
+                b'data: {"choices":[{"delta":{"role":"assistant",'
+                b'"reasoning_content":"thinking"}}]}\n'
+                b'data: {"choices":[{"delta":{"content":'
+                b'[{"type":"text","text":"salam "}]}},'
+                b'{"delta":{"content":"IGNORED"}}],'
+                b'"usage":{"prompt_tokens":2,"completion_tokens":3}}\n'
+                b'data: {"choices":[{"delta":{"content":"donya"}}]}')
+        content, tokens = self._run([body])
+        self.assertEqual(content, "salam donya")
+        self.assertEqual(tokens, 5)
+
+    def test_inband_error_raises_with_status(self):
+        body = b'data: {"error":{"message":"no quota","code":429}}\n'
+        with self.assertRaises(cb.ModelError) as ctx:
+            self._run([body])
+        self.assertEqual(ctx.exception.status, 429)
+
+    def test_whitespace_only_is_empty(self):
+        body = b'data: {"choices":[{"delta":{"content":"   "}}]}\n'
+        with self.assertRaises(cb.ModelError):
+            self._run([body])
+
+    def test_nonstream_malformed_json_and_list_content(self):
+        client = cb.ProviderClient("http://example.com/v1", "key")
+        orig = cb._http_raw
+        try:
+            cb._http_raw = lambda *a, **kw: (200, b"not json", {})
+            with self.assertRaises(cb.ModelError):
+                client.chat_nonstream({"model": "m", "messages": []})
+            cb._http_raw = lambda *a, **kw: (200, json.dumps({
+                "choices": [{"message": {"content": [
+                    {"type": "text", "text": "hi"}]}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+            }).encode(), {})
+            content, tokens, ok = client.chat_nonstream(
+                {"model": "m", "messages": []})
+            self.assertEqual((content, tokens, ok), ("hi", 3, True))
+        finally:
+            cb._http_raw = orig
+
+
+class RedirectRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.instances = []
+        self.headers_seen = []
+        outer = self
+
+        class Resp:
+            will_close = False
+
+            def __init__(self, status, location=None):
+                self.status = status
+                self.location = location
+
+            def read(self):
+                return b'{"ok": true}'
+
+            def getheader(self, name):
+                return self.location if name == "Location" else None
+
+            def getheaders(self):
+                return []
+
+        self.Resp = Resp
+        self.responses = []
+        self.fail_response = [False]
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=None, context=None):
+                self.host = host
+                self.sock = None
+                self.timeout = timeout
+                outer.instances.append(self)
+
+            def request(self, method, path, body=None, headers=None):
+                outer.headers_seen.append((self.host, dict(headers or {})))
+
+            def getresponse(self):
+                if outer.fail_response[0]:
+                    outer.fail_response[0] = False
+                    raise http.client.RemoteDisconnected("dropped")
+                return outer.responses.pop(0)
+
+            def close(self):
+                pass
+
+        self.orig = cb.http.client.HTTPSConnection
+        cb.http.client.HTTPSConnection = FakeConn
+        cb._http_local.pool = {}
+
+    def tearDown(self):
+        cb.http.client.HTTPSConnection = self.orig
+        cb._http_local.pool = {}
+
+    def test_redirect_cross_host_strips_authorization(self):
+        self.responses = [self.Resp(302, "https://other.example/x"),
+                          self.Resp(200)]
+        cb._http_raw("https://api.example.com/v1/chat", "POST", b"{}",
+                     {"Authorization": "Bearer secret"}, 5)
+        self.assertEqual(self.headers_seen[0][1].get("Authorization"),
+                         "Bearer secret")
+        self.assertNotIn("Authorization", self.headers_seen[1][1])
+
+    def test_ambiguous_post_on_reused_connection_not_retried(self):
+        self.responses = [self.Resp(200)]
+        cb._http_raw("https://api.example.com/a", "POST", b"{}", {}, 5)
+        self.fail_response[0] = True
+        with self.assertRaises(Exception):
+            cb._http_raw("https://api.example.com/a", "POST", b"{}", {}, 5)
+        self.assertEqual(len(self.instances), 1)
+
+    def test_get_on_reused_connection_retried(self):
+        self.responses = [self.Resp(200), self.Resp(200)]
+        cb._http_raw("https://api.example.com/a", "GET", None, {}, 5)
+        self.fail_response[0] = True
+        status, _, _ = cb._http_raw("https://api.example.com/a", "GET",
+                                    None, {}, 5)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.instances), 2)
+
+
+def bare_bot():
+    bot = make_bot(FakeDB())
+    bot._pending_cache[42] = None
+    return bot
+
+
+class PendingSafetyTest(unittest.TestCase):
+    def test_sensitive_key_pending_not_replaced_and_sync_persist(self):
+        writes = []
+        bot = make_bot(FakeDB(lambda sql, params: writes.append(sql) or []))
+        bot._pending_cache[42] = None
+        bot.set_pending(42, "add_provider_key", {"name": "x"})
+        # Synchronous: persisted before set_pending returned.
+        self.assertTrue(any("INSERT INTO chat_pending" in q for q in writes))
+        self.assertFalse(bot.ask_text(42, user_row(), "add_user", "prompt"))
+        self.assertEqual(bot.get_pending(42)["kind"], "add_provider_key")
+        bot.clear_pending(42)
+        self.assertTrue(any("DELETE FROM chat_pending" in q for q in writes))
+        self.assertIsNone(bot.get_pending(42))
+
+    def test_navigation_clears_pending_but_pm_keeps(self):
+        bot = bare_bot()
+        bot.show_conversations = lambda *a: None
+        bot.set_pending(42, "add_user")
+        bot.dispatch_callback(user_row(), 42, 1, "convs:0")
+        self.assertIsNone(bot.get_pending(42))
+        bot.set_pending(42, "provider_models:1",
+                        {"models": ["a", "b"], "selected": [], "page": 0})
+        bot.show_provider_models = lambda *a: None
+        bot.dispatch_callback(user_row(), 42, 1, "pm:t:1:0:1")
+        self.assertEqual(bot.get_pending(42)["data"]["selected"], [0])
+        # Absolute state: same tap again does not toggle it off.
+        bot.dispatch_callback(user_row(), 42, 1, "pm:t:1:0:1")
+        self.assertEqual(bot.get_pending(42)["data"]["selected"], [0])
+
+    def test_cancel_new_and_media_clear_pending(self):
+        bot = bare_bot()
+        bot.get_user = lambda uid: user_row()
+        bot.new_conversation = lambda user: 5
+        bot.set_pending(42, "add_user")
+        bot.handle_message({"chat": {"id": 42, "type": "private"},
+                            "from": {"id": 42}, "text": "/cancel"})
+        self.assertIsNone(bot.get_pending(42))
+        bot.set_pending(42, "add_user")
+        bot.handle_message({"chat": {"id": 42, "type": "private"},
+                            "from": {"id": 42}, "text": "/new"})
+        self.assertIsNone(bot.get_pending(42))
+        handled = []
+        bot.handle_media = lambda user, chat_id, media: handled.append(media)
+        bot.set_pending(42, "add_user")
+        bot.handle_message({"chat": {"id": 42, "type": "private"},
+                            "from": {"id": 42},
+                            "photo": [{"file_id": "p", "width": 1,
+                                       "height": 1}]})
+        self.assertIsNone(bot.get_pending(42))
+        self.assertEqual(len(handled), 1)
+
+    def test_pm_ok_zero_selected_keeps_flow(self):
+        bot = bare_bot()
+        bot.set_pending(42, "provider_models:1",
+                        {"models": ["a"], "selected": [], "page": 0})
+        shown = []
+        bot.show_provider_models = lambda *a: shown.append(a)
+        bot.dispatch_callback(user_row(), 42, 1, "pm:ok:1")
+        self.assertIsNotNone(bot.get_pending(42))
+        self.assertTrue(shown)
+        self.assertIn("انتخاب کن", bot.tg.sent[-1][1])
+
+
+class AccessGateTest(unittest.TestCase):
+    def test_private_chat_only(self):
+        bot = bare_bot()
+        bot.get_user = lambda uid: user_row()
+        bot.handle_message({"chat": {"id": -5, "type": "group"},
+                            "from": {"id": 42}, "text": "سلام"})
+        self.assertEqual(bot.tg.sent, [])
+        bot.handle_callback({"id": "1", "from": {"id": 42}, "data": "home",
+                             "message": {"message_id": 1, "chat": {
+                                 "id": -5, "type": "supergroup"}}})
+        self.assertEqual(bot.tg.sent, [])
+
+    def test_settings_owner_only_and_sel_gates(self):
+        bot = bare_bot()
+        calls = []
+        bot.show_settings = lambda *a: calls.append("settings")
+        bot.show_home = lambda *a: calls.append("home")
+        bot.show_select_model = lambda *a: calls.append("select")
+        bot._pending_cache[99] = None
+        non_owner = user_row(telegram_id=99, is_owner=0, allow_manual=0)
+        bot.dispatch_callback(non_owner, 99, 1, "settings")
+        bot.dispatch_callback(non_owner, 99, 1, "sel:auto")
+        self.assertEqual(calls, ["home", "home"])
+        self.assertEqual(bot.db.queries, [])
+        # sel validates enabled/provider/cap_text
+        bot.get_model = lambda mid: model(5, 1, cap_text=0)
+        allowed = user_row(telegram_id=99, is_owner=0, allow_manual=1)
+        bot.dispatch_callback(allowed, 99, 1, "sel:5")
+        self.assertEqual(bot.db.queries, [])
+        bot.get_model = lambda mid: model(5, 1, cap_text=1)
+        bot.dispatch_callback(allowed, 99, 1, "sel:5")
+        self.assertTrue(any("selected_model_id" in q
+                            for q, _ in bot.db.queries))
+
+    def test_malformed_model_cap_no_crash_and_confirm_label(self):
+        bot = bare_bot()
+        shown = []
+        bot.show_model = lambda *a: shown.append(a)
+        bot.dispatch_callback(user_row(), 42, 1, "model:cap:5")
+        bot.dispatch_callback(user_row(), 42, 1, "model:cap:5:zz:1")
+        self.assertEqual(len(shown), 2)
+        keyboards = []
+        bot.show_screen = lambda chat_id, text, kb, mid=None: keyboards.append(kb)
+        bot.confirm_screen(42, "تست؟", "model:igty:5", "model:5",
+                           yes_label="✅ بله، تست کن")
+        self.assertEqual(keyboards[0][0][0]["text"], "✅ بله، تست کن")
+
+
+class AbsoluteToggleTest(unittest.TestCase):
+    def test_dispatch_absolute_states(self):
+        bot = bare_bot()
+        bot.show_model = bot.show_provider = bot.show_user = lambda *a: None
+        user = user_row()
+        bot.dispatch_callback(user, 42, 1, "model:t:5:1")
+        bot.dispatch_callback(user, 42, 1, "model:t:5:0")
+        bot.dispatch_callback(user, 42, 1, "model:cap:5:im:1")
+        bot.dispatch_callback(user, 42, 1, "prov:t:2:0")
+        bot.dispatch_callback(user, 42, 1, "user:t:99:0")
+        bot.dispatch_callback(user, 42, 1, "user:am:99:1")
+        sqls = [q for q, _ in bot.db.queries]
+        self.assertIn("enabled=1", sqls[0])
+        self.assertIn("cooldown_until=0", sqls[0])  # toggle-on clears
+        self.assertIn("enabled=0", sqls[1])
+        self.assertNotIn("cooldown_until", sqls[1])
+        self.assertIn("cap_image=?", sqls[2])
+        self.assertIn("chat_providers SET enabled=?", sqls[3])
+        self.assertIn("chat_users SET enabled=?", sqls[4])
+        self.assertIn("allow_manual=?", sqls[5])
+        # Old format still toggles.
+        bot.dispatch_callback(user, 42, 1, "model:t:5")
+        self.assertIn("1-enabled", bot.db.queries[-1][0])
+
+    def test_callback_formats(self):
+        self.assertEqual(cb.cb_model_toggle(5, 1), "model:t:5:1")
+        self.assertEqual(cb.cb_model_cap(5, "im", 0), "model:cap:5:im:0")
+        self.assertEqual(cb.cb_provider_toggle(2, 0), "prov:t:2:0")
+        self.assertEqual(cb.cb_user_toggle(99, 1), "user:t:99:1")
+        self.assertEqual(cb.cb_user_allow_manual(99, 0), "user:am:99:0")
+        self.assertEqual(cb.cb_pm_toggle(2, 3, 1), "pm:t:2:3:1")
+
+
+class ClaimTest(unittest.TestCase):
+    def test_retry_atomic_claim_double_tap_and_bad_payload(self):
+        rows = [[{"id": 7, "payload": json.dumps(
+                    {"kind": "chat", "text": "hi"})}],
+                []]
+        bot = make_bot(FakeDB(lambda sql, params: rows.pop(0)))
+        jobs = []
+        bot.run_job = lambda fn, *a: jobs.append(a)
+        bot.retry_request(user_row(), 42, 7)
+        bot.retry_request(user_row(), 42, 7)
+        self.assertEqual(len(jobs), 1)
+        sql = bot.db.queries[0][0]
+        self.assertIn("status IN ('failed', 'awaiting_media_choice')", sql)
+        self.assertIn("RETURNING", sql)
+        bot2 = make_bot(FakeDB(lambda sql, params: [
+            {"id": 8, "payload": "not-json"}] if "RETURNING" in sql else []))
+        bot2.run_job = lambda fn, *a: jobs.append(a)
+        bot2.retry_request(user_row(), 42, 8)
+        self.assertEqual(len(jobs), 1)  # no new job
+
+    def test_media_cancel_only_from_awaiting(self):
+        bot = bare_bot()  # FakeDB returns [] -> not awaiting
+        bot.dispatch_callback(user_row(), 42, 1, "media:cancel:5")
+        self.assertIn("awaiting_media_choice", bot.db.queries[-1][0])
+        self.assertIn("قابل لغو نیست", bot.tg.sent[-1][1])
+
+    def test_cap_test_double_tap_guard(self):
+        bot = bare_bot()
+        jobs = []
+        bot.run_job = lambda fn, *a: jobs.append(a)
+        bot.dispatch_callback(user_row(), 42, 1, "model:test:5")
+        bot.dispatch_callback(user_row(), 42, 1, "model:test:5")
+        bot.dispatch_callback(user_row(), 42, 1, "model:igty:5")
+        self.assertEqual(len(jobs), 1)
+        self.assertIn("در حال انجام", bot.tg.sent[-1][1])
+
+
+class ChatEngineTest(unittest.TestCase):
+    def _chat_bot(self, models):
+        bot = bare_bot()
+        bot.all_models = lambda: models
+        bot.active_conversation = lambda user: {
+            "id": 1, "title": "x", "summary": "", "summary_upto_id": 0}
+        bot.maybe_summarize = lambda conv, cands: conv
+        bot.build_context = lambda conv, exclude_msg_id=None: []
+        bot.saved = []
+        bot.save_request = lambda user, cid, payload, status="pending": (
+            bot.saved.append(status) or 9)
+        bot.updates = []
+        bot.update_request = lambda rid, payload=None, status=None: \
+            bot.updates.append(status)
+        return bot
+
+    def test_text_chat_filters_cap_text(self):
+        bot = self._chat_bot([model(1, 1, cap_text=0, cap_image_gen=1)])
+        bot.run_chat(user_row(), 42, {"kind": "chat", "text": "سلام"})
+        self.assertEqual(bot.saved, ["failed"])
+        self.assertIn("متن‌پشتیبانی", bot.tg.sent[-1][1])
+
+    def test_generic_error_cooldown_switch_notice_and_delivery_done(self):
+        bot = self._chat_bot([model(1, 1), model(2, 2)])
+        attempts = []
+
+        def attempt(m, messages):
+            attempts.append(m["id"])
+            if m["id"] == 1:
+                raise ValueError("decrypt failed")
+            return "پاسخ", 10
+
+        bot.attempt_model = attempt
+        bot.run_chat(user_row(), 42,
+                     {"kind": "chat", "text": "سلام", "saved_user_msg_id": 3})
+        self.assertEqual(attempts, [1, 2])
+        self.assertTrue(any("منتقل شد" in t for _, t in bot.tg.sent))
+        self.assertTrue(any("cooldown_until" in q for q, _ in bot.db.queries))
+        self.assertEqual(len(bot.tg.rich), 1)
+        self.assertEqual(bot.updates[-1], "done")
+
+    def test_delivery_failure_failed_and_retry_redelivers(self):
+        bot = self._chat_bot([model(1, 1)])
+        bot.attempt_model = lambda m, messages: ("پاسخ مهم", 5)
+        bot.tg.send_rich = lambda *a, **kw: (_ for _ in ()).throw(
+            Exception("rich down"))
+        real_send = bot.tg.send
+        bot.tg.send = lambda *a, **kw: (_ for _ in ()).throw(
+            Exception("send down"))
+        payload = {"kind": "chat", "text": "سلام", "saved_user_msg_id": 3}
+        bot.run_chat(user_row(), 42, payload)
+        self.assertEqual(bot.updates[-1], "failed")
+        self.assertEqual(payload["answer"]["content"], "پاسخ مهم")
+        # Retry: redeliver stored answer, never regenerate.
+        bot.tg.send = real_send
+        bot.attempt_model = lambda m, messages: (_ for _ in ()).throw(
+            AssertionError("regenerated"))
+        bot.run_chat(user_row(), 42, payload, request_id=9)
+        self.assertEqual(bot.updates[-1], "done")
+        self.assertTrue(any("پاسخ مهم" in t for _, t in bot.tg.sent))
+
+    def test_mark_success_failure_db_errors_best_effort(self):
+        bot = make_bot(FakeDB(lambda sql, params: (_ for _ in ()).throw(
+            Exception("d1 down"))))
+        bot.mark_model_success(model(1, 1), 100)
+        kind, reason = bot.mark_model_failure(
+            model(1, 1), cb.ModelError("boom", status=500))
+        self.assertEqual(kind, "server")
+
+    def test_image_delivery_failure_no_regeneration(self):
+        bot = self._chat_bot([model(1, 1, cap_image_gen=1),
+                              model(2, 2, cap_image_gen=1)])
+        generated = []
+
+        class Client:
+            def generate_image(self, model_id, prompt):
+                generated.append(model_id)
+                return "b64", "aGVsbG8="
+
+        bot.provider_client = lambda m: Client()
+        bot.tg.send_photo_bytes = lambda *a: (_ for _ in ()).throw(
+            Exception("photo down"))
+        bot.run_image_gen(user_row(), 42, "یک گربه")
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(bot.updates[-1], "failed")
+
+    def test_media_cooldown_wait_and_extractable_doc_routes_text(self):
+        future = int(time.time()) + 3600
+        bot = self._chat_bot([model(1, 1, cap_image=1, cooldown_until=future)])
+        bot.handle_media(user_row(), 42, {
+            "media_kind": "photo", "file_id": "p", "file_size": 1,
+            "mime": "image/jpeg", "file_name": "", "text": ""})
+        self.assertIn("استراحت", bot.tg.sent[-1][1])
+        self.assertNotIn("پشتیبانی نمی‌کند", bot.tg.sent[-1][1])
+        self.assertEqual(bot.saved, ["failed"])
+        bot2 = self._chat_bot([model(1, 1, cap_text=1, cap_file=0)])
+        jobs = []
+        bot2.run_job = lambda fn, *a: jobs.append(a)
+        bot2.handle_media(user_row(), 42, {
+            "media_kind": "document", "file_id": "d", "file_size": 1,
+            "mime": "text/plain", "file_name": "a.txt", "text": ""})
+        self.assertEqual(len(jobs), 1)  # no media-choice prompt
+
+
+class SummaryBoundedTest(unittest.TestCase):
+    def test_only_included_messages_marked_summarized(self):
+        rows = [{"id": i, "role": "user", "content": "x" * 2000}
+                for i in range(1, 101)]
+        captured = {}
+
+        def handler(sql, params):
+            captured.setdefault("queries", []).append((sql, params))
+            return rows if sql.startswith("SELECT") else []
+
+        bot = make_bot(FakeDB(handler))
+
+        class Client:
+            def chat_nonstream(self, payload, timeout=None):
+                captured["prompt"] = payload["messages"][0]["content"]
+                return "خلاصه", 1, True
+
+        bot.provider_client = lambda m: Client()
+        conv = {"id": 1, "summary": "", "summary_upto_id": 0}
+        out = bot.maybe_summarize(conv, [model(1, 1)])
+        select_sql, select_params = captured["queries"][0]
+        self.assertIn("LIMIT", select_sql)
+        self.assertEqual(select_params[-1], cb.SUMMARY_FETCH_LIMIT)
+        self.assertLess(len(captured["prompt"]),
+                        cb.SUMMARY_TRANSCRIPT_CHARS + 500)
+        # 100 rows, last 20 reserved, transcript fits ~20 of 2000 chars.
+        self.assertLess(out["summary_upto_id"], 80)
+        self.assertGreater(out["summary_upto_id"], 0)
+
+
+class StatusMessageTest(unittest.TestCase):
+    def test_permanent_error_stops_editing_no_send_fallback(self):
+        tg = FakeTG()
+        status = cb.StatusMessage(tg, 42, model(1, 1))
+        status._stop.set()  # stop background loop for determinism
+        status._deleted = False
+        edits = []
+
+        def bad_edit(chat_id, message_id, text, keyboard=None,
+                     fallback=True):
+            edits.append(fallback)
+            raise cb.ApiError("message to edit not found", status=400)
+
+        tg.edit = bad_edit
+        status._stop.clear()
+        status._edit()
+        self.assertEqual(edits, [False])
+        self.assertTrue(status._stop.is_set())
+        self.assertIsNone(status.message_id)
+        self.assertEqual(len(tg.sent), 1)  # only the initial status
+        status.delete()
+        status._edit()  # after delete: no-op
+        self.assertEqual(len(edits), 1)
+
+
+class CapabilitySetupTest(unittest.TestCase):
+    def test_setup_error_reported_and_stream_fallback(self):
+        bot = bare_bot()
+        bot.get_model = lambda mid: {"id": mid, "model_id": "m",
+                                     "display_name": "m"}
+        bot.provider_client = lambda m: (_ for _ in ()).throw(
+            ValueError("bad key material"))
+        bot.run_capability_test(42, 5)
+        self.assertIn("تست شروع نشد", bot.tg.sent[-1][1])
+
+        class Client:
+            def chat_stream(self, payload, progress_deadline=None,
+                            overall_cap=None):
+                raise cb.ModelError("stream unsupported", status=400)
+
+            def chat_nonstream(self, payload, timeout=None):
+                return "سلام", 1, True
+
+        bot.provider_client = lambda m: Client()
+        bot.run_capability_test(42, 5, image_gen_only=False)
+        self.assertIn("✅ متن", bot.tg.sent[-1][1])
+
+
+class PendingApplyVerifyTest(unittest.TestCase):
+    def test_add_model_manual_missing_provider_honest(self):
+        bot = bare_bot()  # provider lookup returns []
+        bot.show_providers = lambda *a: None
+        pending = {"kind": "add_model_manual:3", "data": {}}
+        bot.handle_pending_text(user_row(), 42, {"message_id": 1},
+                                "some-model", pending)
+        self.assertIn("وجود ندارد", bot.tg.sent[-1][1])
+
+
+class LauncherTest(unittest.TestCase):
+    def test_env_validation_and_child_termination(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "main.py")
+        spec = importlib.util.spec_from_file_location("launcher_main", path)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        env = dict(os.environ)
+        try:
+            for key in ("CHATBOT_BOT_TOKEN", "OWNER_ID", "CF_API_TOKEN",
+                        "CF_ACCOUNT_ID", "CF_D1_DATABASE_ID"):
+                os.environ.pop(key, None)
+            self.assertEqual(len(launcher._chatbot_missing_env()), 5)
+            os.environ["CHATBOT_BOT_TOKEN"] = "tok"
+            self.assertIn("OWNER_ID", launcher._chatbot_missing_env())
+            os.environ.update({"OWNER_ID": "42", "CF_API_TOKEN": "x",
+                               "CF_ACCOUNT_ID": "a",
+                               "CF_D1_DATABASE_ID": "d"})
+            self.assertEqual(launcher._chatbot_missing_env(), [])
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+
+        class Proc:
+            terminated = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        proc = Proc()
+        launcher._chatbot_child = proc
+        launcher._terminate_chatbot_child()
+        self.assertTrue(proc.terminated)
+        with open(path, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn('"-u", "-B"', source)
+        self.assertIn("atexit.register(_terminate_chatbot_child)", source)
 
 
 if __name__ == "__main__":
