@@ -6,7 +6,8 @@ import {
   decryptSecret, encryptSecret, estimatePct, extractPdfText,
   failoverDecision, firstCandidate, isTextLike, markdownToClassic,
   markdownToRich, needsSummary, orderCandidates, pendingExpired,
-  progressBar, sanitizeCronError, streamDeltaText, telegramSecretToken,
+  PROGRESS_DEADLINE_MS, progressBar, sanitizeCronError, streamDeltaText,
+  telegramSecretToken,
   translateCallback, usageTokens, voiceFormat,
 } from "./src/index.js";
 
@@ -18,6 +19,10 @@ async function test(name, fn) {
 }
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+await test("switch timeout is 60s for all models (parity with primary)", () => {
+  assert.equal(PROGRESS_DEADLINE_MS, 60000);
+});
 
 // --------------------------------------------------------------- crypto
 await test("chacha20 zero key/nonce keystream vector (shared with Python)", () => {

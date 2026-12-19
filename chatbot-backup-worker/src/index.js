@@ -16,7 +16,7 @@ const TELEGRAM_API = "https://api.telegram.org/bot";
 const MAX_TG_LEN = 3900;
 export const RICH_MAX_LEN = 28000;
 const PENDING_TTL = 900; // 15 minutes
-const PROGRESS_DEADLINE_MS = 20000;
+export const PROGRESS_DEADLINE_MS = 60000;
 const OVERALL_CAP_MS = 300000;
 const NONSTREAM_CAP_MS = 120000;
 const CAP_TEST_PROGRESS_MS = 60000;
@@ -1156,7 +1156,7 @@ async function readErrorBody(res) {
 }
 
 /**
- * One chat attempt against one model. Streaming first with a 20s progress
+ * One chat attempt against one model. Streaming first with a 60s progress
  * deadline; falls back to non-streaming when the provider rejects stream,
  * stream_options, or web_search_options. Returns {text, tokens}.
  */
@@ -1196,7 +1196,7 @@ async function attemptChat(cfg, model, messages,
       }
       throw new ProviderError(res.status, message, parseRetryAfter(res));
     }
-    // Stream: 20s to first token, 20s no-progress thereafter.
+    // Stream: 60s to first token, 60s no-progress thereafter.
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const parser = createSseParser();

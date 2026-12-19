@@ -27,6 +27,13 @@ def model(mid, priority, **kw):
     return base
 
 
+class ProgressDeadlineTest(unittest.TestCase):
+    def test_switch_timeout_is_60s_for_all_models(self):
+        # User decision 2026-12-19: every model gets 60s to start/keep
+        # progressing before the bot switches to the next one.
+        self.assertEqual(cb.PROGRESS_DEADLINE, 60)
+
+
 class CryptoTest(unittest.TestCase):
     def test_chacha20_zero_vector(self):
         # RFC 8439 style zero key/nonce/counter keystream block.
