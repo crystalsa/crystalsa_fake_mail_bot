@@ -2,8 +2,12 @@
 """Unit tests for chatbot/main.py — stdlib only, no network, no env needed.
 Run: python3 tests/chatbot_test.py
 """
+import http.client
 import importlib.util
+import json
 import os
+import threading
+import time
 import unittest
 import zlib
 
@@ -230,6 +234,254 @@ class MiscPureTest(unittest.TestCase):
 
     def test_short_error_redacts(self):
         self.assertNotIn("sk-abcdefghij", cb.short_error("key sk-abcdefghij123"))
+
+
+
+class FakeDB:
+    def __init__(self, handler=None):
+        self.queries = []
+        self.handler = handler or (lambda sql, params: [])
+        self.lock = threading.Lock()
+
+    def query(self, sql, params=None):
+        with self.lock:
+            self.queries.append((sql, list(params or [])))
+        return self.handler(sql, params or [])
+
+    def one(self, sql, params=None):
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+
+class FakeTG:
+    def __init__(self):
+        self.sent = []
+        self.answered = []
+        self.deleted = []
+
+    def send(self, chat_id, text, keyboard=None):
+        self.sent.append((chat_id, text))
+        return {"message_id": 1}
+
+    def send_screen(self, chat_id, text, keyboard=None):
+        self.sent.append((chat_id, text))
+        return {"message_id": 1}
+
+    def edit(self, chat_id, message_id, text, keyboard=None):
+        self.sent.append((chat_id, text))
+        return {"message_id": message_id}
+
+    def answer(self, callback_id, text=None):
+        self.answered.append(callback_id)
+
+    def delete(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+
+
+def make_bot(db):
+    cfg = cb.Config(env={"CHATBOT_BOT_TOKEN": "tok", "OWNER_ID": "42",
+                         "CF_API_TOKEN": "x", "CF_ACCOUNT_ID": "a",
+                         "CF_D1_DATABASE_ID": "d"})
+    bot = cb.Bot(cfg)
+    bot.db = db
+    bot.tg = FakeTG()
+    return bot
+
+
+def user_row(**kw):
+    row = {"telegram_id": 42, "is_owner": 1, "enabled": 1, "mode": "auto",
+           "selected_model_id": None, "allow_manual": 1,
+           "active_conversation_id": 0, "last_seen_at": int(time.time()),
+           "_p_kind": None, "_p_data": None, "_p_expires": None}
+    row.update(kw)
+    return row
+
+
+class CacheTest(unittest.TestCase):
+    def test_user_cached_and_pending_seeded_in_one_query(self):
+        row = user_row(_p_kind="add_provider_base",
+                       _p_data=json.dumps({"name": "Sandbase"}),
+                       _p_expires=int(time.time()) + 600)
+        db = FakeDB(lambda sql, params: [dict(row)])
+        bot = make_bot(db)
+        user = bot.get_user(42)
+        self.assertEqual(user["telegram_id"], 42)
+        self.assertNotIn("_p_kind", user)
+        self.assertEqual(bot.get_user(42)["telegram_id"], 42)
+        pending = bot.get_pending(42)
+        self.assertEqual(pending["kind"], "add_provider_base")
+        self.assertEqual(pending["data"]["name"], "Sandbase")
+        self.assertEqual(len(db.queries), 1)  # one cold query total
+        bot.invalidate_user(42)
+        bot.get_user(42)
+        self.assertEqual(len(db.queries), 2)
+
+    def test_unknown_user_negative_cached(self):
+        db = FakeDB(lambda sql, params: [])
+        bot = make_bot(db)
+        self.assertIsNone(bot.get_user(7))
+        self.assertIsNone(bot.get_user(7))
+        self.assertEqual(len(db.queries), 1)
+
+    def test_pending_write_through_ordered_and_nonblocking(self):
+        release = threading.Event()
+        writes = []
+
+        def handler(sql, params):
+            if "chat_pending" in sql:
+                release.wait(5)
+                writes.append((sql.split()[0], params[1] if len(params) > 1
+                               else None))
+            return []
+
+        db = FakeDB(handler)
+        bot = make_bot(db)
+        bot._pending_cache[42] = None
+        started = time.time()
+        bot.set_pending(42, "add_provider_base", {"name": "x"})
+        bot.clear_pending(42)
+        bot.set_pending(42, "add_provider_key", {"name": "x"})
+        # Returns immediately even though D1 writes are blocked.
+        self.assertLess(time.time() - started, 1)
+        self.assertEqual(bot.get_pending(42)["kind"], "add_provider_key")
+        release.set()
+        self.assertTrue(bot._flush_writes(5))
+        self.assertEqual([w[0] for w in writes],
+                         ["INSERT", "DELETE", "INSERT"])
+
+    def test_clear_known_empty_pending_skips_d1(self):
+        db = FakeDB()
+        bot = make_bot(db)
+        bot._pending_cache[42] = None
+        bot.clear_pending(42)
+        self.assertTrue(bot._flush_writes(5))
+        self.assertEqual(db.queries, [])
+
+    def test_last_update_coalesced_after_queued_writes(self):
+        release = threading.Event()
+        order = []
+
+        def handler(sql, params):
+            if "chat_pending" in sql:
+                release.wait(5)
+                order.append("pending")
+            elif "chat_state" in sql:
+                order.append(("state", params[1]))
+            return []
+
+        bot = make_bot(FakeDB(handler))
+        bot.set_pending(42, "add_user")
+        bot._persist_last_update(100)
+        bot._persist_last_update(101)
+        bot._persist_last_update(99)  # never goes backwards
+        release.set()
+        self.assertTrue(bot._flush_writes(5))
+        self.assertEqual(order, ["pending", ("state", "101")])
+
+    def test_warm_pending_reply_has_no_blocking_d1(self):
+        row = user_row(_p_kind="add_provider_base",
+                       _p_data=json.dumps({"name": "Sandbase"}),
+                       _p_expires=int(time.time()) + 600)
+        release = threading.Event()
+
+        def handler(sql, params):
+            if "chat_pending" in sql and sql.startswith("INSERT"):
+                release.wait(5)
+            return [dict(row)] if "chat_users u" in sql else []
+
+        db = FakeDB(handler)
+        bot = make_bot(db)
+        bot.get_user(42)  # warm caches (one query)
+        db.queries.clear()
+        msg = {"chat": {"id": 42}, "from": {"id": 42},
+               "text": "https://api.sandbase.ai/v1", "message_id": 9}
+        started = time.time()
+        bot.handle_message(msg)
+        self.assertLess(time.time() - started, 1)
+        self.assertEqual(len(bot.tg.sent), 1)  # asked for the API key
+        self.assertIn("کلید API", bot.tg.sent[0][1])
+        release.set()
+        self.assertTrue(bot._flush_writes(5))
+
+    def test_add_model_single_query_returning(self):
+        db = FakeDB(lambda sql, params: [{"id": 5}])
+        bot = make_bot(db)
+        self.assertEqual(bot.add_model(1, "deepseek/x"), 5)
+        self.assertEqual(len(db.queries), 1)
+        self.assertIn("RETURNING", db.queries[0][0])
+
+
+class _FakeResp:
+    status = 200
+    will_close = False
+
+    def read(self):
+        return b'{"ok": true, "result": 1}'
+
+    def getheader(self, name):
+        return None
+
+    def getheaders(self):
+        return []
+
+
+class KeepAliveTest(unittest.TestCase):
+    def setUp(self):
+        self.instances = []
+        self.fail_next = [False]
+        outer = self
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=None, context=None):
+                self.sock = None
+                self.timeout = timeout
+                outer.instances.append(self)
+
+            def request(self, method, path, body=None, headers=None):
+                if outer.fail_next[0]:
+                    outer.fail_next[0] = False
+                    raise http.client.RemoteDisconnected("stale")
+
+            def getresponse(self):
+                return _FakeResp()
+
+            def close(self):
+                pass
+
+        self.orig = cb.http.client.HTTPSConnection
+        cb.http.client.HTTPSConnection = FakeConn
+        cb._http_local.pool = {}
+
+    def tearDown(self):
+        cb.http.client.HTTPSConnection = self.orig
+        cb._http_local.pool = {}
+
+    def test_connection_reused(self):
+        cb.http_json("https://api.telegram.org/botX/getMe", method="POST",
+                     body={})
+        cb.http_json("https://api.telegram.org/botX/sendMessage",
+                     method="POST", body={})
+        self.assertEqual(len(self.instances), 1)
+
+    def test_stale_connection_retried_once_on_fresh(self):
+        cb.http_json("https://api.telegram.org/botX/getMe", method="POST",
+                     body={})
+        self.fail_next[0] = True
+        out = cb.http_json("https://api.telegram.org/botX/sendMessage",
+                           method="POST", body={})
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(self.instances), 2)
+
+    def test_rich_failure_disables_rich_temporarily(self):
+        tg = cb.Telegram("tok")
+        calls = []
+        tg.send_rich = lambda *a: (_ for _ in ()).throw(Exception("no rich"))
+        tg.send = lambda chat_id, text, keyboard=None: calls.append(text)
+        tg.send_screen(1, "hello")
+        tg.send_screen(1, "again")
+        self.assertEqual(calls, ["hello", "again"])
+        self.assertFalse(tg.rich_enabled)
+
 
 
 if __name__ == "__main__":

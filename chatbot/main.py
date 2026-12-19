@@ -13,6 +13,8 @@ encrypted in D1 (ChaCha20 + HMAC-SHA256, see encrypt_secret) and are never
 displayed or logged. Importing this module needs no env and no network.
 """
 import base64
+import concurrent.futures
+import copy
 import hashlib
 import hmac
 import html
@@ -20,6 +22,7 @@ import http.client
 import io
 import json
 import os
+import queue
 import re
 import socket
 import ssl
@@ -556,28 +559,117 @@ class ApiError(Exception):
         self.status = status
 
 
+# Thread-local keep-alive connections: Telegram long-polling and the D1 REST
+# API are called for every update, and a fresh TCP+TLS handshake per call was
+# the dominant latency on the primary. Connections are reused per thread
+# (http.client connections are not thread-safe) and dropped on any error.
+_http_local = threading.local()
+_SSL_CONTEXT = None
+
+
+def _ssl_context():
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _pooled_connection(scheme, host, port, timeout):
+    pool = getattr(_http_local, "pool", None)
+    if pool is None:
+        pool = _http_local.pool = {}
+    key = (scheme, host, port)
+    conn = pool.get(key)
+    if conn is not None:
+        return conn, True
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                           context=_ssl_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    pool[key] = conn
+    return conn, False
+
+
+def _drop_connection(scheme, host, port):
+    pool = getattr(_http_local, "pool", None) or {}
+    conn = pool.pop((scheme, host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _http_raw(url, method, data, headers, timeout, redirects=3):
+    """One HTTP request over a pooled connection -> (status, raw, headers).
+
+    A reused connection that turns out to be stale (server closed it while
+    idle) is retried once on a fresh connection; a failure on a fresh
+    connection is raised as-is, so a request is never silently duplicated
+    after a genuine network error mid-flight on a new socket.
+    """
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme or "https"
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    hdrs = {"User-Agent": "crystalsa-chatbot/1.0",
+            "Accept-Encoding": "identity",
+            "Connection": "keep-alive"}
+    hdrs.update(headers or {})
+    if data is not None:
+        hdrs["Content-Length"] = str(len(data))
+    for attempt in (0, 1):
+        conn, reused = _pooled_connection(scheme, host, port, timeout)
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            else:
+                conn.timeout = timeout
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            location = resp.getheader("Location") if status in (301, 302, 303, 307, 308) else None
+            if resp.will_close:
+                _drop_connection(scheme, host, port)
+        except Exception:
+            _drop_connection(scheme, host, port)
+            if reused and attempt == 0:
+                continue
+            raise
+        if location and redirects > 0:
+            return _http_raw(urllib.parse.urljoin(url, location), method,
+                             data, headers, timeout, redirects - 1)
+        return status, raw, resp_headers
+    raise ApiError("unreachable")  # pragma: no cover
+
+
 def http_json(url, method="GET", body=None, headers=None, timeout=35):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", "crystalsa-chatbot/1.0")
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
+    hdrs = {"Content-Type": "application/json"}
+    hdrs.update(headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace") or "{}")
-    except urllib.error.HTTPError as e:
+        status, raw, _ = _http_raw(url, method, data, hdrs, timeout)
+    except ApiError:
+        raise
+    except Exception as e:
+        raise ApiError(str(e))
+    if status >= 400:
         detail = ""
         try:
-            payload = json.loads(e.read().decode("utf-8", "replace") or "{}")
+            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
             errs = payload.get("errors") or []
             detail = "; ".join(str(x.get("message", x)) for x in errs) or \
                 str(payload.get("description") or "")
         except Exception:
             pass
-        raise ApiError(detail or ("HTTP %s" % e.code), status=e.code)
-    except Exception as e:
-        raise ApiError(str(e))
+        raise ApiError(detail or ("HTTP %s" % status), status=status)
+    return json.loads(raw.decode("utf-8", "replace") or "{}")
 
 
 # ------------------------------------------------------------------ telegram
@@ -585,6 +677,11 @@ def http_json(url, method="GET", body=None, headers=None, timeout=35):
 class Telegram:
     def __init__(self, token):
         self.token = token
+        self._rich_disabled_until = 0
+
+    @property
+    def rich_enabled(self):
+        return time.time() >= self._rich_disabled_until
 
     def call(self, method, payload=None, timeout=35):
         url = TELEGRAM_API.format(token=self.token, method=method)
@@ -609,11 +706,18 @@ class Telegram:
         return self.call("sendRichMessage", payload)
 
     def send_screen(self, chat_id, html_text, keyboard=None):
-        """Rich first, classic fallback."""
-        try:
-            return self.send_rich(chat_id, screen_to_rich(html_text), keyboard)
-        except Exception:
-            return self.send(chat_id, html_text, keyboard)
+        """Rich first, classic fallback.
+
+        If rich sending fails, skip it for a while instead of paying a
+        doomed round trip before every single screen.
+        """
+        if self.rich_enabled:
+            try:
+                return self.send_rich(chat_id, screen_to_rich(html_text),
+                                      keyboard)
+            except Exception:
+                self._rich_disabled_until = time.time() + 600
+        return self.send(chat_id, html_text, keyboard)
 
     def edit(self, chat_id, message_id, text, keyboard=None):
         payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
@@ -750,18 +854,23 @@ class ProviderClient:
                 "Content-Type": "application/json",
                 "User-Agent": "crystalsa-chatbot/1.0"}
 
-    def list_models(self, timeout=30):
-        req = urllib.request.Request(self.base_url + "/models",
-                                     headers=self._headers())
+    def _json_call(self, method, path, body=None, timeout=30):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8", "replace"))
-        except urllib.error.HTTPError as e:
-            raise ModelError(_provider_error_body(e.read()) or "HTTP %s" % e.code,
-                             status=e.code,
-                             retry_after=_retry_after(e.headers))
+            status, raw, headers = _http_raw(
+                self.base_url + path, method, data, self._headers(), timeout)
+        except (socket.timeout, TimeoutError):
+            raise ModelError("timeout")
         except Exception as e:
             raise ModelError(str(e))
+        if status >= 400:
+            raise ModelError(_provider_error_body(raw) or "HTTP %s" % status,
+                             status=status,
+                             retry_after=_retry_after(headers))
+        return json.loads(raw.decode("utf-8", "replace") or "{}")
+
+    def list_models(self, timeout=30):
+        payload = self._json_call("GET", "/models", timeout=timeout)
         ids = []
         for item in (payload.get("data") or []):
             mid = item.get("id") if isinstance(item, dict) else None
@@ -772,20 +881,8 @@ class ProviderClient:
     def chat_nonstream(self, payload, timeout=NONSTREAM_CAP):
         body = dict(payload)
         body["stream"] = False
-        req = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(body).encode("utf-8"), method="POST",
-            headers=self._headers())
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
-        except urllib.error.HTTPError as e:
-            raise ModelError(_provider_error_body(e.read()) or "HTTP %s" % e.code,
-                             status=e.code, retry_after=_retry_after(e.headers))
-        except (socket.timeout, TimeoutError):
-            raise ModelError("timeout")
-        except Exception as e:
-            raise ModelError(str(e))
+        data = self._json_call("POST", "/chat/completions", body,
+                               timeout=timeout)
         choices = data.get("choices") or []
         content = ""
         if choices:
@@ -894,20 +991,8 @@ class ProviderClient:
 
     def generate_image(self, model_id, prompt, timeout=180):
         body = {"model": model_id, "prompt": prompt, "n": 1}
-        req = urllib.request.Request(
-            self.base_url + "/images/generations",
-            data=json.dumps(body).encode("utf-8"), method="POST",
-            headers=self._headers())
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
-        except urllib.error.HTTPError as e:
-            raise ModelError(_provider_error_body(e.read()) or "HTTP %s" % e.code,
-                             status=e.code, retry_after=_retry_after(e.headers))
-        except (socket.timeout, TimeoutError):
-            raise ModelError("timeout")
-        except Exception as e:
-            raise ModelError(str(e))
+        data = self._json_call("POST", "/images/generations", body,
+                               timeout=timeout)
         items = data.get("data") or []
         if not items:
             raise ModelError("empty image response")
@@ -921,7 +1006,9 @@ class ProviderClient:
 
 def _retry_after(headers):
     try:
-        value = headers.get("Retry-After") if headers else None
+        value = None
+        if headers:
+            value = headers.get("Retry-After") or headers.get("retry-after")
         return int(float(value)) if value else None
     except Exception:
         return None
@@ -967,7 +1054,24 @@ SCHEMA = [
 ]
 
 
+USER_CACHE_TTL = 300        # s; invalidated earlier on local mutations
+UNKNOWN_USER_TTL = 30       # s; owner adding the user invalidates it too
+TOUCH_INTERVAL = 300        # s between last_seen_at writes per user
+
+
 class Bot:
+    """Primary bot.
+
+    Latency design: while this process is the active primary it is the only
+    writer, so the user row and pending-flow state are cached in memory and
+    written through to D1 by a single ordered background writer. Simple
+    menu/flow replies therefore need zero blocking D1 round trips once warm;
+    the D1 copies still exist for failover to the backup Worker (a pending
+    write lands within ~one D1 round trip of the reply being sent). Caches
+    are dropped whenever control is (re)claimed, because the backup may have
+    changed state while it was active.
+    """
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.tg = Telegram(cfg.bot_token)
@@ -976,6 +1080,89 @@ class Bot:
         self._user_locks = {}
         self._locks_guard = threading.Lock()
         self._job_sem = threading.Semaphore(4)
+        self._cache_lock = threading.Lock()
+        self._user_cache = {}       # telegram_id -> (row_or_None, expires)
+        self._pending_cache = {}    # telegram_id -> row_or_None (known)
+        self._last_update_id = 0
+        self._last_update_dirty = False
+        self._active_mode = "primary"
+        self._schema_ready = False
+        self._write_queue = queue.Queue()
+        self._bg_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="chatbot-bg")
+        threading.Thread(target=self._writer_loop, daemon=True,
+                         name="chatbot-writer").start()
+
+    # ----- ordered background D1 writer -----
+    def _enqueue_write(self, label, fn):
+        self._write_queue.put((label, fn))
+
+    def _writer_loop(self):
+        while True:
+            try:
+                label, fn = self._write_queue.get(timeout=0.25)
+            except queue.Empty:
+                label, fn = None, None
+            if fn is not None:
+                try:
+                    self._run_write(label, fn)
+                finally:
+                    self._write_queue.task_done()
+            # last_update_id is coalesced: only the newest value is written,
+            # and only after queued pending/user writes, so a failover never
+            # sees an update marked done before its pending state landed.
+            with self._cache_lock:
+                dirty = self._last_update_dirty
+                value = self._last_update_id
+                if dirty:
+                    self._last_update_dirty = False
+            if dirty:
+                try:
+                    self.set_state("last_update_id", value)
+                except Exception as e:
+                    print("chatbot last_update_id persist failed: %s" % e)
+                    with self._cache_lock:
+                        if self._last_update_id == value:
+                            self._last_update_dirty = True
+                    time.sleep(1)
+
+    def _run_write(self, label, fn):
+        for attempt in range(3):
+            try:
+                fn()
+                return
+            except Exception as e:
+                if attempt == 2:
+                    print("chatbot background write %s failed: %s"
+                          % (label, short_error(str(e))))
+                else:
+                    time.sleep(0.3 * (attempt + 1))
+
+    def _flush_writes(self, timeout=10):
+        """Wait until queued writes and last_update_id are persisted (tests)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._cache_lock:
+                dirty = self._last_update_dirty
+            if self._write_queue.empty() and not dirty:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def _persist_last_update(self, update_id):
+        with self._cache_lock:
+            if update_id > self._last_update_id:
+                self._last_update_id = int(update_id)
+                self._last_update_dirty = True
+
+    def _invalidate_caches(self):
+        with self._cache_lock:
+            self._user_cache.clear()
+            self._pending_cache.clear()
+
+    def invalidate_user(self, telegram_id):
+        with self._cache_lock:
+            self._user_cache.pop(int(telegram_id), None)
 
     # ----- schema / state -----
     def ensure_schema(self):
@@ -994,6 +1181,7 @@ class Bot:
             [self.cfg.owner_id, now, now])
         self.db.query("UPDATE chat_users SET is_owner=1, enabled=1"
                       " WHERE telegram_id=?", [self.cfg.owner_id])
+        self._schema_ready = True
 
     def get_state(self):
         return {r["key"]: r["value"] for r in
@@ -1010,11 +1198,23 @@ class Bot:
     def reclaim_primary(self, reason=""):
         previous = None
         try:
-            previous = self.get_state().get("active_mode")
+            state = self.get_state()
+            previous = state.get("active_mode")
+            # The backup may have handled updates / changed users and
+            # pending flows while it was active: resync the offset and drop
+            # every cache before serving again.
+            stored = int(state.get("last_update_id") or 0)
+            with self._cache_lock:
+                if stored > self._last_update_id:
+                    self._last_update_id = stored
+                self.offset = max(self.offset, self._last_update_id + 1
+                                  if self._last_update_id else 0)
+            self._invalidate_caches()
         except Exception:
             pass
         self.tg.call("deleteWebhook", {"drop_pending_updates": False}, timeout=20)
         self.set_state("active_mode", "primary")
+        self._active_mode = "primary"
         self.write_heartbeat()
         print("chatbot failover: primary reclaimed control (%s)"
               % (reason or "startup"))
@@ -1030,7 +1230,8 @@ class Bot:
     def heartbeat_loop(self):
         while True:
             try:
-                self.ensure_schema()
+                if not self._schema_ready:
+                    self.ensure_schema()
                 state = self.get_state()
                 mode = state.get("active_mode")
                 heartbeat = state.get("heartbeat_at")
@@ -1039,9 +1240,11 @@ class Bot:
                     age = time.time() - float(heartbeat)
                 except (TypeError, ValueError):
                     age = None
+                self._active_mode = mode or "primary"
                 if mode != "backup":
                     if mode != "primary":
                         self.set_state("active_mode", "primary")
+                        self._active_mode = "primary"
                     self.write_heartbeat()
                 elif age is None or age > self.cfg.failover_after_seconds:
                     # Backup active but our heartbeat is stale: we were down
@@ -1054,46 +1257,112 @@ class Bot:
 
     # ----- users -----
     def get_user(self, telegram_id):
-        return self.db.one("SELECT * FROM chat_users WHERE telegram_id=?",
-                           [int(telegram_id)])
+        """Cached user row (shared dict; local mutations update the cache).
+
+        A cold read also fetches the pending flow in the same D1 query and
+        seeds the pending cache, so a first text message costs one round
+        trip instead of two.
+        """
+        uid = int(telegram_id)
+        now = time.time()
+        with self._cache_lock:
+            hit = self._user_cache.get(uid)
+            if hit and hit[1] > now:
+                return hit[0]
+        row = self.db.one(
+            "SELECT u.*, p.kind AS _p_kind, p.data AS _p_data,"
+            " p.expires_at AS _p_expires FROM chat_users u"
+            " LEFT JOIN chat_pending p ON p.user_id=u.telegram_id"
+            " WHERE u.telegram_id=?", [uid])
+        if row is None:
+            with self._cache_lock:
+                self._user_cache[uid] = (None, now + UNKNOWN_USER_TTL)
+            return None
+        p_kind = row.pop("_p_kind", None)
+        p_data = row.pop("_p_data", None)
+        p_expires = row.pop("_p_expires", None)
+        with self._cache_lock:
+            self._user_cache[uid] = (row, now + USER_CACHE_TTL)
+            if uid not in self._pending_cache:
+                if p_kind:
+                    try:
+                        data = json.loads(p_data or "{}")
+                    except Exception:
+                        data = {}
+                    self._pending_cache[uid] = {
+                        "user_id": uid, "kind": p_kind, "data": data,
+                        "expires_at": p_expires}
+                else:
+                    self._pending_cache[uid] = None
+        return row
 
     def touch_user(self, user):
-        try:
-            self.db.query("UPDATE chat_users SET last_seen_at=? "
-                          "WHERE telegram_id=?",
-                          [int(time.time()), int(user["telegram_id"])])
-        except Exception:
-            pass
+        """Throttled, non-blocking last_seen_at update."""
+        now = int(time.time())
+        if now - int(user.get("last_seen_at") or 0) < TOUCH_INTERVAL:
+            return
+        user["last_seen_at"] = now
+        uid = int(user["telegram_id"])
+        self._enqueue_write("touch_user", lambda: self.db.query(
+            "UPDATE chat_users SET last_seen_at=? WHERE telegram_id=?",
+            [now, uid]))
 
     def is_owner(self, user):
         return bool(user and int(user.get("is_owner") or 0))
 
     # ----- pending flows -----
+    # Cache-first with ordered write-through: the reply never waits for D1,
+    # and set/clear operations reach D1 in the order they happened, so the
+    # backup sees a consistent flow state if it takes over.
     def set_pending(self, user_id, kind, data=None):
-        self.db.query(
+        uid = int(user_id)
+        expires = int(time.time()) + PENDING_TTL
+        row = {"user_id": uid, "kind": kind,
+               "data": copy.deepcopy(data or {}), "expires_at": expires}
+        with self._cache_lock:
+            self._pending_cache[uid] = row
+        payload = json.dumps(row["data"])
+        self._enqueue_write("set_pending", lambda: self.db.query(
             "INSERT INTO chat_pending (user_id, kind, data, expires_at)"
             " VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
             " kind=excluded.kind, data=excluded.data,"
             " expires_at=excluded.expires_at",
-            [int(user_id), kind, json.dumps(data or {}),
-             int(time.time()) + PENDING_TTL])
+            [uid, kind, payload, expires]))
 
     def get_pending(self, user_id):
-        row = self.db.one("SELECT * FROM chat_pending WHERE user_id=?",
-                          [int(user_id)])
+        uid = int(user_id)
+        with self._cache_lock:
+            known = uid in self._pending_cache
+            row = self._pending_cache.get(uid)
+        if not known:
+            fetched = self.db.one(
+                "SELECT * FROM chat_pending WHERE user_id=?", [uid])
+            if fetched:
+                try:
+                    fetched["data"] = json.loads(fetched.get("data") or "{}")
+                except Exception:
+                    fetched["data"] = {}
+            with self._cache_lock:
+                # A concurrent set_pending wins over this stale read.
+                row = self._pending_cache.setdefault(uid, fetched)
         if not row:
             return None
         if pending_expired(row.get("expires_at")):
-            self.clear_pending(user_id)
+            self.clear_pending(uid)
             return None
-        try:
-            row["data"] = json.loads(row.get("data") or "{}")
-        except Exception:
-            row["data"] = {}
-        return row
+        return {"user_id": uid, "kind": row["kind"],
+                "data": copy.deepcopy(row.get("data") or {}),
+                "expires_at": row.get("expires_at")}
 
     def clear_pending(self, user_id):
-        self.db.query("DELETE FROM chat_pending WHERE user_id=?", [int(user_id)])
+        uid = int(user_id)
+        with self._cache_lock:
+            if self._pending_cache.get(uid) is None and \
+                    uid in self._pending_cache:
+                return  # already known-empty; nothing to delete in D1
+            self._pending_cache[uid] = None
+        self._enqueue_write("clear_pending", lambda: self.db.query(
+            "DELETE FROM chat_pending WHERE user_id=?", [uid]))
 
     # ----- models / providers -----
     def all_models(self):
@@ -1122,19 +1391,28 @@ class Bot:
         model_id = str(model_id).strip()
         if not model_id:
             return None
+        # One round trip: priority computed in SQL, id via RETURNING.
+        row = self.db.one(
+            "INSERT INTO chat_models (provider_id, model_id, display_name,"
+            " priority, created_at) SELECT ?, ?, ?,"
+            " COALESCE(MAX(priority), 0) + 1, ? FROM chat_models"
+            " ON CONFLICT(provider_id, model_id) DO NOTHING RETURNING id",
+            [int(provider_id), model_id, model_id[:80], int(time.time())])
+        if row:
+            return int(row["id"])
         existing = self.db.one(
             "SELECT id FROM chat_models WHERE provider_id=? AND model_id=?",
             [int(provider_id), model_id])
-        if existing:
-            return int(existing["id"])
-        self.db.query(
-            "INSERT INTO chat_models (provider_id, model_id, display_name,"
-            " priority, created_at) VALUES (?, ?, ?, ?, ?)",
-            [int(provider_id), model_id, model_id[:80], self.next_priority(),
-             int(time.time())])
-        return self.db.last_id("chat_models")
+        return int(existing["id"]) if existing else None
 
     # ----- conversations -----
+    def _set_active_conversation(self, user, cid):
+        user["active_conversation_id"] = int(cid)
+        uid = int(user["telegram_id"])
+        self._enqueue_write("active_conversation", lambda: self.db.query(
+            "UPDATE chat_users SET active_conversation_id=?"
+            " WHERE telegram_id=?", [int(cid), uid]))
+
     def active_conversation(self, user, create=True):
         cid = int(user.get("active_conversation_id") or 0)
         conv = None
@@ -1144,29 +1422,21 @@ class Bot:
                 [cid, int(user["telegram_id"])])
         if not conv and create:
             now = int(time.time())
-            self.db.query(
+            conv = self.db.one(
                 "INSERT INTO chat_conversations (user_id, title, created_at,"
-                " updated_at) VALUES (?, ?, ?, ?)",
+                " updated_at) VALUES (?, ?, ?, ?) RETURNING *",
                 [int(user["telegram_id"]), "گفت‌وگوی جدید", now, now])
-            cid = self.db.last_id("chat_conversations")
-            self.db.query("UPDATE chat_users SET active_conversation_id=?"
-                          " WHERE telegram_id=?",
-                          [cid, int(user["telegram_id"])])
-            user["active_conversation_id"] = cid
-            conv = self.db.one("SELECT * FROM chat_conversations WHERE id=?",
-                               [cid])
+            self._set_active_conversation(user, conv["id"])
         return conv
 
     def new_conversation(self, user):
         now = int(time.time())
-        self.db.query(
+        row = self.db.one(
             "INSERT INTO chat_conversations (user_id, title, created_at,"
-            " updated_at) VALUES (?, ?, ?, ?)",
+            " updated_at) VALUES (?, ?, ?, ?) RETURNING id",
             [int(user["telegram_id"]), "گفت‌وگوی جدید", now, now])
-        cid = self.db.last_id("chat_conversations")
-        self.db.query("UPDATE chat_users SET active_conversation_id=?"
-                      " WHERE telegram_id=?", [cid, int(user["telegram_id"])])
-        user["active_conversation_id"] = cid
+        cid = int(row["id"])
+        self._set_active_conversation(user, cid)
         return cid
 
     # ----- keyboards / screens -----
@@ -1229,14 +1499,25 @@ class Bot:
             [self.back_row(cb_home())], message_id)
 
     def show_conversations(self, chat_id, user, page, message_id=None):
-        total = int((self.db.one(
-            "SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id=?",
-            [int(user["telegram_id"])]) or {}).get("c") or 0)
-        page, total_pages, offset = paginate(total, page, 8)
         rows = self.db.query(
-            "SELECT * FROM chat_conversations WHERE user_id=?"
-            " ORDER BY updated_at DESC LIMIT 8 OFFSET ?",
-            [int(user["telegram_id"]), offset])
+            "SELECT *, (SELECT COUNT(*) FROM chat_conversations"
+            " WHERE user_id=?) AS _total FROM chat_conversations"
+            " WHERE user_id=? ORDER BY updated_at DESC LIMIT 8 OFFSET ?",
+            [int(user["telegram_id"]), int(user["telegram_id"]),
+             max(0, int(page or 0)) * 8])
+        total = int(rows[0].get("_total") or 0) if rows else 0
+        if not rows and int(page or 0) > 0:
+            # Page past the end: fall back to a count + first page.
+            total = int((self.db.one(
+                "SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id=?",
+                [int(user["telegram_id"])]) or {}).get("c") or 0)
+            page, total_pages, offset = paginate(total, page, 8)
+            rows = self.db.query(
+                "SELECT * FROM chat_conversations WHERE user_id=?"
+                " ORDER BY updated_at DESC LIMIT 8 OFFSET ?",
+                [int(user["telegram_id"]), offset])
+        else:
+            page, total_pages, offset = paginate(total, page, 8)
         active = int(user.get("active_conversation_id") or 0)
         keyboard = []
         for conv in rows:
@@ -1255,18 +1536,15 @@ class Bot:
 
     def show_conversation(self, chat_id, user, conv_id, message_id=None):
         conv = self.db.one(
-            "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+            "SELECT c.*, (SELECT COUNT(*) FROM chat_messages m"
+            " WHERE m.conversation_id=c.id) AS _count"
+            " FROM chat_conversations c WHERE c.id=? AND c.user_id=?",
             [int(conv_id), int(user["telegram_id"])])
         if not conv:
             self.show_conversations(chat_id, user, 0, message_id)
             return
-        self.db.query("UPDATE chat_users SET active_conversation_id=?"
-                      " WHERE telegram_id=?",
-                      [int(conv_id), int(user["telegram_id"])])
-        user["active_conversation_id"] = int(conv_id)
-        count = int((self.db.one(
-            "SELECT COUNT(*) AS c FROM chat_messages WHERE conversation_id=?",
-            [int(conv_id)]) or {}).get("c") or 0)
+        self._set_active_conversation(user, conv_id)
+        count = int(conv.get("_count") or 0)
         text = ("💬 <b>%s</b>\nتاریخ: %s | پیام‌ها: %s\n\n"
                 "این گفت‌وگو فعال شد؛ پیام بعدی‌ات همین‌جا ادامه پیدا می‌کند."
                 % (esc(conv.get("title") or "گفت‌وگو"),
@@ -1305,12 +1583,7 @@ class Bot:
         self.show_screen(chat_id, text, keyboard, message_id)
 
     def show_settings(self, chat_id, user, message_id=None):
-        state = {}
-        try:
-            state = self.get_state()
-        except Exception:
-            pass
-        mode = state.get("active_mode") or "primary"
+        mode = self._active_mode or "primary"
         text = ("⚙️ <b>تنظیمات</b>\n\n"
                 "سرور فعال: <b>%s</b>\n"
                 "مهلت پاسخ ندادن مدل: <b>%s ثانیه</b>\n"
@@ -1426,14 +1699,14 @@ class Bot:
         self.show_screen(chat_id, "🏢 <b>ارائه‌دهنده‌ها</b>", keyboard, message_id)
 
     def show_provider(self, chat_id, provider_id, message_id=None):
-        p = self.db.one("SELECT * FROM chat_providers WHERE id=?",
-                        [int(provider_id)])
+        p = self.db.one(
+            "SELECT p.*, (SELECT COUNT(*) FROM chat_models m"
+            " WHERE m.provider_id=p.id) AS _count FROM chat_providers p"
+            " WHERE p.id=?", [int(provider_id)])
         if not p:
             self.show_providers(chat_id, 0, message_id)
             return
-        count = int((self.db.one(
-            "SELECT COUNT(*) AS c FROM chat_models WHERE provider_id=?",
-            [int(provider_id)]) or {}).get("c") or 0)
+        count = int(p.get("_count") or 0)
         text = ("🏢 <b>%s</b>\nآدرس: <code>%s</code>\nمدل‌ها: %s\nوضعیت: %s"
                 % (esc(p.get("name") or ""), esc(p.get("base_url") or ""),
                    fa_digits(count),
@@ -1565,12 +1838,13 @@ class Bot:
     # ----- chat engine -----
     def save_request(self, user, conversation_id, payload, status="pending"):
         now = int(time.time())
-        self.db.query(
+        row = self.db.one(
             "INSERT INTO chat_requests (user_id, conversation_id, payload,"
-            " status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            " status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+            " RETURNING id",
             [int(user["telegram_id"]), int(conversation_id or 0),
              json.dumps(payload), status, now, now])
-        return self.db.last_id("chat_requests")
+        return int(row["id"])
 
     def update_request(self, request_id, payload=None, status=None):
         if payload is not None:
@@ -1809,14 +2083,13 @@ class Bot:
         saved_id = payload.get("saved_user_msg_id")
         if not saved_id:
             now = int(time.time())
-            self.db.query(
+            saved_id = int(self.db.one(
                 "INSERT INTO chat_messages (conversation_id, user_id, role,"
                 " content, media_kind, media_file_id, media_name, created_at)"
-                " VALUES (?, ?, 'user', ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, 'user', ?, ?, ?, ?, ?) RETURNING id",
                 [int(conv["id"]), int(user["telegram_id"]), text_prompt,
                  media_kind, payload.get("file_id") or "",
-                 payload.get("file_name") or "", now])
-            saved_id = self.db.last_id("chat_messages")
+                 payload.get("file_name") or "", now])["id"])
             payload["saved_user_msg_id"] = saved_id
             count = int((self.db.one(
                 "SELECT COUNT(*) AS c FROM chat_messages"
@@ -2177,15 +2450,15 @@ class Bot:
                            "base_url": base})
             return True
         if kind == "add_provider_key":
-            self.tg.delete(chat_id, msg.get("message_id"))
+            self._bg_pool.submit(self.tg.delete, chat_id,
+                                 msg.get("message_id"))
             self.clear_pending(uid)
-            self.db.query(
+            provider_id = int(self.db.one(
                 "INSERT INTO chat_providers (name, base_url, api_key_enc,"
-                " created_at) VALUES (?, ?, ?, ?)",
+                " created_at) VALUES (?, ?, ?, ?) RETURNING id",
                 [data.get("name") or "ارائه‌دهنده", data.get("base_url") or "",
                  encrypt_secret(self.cfg.key_material, text.strip()),
-                 int(time.time())])
-            provider_id = self.db.last_id("chat_providers")
+                 int(time.time())])["id"])
             self.tg.send(chat_id, "✅ ارائه‌دهنده «%s» اضافه شد. در حال گرفتن "
                                   "فهرست مدل‌ها…" % esc(data.get("name") or ""))
             self.start_provider_models(chat_id, user, provider_id)
@@ -2213,6 +2486,7 @@ class Bot:
                 " VALUES (?, 0, 1, 'auto', 1, ?, ?)"
                 " ON CONFLICT(telegram_id) DO UPDATE SET enabled=1",
                 [int(text), now, now])
+            self.invalidate_user(int(text))
             self.tg.send(chat_id, "✅ کاربر %s اضافه شد." % fa_digits(text))
             self.show_user(chat_id, int(text))
             return True
@@ -2229,7 +2503,8 @@ class Bot:
             return True
         if kind.startswith("edit_provider_key:"):
             provider_id = int(kind.split(":", 1)[1])
-            self.tg.delete(chat_id, msg.get("message_id"))
+            self._bg_pool.submit(self.tg.delete, chat_id,
+                                 msg.get("message_id"))
             self.clear_pending(uid)
             self.db.query("UPDATE chat_providers SET api_key_enc=? WHERE id=?",
                           [encrypt_secret(self.cfg.key_material, text.strip()),
@@ -2262,15 +2537,16 @@ class Bot:
         message_id = (cb.get("message") or {}).get("message_id")
         sender = cb.get("from") or {}
         data = cb.get("data") or ""
-        try:
-            if not chat_id or not sender.get("id"):
-                return
-            user = self.authorized_user(sender["id"], chat_id)
-            if not user:
-                return
-            self.dispatch_callback(user, chat_id, message_id, data)
-        finally:
+        if not chat_id or not sender.get("id"):
             self.tg.answer(cb.get("id"))
+            return
+        # Answer immediately in parallel so the button spinner stops while
+        # the screen is being built, instead of after it.
+        self._bg_pool.submit(self.tg.answer, cb.get("id"))
+        user = self.authorized_user(sender["id"], chat_id)
+        if not user:
+            return
+        self.dispatch_callback(user, chat_id, message_id, data)
 
     def dispatch_callback(self, user, chat_id, message_id, data):
         uid = int(user["telegram_id"])
@@ -2310,8 +2586,7 @@ class Bot:
             self.db.query("DELETE FROM chat_conversations WHERE id=?"
                           " AND user_id=?", [num(2), uid])
             if int(user.get("active_conversation_id") or 0) == num(2):
-                self.db.query("UPDATE chat_users SET active_conversation_id=0"
-                              " WHERE telegram_id=?", [uid])
+                self._set_active_conversation(user, 0)
             self.show_conversations(chat_id, user, 0, message_id)
         elif data == cb_stats():
             self.show_phase3(chat_id, "آمار", message_id)
@@ -2445,10 +2720,12 @@ class Bot:
         elif parts[:2] == ["user", "t"]:
             self.db.query("UPDATE chat_users SET enabled=1-enabled"
                           " WHERE telegram_id=? AND is_owner=0", [num(2)])
+            self.invalidate_user(num(2))
             self.show_user(chat_id, num(2), message_id)
         elif parts[:2] == ["user", "am"]:
             self.db.query("UPDATE chat_users SET allow_manual=1-allow_manual"
                           " WHERE telegram_id=?", [num(2)])
+            self.invalidate_user(num(2))
             self.show_user(chat_id, num(2), message_id)
         elif parts[:2] == ["user", "d"]:
             self.confirm_screen(chat_id, "🗑️ این کاربر حذف شود؟",
@@ -2457,6 +2734,7 @@ class Bot:
         elif parts[:2] == ["user", "dy"]:
             self.db.query("DELETE FROM chat_users WHERE telegram_id=?"
                           " AND is_owner=0", [num(2)])
+            self.invalidate_user(num(2))
             self.show_users(chat_id, 0, message_id)
         else:
             self.show_home(chat_id, user, message_id)
@@ -2529,6 +2807,7 @@ class Bot:
             self.ensure_schema()
             state = self.get_state()
             last = int(state.get("last_update_id") or 0)
+            self._last_update_id = last
             self.offset = last + 1 if last else 0
             self.reclaim_primary("startup")
         except Exception as e:
@@ -2546,20 +2825,16 @@ class Bot:
                 for update in updates:
                     update_id = int(update.get("update_id", 0))
                     self.offset = max(self.offset, update_id + 1)
-                    try:
-                        last = int(self.get_state().get("last_update_id") or 0)
-                    except Exception:
-                        last = 0
-                    if update_id <= last:
+                    # In-memory dedupe (seeded from D1 at startup and on
+                    # reclaim); persistence is coalesced in the background
+                    # writer, after any pending-state writes from handling.
+                    if update_id <= self._last_update_id:
                         continue
                     try:
                         self.handle_update(update)
                     except Exception as e:
                         print("chatbot update error: %s" % short_error(str(e)))
-                    try:
-                        self.set_state("last_update_id", update_id)
-                    except Exception:
-                        pass
+                    self._persist_last_update(update_id)
             except KeyboardInterrupt:
                 print("chatbot stopped")
                 return
