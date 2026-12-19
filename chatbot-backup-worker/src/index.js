@@ -1,0 +1,2410 @@
+// crystalsa-chatbot-backup — Cloudflare Worker backup for the AI chatbot.
+//
+// Primary: chatbot/main.py on Wispbyte (long polling), beside the email bot.
+// This backup stays idle while the primary heartbeat (chat_state in the
+// shared D1 database) is fresh. If it goes stale, the cron trigger takes
+// over via Telegram webhook; updates are queued (CHAT_QUEUE) and processed
+// by the queue consumer so long model fallback chains do not block the
+// webhook. When the primary returns it deletes the webhook itself.
+//
+// No dependencies. Secrets (CHATBOT_BOT_TOKEN, CHATBOT_ENCRYPTION_KEY,
+// CHATBOT_WEBHOOK_SECRET) are Worker secrets — never put them in code or
+// wrangler.toml. Provider API keys are stored encrypted in D1 and are
+// never displayed or logged.
+
+const TELEGRAM_API = "https://api.telegram.org/bot";
+const MAX_TG_LEN = 3900;
+export const RICH_MAX_LEN = 28000;
+const PENDING_TTL = 900; // 15 minutes
+const PROGRESS_DEADLINE_MS = 20000;
+const OVERALL_CAP_MS = 300000;
+const NONSTREAM_CAP_MS = 120000;
+const MAX_ATTEMPTS = 10; // bound subrequests per job on the free plan
+const MAX_STATUS_EDITS = 30;
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const SYSTEM_PROMPT =
+  "تو یک دستیار هوش مصنوعی فارسی‌زبان هستی. پاسخ‌ها را روشن، دقیق و " +
+  "به‌اندازه لازم مفصل بده. اگر کاربر به زبان دیگری نوشت، به همان زبان پاسخ بده.";
+
+// ------------------------------------------------------------ pure helpers
+
+export function htmlEscape(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export function truncateText(text, max) {
+  let s = String(text ?? "");
+  if (s.length <= max) return s;
+  s = s.slice(0, max);
+  const last = s.charCodeAt(s.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) s = s.slice(0, -1);
+  return s + "…";
+}
+
+function safeCut(text, cut) {
+  if (cut > 0) {
+    const last = text.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  }
+  const amp = text.lastIndexOf("&", cut - 1);
+  const semi = text.lastIndexOf(";", cut - 1);
+  if (amp > semi && cut - amp <= 12 && amp > 0) cut = amp;
+  return Math.max(1, cut);
+}
+
+export function chunkText(text, limit = MAX_TG_LEN) {
+  text = String(text ?? "");
+  if (text.length <= limit) return [text];
+  const chunks = [];
+  let rest = text;
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < limit / 3) cut = limit;
+    cut = safeCut(rest, cut);
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n+/, "");
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+export function faNum(n) {
+  return String(n).replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+}
+
+export function progressBar(pct) {
+  const filled = Math.max(0, Math.min(10, Math.round(pct / 10)));
+  return "█".repeat(filled) + "░".repeat(10 - filled);
+}
+
+/** Estimated completion percent from the model's average latency. */
+export function estimatePct(elapsedMs, avgLatencyMs) {
+  const avg = Number(avgLatencyMs) > 0 ? Number(avgLatencyMs) : 15000;
+  return Math.max(1, Math.min(95, Math.round((elapsedMs / avg) * 100)));
+}
+
+export function pendingExpired(expiresAt, nowSec) {
+  return !expiresAt || Number(expiresAt) <= nowSec;
+}
+
+export function needsSummary(messageCount, totalChars) {
+  return messageCount > 40 || totalChars > 30000;
+}
+
+/**
+ * Classify a provider failure and its cooldown.
+ * kind: quota | auth | notfound | server | network | timeout | empty
+ */
+export function classifyError(status, message = "", retryAfterSec = 0) {
+  const msg = String(message || "").toLowerCase();
+  if (status === 429 || msg.includes("rate limit") || msg.includes("quota")) {
+    return { kind: "quota", cooldownSec: retryAfterSec > 0 ? retryAfterSec : 1800 };
+  }
+  if (status === 401 || status === 403) return { kind: "auth", cooldownSec: 86400 };
+  if (status === 404) return { kind: "notfound", cooldownSec: 86400 };
+  if (msg.includes("timeout") || msg.includes("deadline")) {
+    return { kind: "timeout", cooldownSec: 300 };
+  }
+  if (msg.includes("empty")) return { kind: "empty", cooldownSec: 300 };
+  return { kind: "server", cooldownSec: 300 };
+}
+
+export function errorReasonFa(kind) {
+  return {
+    quota: "سهمیه تمام شده",
+    auth: "کلید API پذیرفته نشد",
+    notfound: "مدل پیدا نشد",
+    timeout: "پاسخ نداد یا گیر کرد",
+    empty: "پاسخ خالی برگرداند",
+    server: "خطای سرور یا شبکه",
+  }[kind] || "خطا";
+}
+
+const CAP_COLUMN = {
+  text: "cap_text", image: "cap_image", file: "cap_file",
+  voice: "cap_voice", search: "cap_search", image_gen: "cap_image_gen",
+};
+
+/**
+ * Order fallback candidates.
+ * models: rows with priority, enabled, provider_enabled, cooldown_until, caps.
+ * Returns { ordered, ready, earliestCooldown } where ordered is the full
+ * candidate order (manual: selected first, then priority) and ready is the
+ * subset not in cooldown. Media capability filtering happens via `cap`.
+ */
+export function orderCandidates(models, user, { cap = null, nowSec = 0 } = {}) {
+  let list = (models || []).filter(
+    (m) => Number(m.enabled) === 1 && Number(m.provider_enabled ?? 1) === 1);
+  if (cap && CAP_COLUMN[cap]) {
+    list = list.filter((m) => Number(m[CAP_COLUMN[cap]]) === 1);
+  }
+  list = [...list].sort((a, b) =>
+    (Number(a.priority) - Number(b.priority)) || (Number(a.id) - Number(b.id)));
+  if (user && user.mode === "manual" && user.selected_model_id) {
+    const idx = list.findIndex((m) => Number(m.id) === Number(user.selected_model_id));
+    if (idx > 0) {
+      const [sel] = list.splice(idx, 1);
+      list.unshift(sel);
+    }
+  }
+  const ready = list.filter((m) => Number(m.cooldown_until || 0) <= nowSec);
+  const cooled = list.filter((m) => Number(m.cooldown_until || 0) > nowSec);
+  const earliestCooldown = cooled.length
+    ? Math.min(...cooled.map((m) => Number(m.cooldown_until))) : 0;
+  return { ordered: list, ready, earliestCooldown };
+}
+
+/** First candidate a message would hit (before cooldown skipping). */
+export function firstCandidate(models, user) {
+  const { ordered } = orderCandidates(models, user, { nowSec: 0 });
+  return ordered[0] || null;
+}
+
+export function failoverDecision({ now, heartbeatAt, mode, threshold }) {
+  const hb = Number(heartbeatAt) || 0;
+  const stale = !hb || now - hb > threshold;
+  if (stale && mode !== "backup") return "takeover";
+  if (!stale && mode === "backup") return "handback_wait";
+  return "idle";
+}
+
+// Callback data: short prefixes, numeric ids only, <= 64 bytes. Identical
+// contract with the Python primary; buttons sent by either side work.
+export const CB = {
+  home: "home", newConv: "newconv", cancel: "cancel", noop: "noop",
+  stats: "stats", profile: "profile", settings: "settings",
+  imageGen: "imggen", models: "models:0", addProvider: "prov:add",
+  addUser: "user:add", selectAuto: "sel:auto",
+  convList: (p) => `convs:${p}`, convOpen: (id) => `conv:o:${id}`,
+  convRename: (id) => `conv:r:${id}`, convDel: (id) => `conv:d:${id}`,
+  convDelYes: (id) => `conv:dy:${id}`,
+  providers: (p) => `providers:${p}`, provider: (id) => `prov:${id}`,
+  providerToggle: (id) => `prov:t:${id}`, providerKey: (id) => `prov:key:${id}`,
+  providerBase: (id) => `prov:base:${id}`,
+  providerModels: (id) => `prov:models:${id}`,
+  providerDel: (id) => `prov:d:${id}`, providerDelYes: (id) => `prov:dy:${id}`,
+  provModelsPage: (pid, p) => `pm:p:${pid}:${p}`,
+  provModelToggle: (pid, idx) => `pm:t:${pid}:${idx}`,
+  provModelsDone: (pid) => `pm:ok:${pid}`,
+  provManual: (pid) => `prov:manual:${pid}`,
+  modelsList: (p) => `models:${p}`, model: (id) => `model:${id}`,
+  modelToggle: (id) => `model:t:${id}`, modelUp: (id) => `model:up:${id}`,
+  modelDown: (id) => `model:dn:${id}`,
+  modelCap: (id, cap) => `model:cap:${id}:${cap}`,
+  modelTest: (id) => `model:test:${id}`,
+  modelTestGen: (id) => `model:igt:${id}`,
+  modelTestGenYes: (id) => `model:igty:${id}`,
+  modelRename: (id) => `model:ren:${id}`,
+  modelDel: (id) => `model:d:${id}`, modelDelYes: (id) => `model:dy:${id}`,
+  users: (p) => `users:${p}`, user: (id) => `user:${id}`,
+  userToggle: (id) => `user:t:${id}`, userManual: (id) => `user:am:${id}`,
+  userDel: (id) => `user:d:${id}`, userDelYes: (id) => `user:dy:${id}`,
+  selectList: (p) => `selmodel:${p}`, selectModel: (id) => `sel:${id}`,
+  retry: (id) => `retry:${id}`, mediaSwitch: (id) => `media:go:${id}`,
+  mediaCancel: (id) => `media:cancel:${id}`,
+};
+
+export function callbackBytes(data) {
+  return new TextEncoder().encode(String(data)).length;
+}
+
+// ------------------------------------------------------- markdown -> rich
+
+function inlineRich(escaped) {
+  const stash = [];
+  const keep = (html) => `\u0001${stash.push(html) - 1}\u0002`;
+  let s = escaped.replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${c}</code>`));
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, t, u) => keep(`<a href="${u.replace(/"/g, "&quot;")}">${t}</a>`));
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  s = s.replace(/__([^_\n]+)__/g, "<b>$1</b>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>");
+  s = s.replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
+  return s.replace(/\u0001(\d+)\u0002/g, (_, i) => stash[Number(i)]);
+}
+
+/** Markdown-lite -> Telegram Rich HTML. Everything else is escaped. */
+export function markdownToRich(md) {
+  const lines = String(md ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let para = [];
+  let list = null; // {tag, items}
+  const flushPara = () => {
+    if (para.length) {
+      out.push(`<p>${para.map((l) => inlineRich(htmlEscape(l))).join("<br>")}</p>`);
+      para = [];
+    }
+  };
+  const flushList = () => {
+    if (list) {
+      out.push(`<${list.tag}>${list.items
+        .map((i) => `<li>${inlineRich(htmlEscape(i))}</li>`).join("")}</${list.tag}>`);
+      list = null;
+    }
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = line.match(/^```/);
+    if (fence) {
+      flushPara(); flushList();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      out.push(`<pre><code>${htmlEscape(buf.join("\n"))}</code></pre>`);
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      flushPara(); flushList();
+      const lvl = Math.min(6, heading[1].length);
+      out.push(`<h${lvl}>${inlineRich(htmlEscape(heading[2].trim()))}</h${lvl}>`);
+      continue;
+    }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushPara(); flushList(); out.push("<hr/>"); continue;
+    }
+    const ul = line.match(/^\s*[-*•]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      flushPara();
+      const tag = ul ? "ul" : "ol";
+      if (!list || list.tag !== tag) { flushList(); list = { tag, items: [] }; }
+      list.items.push((ul || ol)[1]);
+      continue;
+    }
+    const quote = line.match(/^>\s?(.*)$/);
+    if (quote) {
+      flushPara(); flushList();
+      out.push(`<blockquote>${inlineRich(htmlEscape(quote[1]))}</blockquote>`);
+      continue;
+    }
+    if (!line.trim()) { flushPara(); flushList(); continue; }
+    flushList();
+    para.push(line);
+  }
+  flushPara(); flushList();
+  return out.join("");
+}
+
+/** Markdown-lite -> classic Telegram HTML (fallback). */
+export function markdownToClassic(md) {
+  const lines = String(md ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^```/.test(line)) { out.push(inFence ? "</pre>" : "<pre>"); inFence = !inFence; continue; }
+    if (inFence) { out.push(htmlEscape(line)); continue; }
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    const ul = line.match(/^\s*[-*•]\s+(.*)$/);
+    const text = heading ? heading[1] : ul ? `• ${ul[1]}` : line;
+    let s = inlineRich(htmlEscape(text));
+    if (heading) s = `<b>${s}</b>`;
+    out.push(s);
+  }
+  if (inFence) out.push("</pre>");
+  return out.join("\n");
+}
+
+export function plainToRich(text) {
+  return String(text || "").trim().split(/\n\s*\n/)
+    .map((p) => p.trim()).filter(Boolean)
+    .map((p) => `<p>${htmlEscape(p).replace(/\n/g, "<br>")}</p>`).join("");
+}
+
+// ------------------------------------------------------------------- crypto
+// ChaCha20 (IETF, 12-byte nonce, counter 0) + HMAC-SHA256, identical to the
+// Python primary. Stored: v1.<nonce_b64>.<ct_b64>.<tag_b64>
+
+export function bytesToB64(bytes) {
+  let bin = "";
+  const CH = 0x8000;
+  for (let i = 0; i < bytes.length; i += CH) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CH));
+  }
+  return btoa(bin);
+}
+
+export function b64ToBytes(b64) {
+  const bin = atob(String(b64));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function rotl(v, c) { return ((v << c) | (v >>> (32 - c))) >>> 0; }
+
+function quarterRound(x, a, b, c, d) {
+  x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 16);
+  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 12);
+  x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 8);
+  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 7);
+}
+
+export function chacha20(key, nonce, data, counter = 0) {
+  const consts = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+  const words = (bytes) => {
+    const out = [];
+    for (let i = 0; i < bytes.length; i += 4) {
+      out.push((bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) |
+        (bytes[i + 3] << 24)) >>> 0);
+    }
+    return out;
+  };
+  const keyWords = words(key);
+  const nonceWords = words(nonce);
+  const out = new Uint8Array(data.length);
+  let ctr = counter >>> 0;
+  for (let offset = 0; offset < data.length; offset += 64) {
+    const state = [...consts, ...keyWords, ctr, ...nonceWords];
+    const work = [...state];
+    for (let round = 0; round < 10; round++) {
+      quarterRound(work, 0, 4, 8, 12);
+      quarterRound(work, 1, 5, 9, 13);
+      quarterRound(work, 2, 6, 10, 14);
+      quarterRound(work, 3, 7, 11, 15);
+      quarterRound(work, 0, 5, 10, 15);
+      quarterRound(work, 1, 6, 11, 12);
+      quarterRound(work, 2, 7, 8, 13);
+      quarterRound(work, 3, 4, 9, 14);
+    }
+    const block = new Uint8Array(64);
+    for (let i = 0; i < 16; i++) {
+      const v = (work[i] + state[i]) >>> 0;
+      block[i * 4] = v & 0xff;
+      block[i * 4 + 1] = (v >>> 8) & 0xff;
+      block[i * 4 + 2] = (v >>> 16) & 0xff;
+      block[i * 4 + 3] = (v >>> 24) & 0xff;
+    }
+    const n = Math.min(64, data.length - offset);
+    for (let i = 0; i < n; i++) out[offset + i] = data[offset + i] ^ block[i];
+    ctr = (ctr + 1) >>> 0;
+  }
+  return out;
+}
+
+async function deriveKeys(material) {
+  const enc = new TextEncoder();
+  const [encKey, macKey] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(`chatbot-enc-v1:${material}`)),
+    crypto.subtle.digest("SHA-256", enc.encode(`chatbot-mac-v1:${material}`)),
+  ]);
+  return { encKey: new Uint8Array(encKey), macKey: new Uint8Array(macKey) };
+}
+
+async function hmac(macKey, data) {
+  const key = await crypto.subtle.importKey(
+    "raw", macKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, data));
+}
+
+export async function encryptSecret(material, plaintext, nonce = null) {
+  const { encKey, macKey } = await deriveKeys(material);
+  const iv = nonce ? new Uint8Array(nonce) : crypto.getRandomValues(new Uint8Array(12));
+  const ct = chacha20(encKey, iv, new TextEncoder().encode(String(plaintext)), 0);
+  const macData = new Uint8Array(iv.length + ct.length);
+  macData.set(iv); macData.set(ct, iv.length);
+  const tag = await hmac(macKey, macData);
+  return `v1.${bytesToB64(iv)}.${bytesToB64(ct)}.${bytesToB64(tag)}`;
+}
+
+export async function decryptSecret(material, stored) {
+  const parts = String(stored || "").split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") throw new Error("bad ciphertext format");
+  const { encKey, macKey } = await deriveKeys(material);
+  const iv = b64ToBytes(parts[1]);
+  const ct = b64ToBytes(parts[2]);
+  const tag = b64ToBytes(parts[3]);
+  const macData = new Uint8Array(iv.length + ct.length);
+  macData.set(iv); macData.set(ct, iv.length);
+  const expected = await hmac(macKey, macData);
+  let diff = expected.length ^ tag.length;
+  for (let i = 0; i < Math.min(expected.length, tag.length); i++) {
+    diff |= expected[i] ^ tag[i];
+  }
+  if (diff !== 0) throw new Error("ciphertext tag mismatch");
+  return new TextDecoder().decode(chacha20(encKey, iv, ct, 0));
+}
+
+// -------------------------------------------------------------- SSE parsing
+
+/** Incremental SSE parser: feed text chunks, get parsed JSON events. */
+export function createSseParser() {
+  let buffer = "";
+  return {
+    push(chunk) {
+      buffer += chunk;
+      const events = [];
+      let idx;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        buffer = buffer.slice(idx + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try { events.push(JSON.parse(data)); } catch { /* partial line */ }
+      }
+      return events;
+    },
+  };
+}
+
+export function streamDeltaText(event) {
+  const choice = event?.choices?.[0];
+  const content = choice?.delta?.content ?? choice?.message?.content ?? "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("");
+  }
+  return "";
+}
+
+export function usageTokens(usage) {
+  if (!usage) return 0;
+  return Number(usage.total_tokens) ||
+    (Number(usage.prompt_tokens) || 0) + (Number(usage.completion_tokens) || 0);
+}
+
+// ------------------------------------------------------------- media helpers
+
+const TEXT_EXTS = new Set(["txt", "md", "markdown", "json", "csv", "tsv", "log",
+  "py", "js", "ts", "html", "htm", "css", "xml", "yaml", "yml", "toml", "ini",
+  "sh", "c", "h", "cpp", "java", "go", "rs", "php", "sql", "srt", "vtt"]);
+
+export function isTextLike(name = "", mime = "") {
+  const ext = String(name).split(".").pop().toLowerCase();
+  return TEXT_EXTS.has(ext) || String(mime).startsWith("text/") ||
+    mime === "application/json";
+}
+
+export function voiceFormat(mime = "", name = "") {
+  const m = String(mime).toLowerCase();
+  if (m.includes("wav")) return "wav";
+  if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
+  if (String(name).toLowerCase().endsWith(".wav")) return "wav";
+  if (String(name).toLowerCase().endsWith(".mp3")) return "mp3";
+  return "ogg";
+}
+
+/** Best-effort PDF text extraction (FlateDecode streams, Tj/TJ operators). */
+export async function extractPdfText(bytes) {
+  const latin = new TextDecoder("latin1").decode(bytes);
+  const texts = [];
+  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let m;
+  while ((m = streamRe.exec(latin)) !== null) {
+    let content = m[1];
+    const raw = new Uint8Array([...content].map((c) => c.charCodeAt(0) & 0xff));
+    try {
+      const ds = new DecompressionStream("deflate");
+      const decompressed = await new Response(
+        new Blob([raw]).stream().pipeThrough(ds)).arrayBuffer();
+      content = new TextDecoder("latin1").decode(decompressed);
+    } catch { /* uncompressed stream: use as-is */ }
+    for (const tm of content.matchAll(/\((?:\\.|[^()\\])*\)\s*Tj/g)) {
+      texts.push(unescapePdfString(tm[0].slice(1, tm[0].lastIndexOf(")"))));
+    }
+    for (const tm of content.matchAll(/\[((?:\\.|[^\]\\])*)\]\s*TJ/g)) {
+      for (const sm of tm[1].matchAll(/\((?:\\.|[^()\\])*\)/g)) {
+        texts.push(unescapePdfString(sm[0].slice(1, -1)));
+      }
+    }
+    if (texts.join("").length > 60000) break;
+  }
+  return texts.join(" ").replace(/\s+/g, " ").trim().slice(0, 60000);
+}
+
+function unescapePdfString(s) {
+  return s.replace(/\\([nrtbf()\\])/g, (_, c) =>
+    ({ n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" }[c] || c))
+    .replace(/\\([0-7]{1,3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+}
+
+// ------------------------------------------------------------------- config
+
+function getConfig(env) {
+  return {
+    token: env.CHATBOT_BOT_TOKEN || "",
+    ownerId: Number(env.OWNER_ID) || 0,
+    encMaterial: env.CHATBOT_ENCRYPTION_KEY || env.CHATBOT_BOT_TOKEN || "",
+    webhookSecret: env.CHATBOT_WEBHOOK_SECRET || "",
+    backupUrl: String(env.BACKUP_WORKER_URL || "").replace(/\/+$/, ""),
+    failoverAfter: Number(env.FAILOVER_AFTER_SECONDS) || 90,
+    db: env.DB,
+    queue: env.CHAT_QUEUE || null,
+  };
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+// ----------------------------------------------------------------------- DB
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS chat_state (key TEXT PRIMARY KEY, value TEXT)`,
+  `CREATE TABLE IF NOT EXISTS chat_users (
+     telegram_id INTEGER PRIMARY KEY, is_owner INTEGER DEFAULT 0,
+     enabled INTEGER DEFAULT 1, mode TEXT DEFAULT 'auto',
+     selected_model_id INTEGER, allow_manual INTEGER DEFAULT 1,
+     active_conversation_id INTEGER,
+     created_at INTEGER, last_seen_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_providers (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, base_url TEXT,
+     api_key_enc TEXT, enabled INTEGER DEFAULT 1, created_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_models (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER,
+     model_id TEXT, display_name TEXT, priority INTEGER,
+     enabled INTEGER DEFAULT 1, cap_text INTEGER DEFAULT 1,
+     cap_image INTEGER DEFAULT 0, cap_file INTEGER DEFAULT 0,
+     cap_voice INTEGER DEFAULT 0, cap_search INTEGER DEFAULT 0,
+     cap_image_gen INTEGER DEFAULT 0, cooldown_until INTEGER DEFAULT 0,
+     last_error TEXT, avg_latency_ms INTEGER DEFAULT 0, created_at INTEGER,
+     UNIQUE(provider_id, model_id))`,
+  `CREATE TABLE IF NOT EXISTS chat_conversations (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, title TEXT,
+     summary TEXT DEFAULT '', summary_upto_id INTEGER DEFAULT 0,
+     created_at INTEGER, updated_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER,
+     user_id INTEGER, role TEXT, content TEXT, media_kind TEXT DEFAULT '',
+     media_file_id TEXT DEFAULT '', media_name TEXT DEFAULT '',
+     model_name TEXT DEFAULT '', tokens INTEGER DEFAULT 0,
+     created_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_pending (
+     user_id INTEGER PRIMARY KEY, kind TEXT, data TEXT, expires_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS chat_requests (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+     conversation_id INTEGER, payload TEXT, status TEXT,
+     created_at INTEGER, updated_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS chat_messages_conv ON chat_messages(conversation_id, id)`,
+  `CREATE INDEX IF NOT EXISTS chat_conversations_user ON chat_conversations(user_id, updated_at)`,
+];
+
+let schemaReady = false;
+async function ensureSchema(db) {
+  if (schemaReady || !db) return;
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  try {
+    await db.prepare(
+      "ALTER TABLE chat_users ADD COLUMN active_conversation_id INTEGER").run();
+  } catch { /* column already exists */ }
+  schemaReady = true;
+}
+
+async function dbAll(db, sql, ...params) {
+  const { results } = await db.prepare(sql).bind(...params).all();
+  return results || [];
+}
+async function dbFirst(db, sql, ...params) {
+  return db.prepare(sql).bind(...params).first();
+}
+async function dbRun(db, sql, ...params) {
+  return db.prepare(sql).bind(...params).run();
+}
+
+async function getState(db, key) {
+  const row = await dbFirst(db, "SELECT value FROM chat_state WHERE key=?", key);
+  return row ? row.value : null;
+}
+async function setState(db, key, value) {
+  await dbRun(db,
+    "INSERT INTO chat_state(key,value) VALUES(?,?) " +
+    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, String(value));
+}
+
+async function ensureOwner(cfg) {
+  if (!cfg.ownerId) return;
+  await dbRun(cfg.db,
+    `INSERT INTO chat_users(telegram_id,is_owner,enabled,mode,created_at,last_seen_at)
+     VALUES(?,1,1,'auto',?,?)
+     ON CONFLICT(telegram_id) DO UPDATE SET is_owner=1, enabled=1`,
+    cfg.ownerId, nowSec(), nowSec());
+}
+
+async function getUser(cfg, telegramId) {
+  if (telegramId === cfg.ownerId) await ensureOwner(cfg);
+  return dbFirst(cfg.db, "SELECT * FROM chat_users WHERE telegram_id=?", telegramId);
+}
+
+async function setPending(cfg, userId, kind, data = {}) {
+  await dbRun(cfg.db,
+    `INSERT INTO chat_pending(user_id,kind,data,expires_at) VALUES(?,?,?,?)
+     ON CONFLICT(user_id) DO UPDATE SET kind=excluded.kind,
+       data=excluded.data, expires_at=excluded.expires_at`,
+    userId, kind, JSON.stringify(data), nowSec() + PENDING_TTL);
+}
+async function getPending(cfg, userId) {
+  const row = await dbFirst(cfg.db, "SELECT * FROM chat_pending WHERE user_id=?", userId);
+  if (!row) return null;
+  if (pendingExpired(row.expires_at, nowSec())) {
+    await clearPending(cfg, userId);
+    return null;
+  }
+  let data = {};
+  try { data = JSON.parse(row.data || "{}"); } catch { /* keep {} */ }
+  return { kind: row.kind, data };
+}
+async function clearPending(cfg, userId) {
+  await dbRun(cfg.db, "DELETE FROM chat_pending WHERE user_id=?", userId);
+}
+
+async function listModels(cfg) {
+  return dbAll(cfg.db,
+    `SELECT m.*, p.name AS provider_name, p.base_url, p.api_key_enc,
+            p.enabled AS provider_enabled
+     FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id
+     ORDER BY m.priority ASC, m.id ASC LIMIT 200`);
+}
+
+async function nextPriority(cfg) {
+  const row = await dbFirst(cfg.db,
+    "SELECT COALESCE(MAX(priority),0)+1 AS p FROM chat_models");
+  return Number(row?.p) || 1;
+}
+
+// ----------------------------------------------------------------- telegram
+
+async function tg(cfg, method, payload) {
+  const res = await fetch(`${TELEGRAM_API}${cfg.token}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!data.ok) {
+    throw new Error(`telegram ${method}: ${data.description || res.status}`);
+  }
+  return data.result;
+}
+
+const kb = (rows) => ({ inline_keyboard: rows });
+const btn = (text, data) => ({ text, callback_data: data });
+
+async function tgSend(cfg, chatId, markdown, keyboard = null) {
+  const payload = {
+    chat_id: chatId, text: markdownToClassic(markdown),
+    parse_mode: "HTML", disable_web_page_preview: true,
+  };
+  if (keyboard) payload.reply_markup = keyboard;
+  return tg(cfg, "sendMessage", payload);
+}
+
+async function tgSendRich(cfg, chatId, richHtml, keyboard = null) {
+  const payload = {
+    chat_id: chatId,
+    rich_message: { html: richHtml, is_rtl: true, skip_entity_detection: true },
+  };
+  if (keyboard) payload.reply_markup = keyboard;
+  return tg(cfg, "sendRichMessage", payload);
+}
+
+/** Rich-first display with classic fallback; edits in place when possible. */
+async function showScreen(cfg, chatId, markdown, keyboard, messageId = null) {
+  const rich = markdownToRich(markdown);
+  if (messageId) {
+    try {
+      return await tg(cfg, "editMessageText", {
+        chat_id: chatId, message_id: messageId,
+        rich_message: { html: rich, is_rtl: true, skip_entity_detection: true },
+        reply_markup: keyboard,
+      });
+    } catch { /* fall through to classic edit */ }
+    try {
+      return await tg(cfg, "editMessageText", {
+        chat_id: chatId, message_id: messageId,
+        text: markdownToClassic(markdown), parse_mode: "HTML",
+        disable_web_page_preview: true, reply_markup: keyboard,
+      });
+    } catch { /* fall through to a fresh message */ }
+  }
+  try {
+    return await tgSendRich(cfg, chatId, rich, keyboard);
+  } catch {
+    return tgSend(cfg, chatId, markdown, keyboard);
+  }
+}
+
+async function answerCallback(cfg, callbackId, text = "") {
+  try {
+    await tg(cfg, "answerCallbackQuery",
+      text ? { callback_query_id: callbackId, text } : { callback_query_id: callbackId });
+  } catch { /* expired callback: ignore */ }
+}
+
+function mainMenu(user) {
+  if (Number(user.is_owner) === 1) {
+    return kb([
+      [btn("🆕 گفت‌وگوی جدید", CB.newConv), btn("💬 گفت‌وگوهای من", CB.convList(0))],
+      [btn("🤖 مدل‌ها", CB.models), btn("👥 کاربرهای مجاز", CB.users(0))],
+      [btn("📊 آمار کلی", CB.stats), btn("⚙️ تنظیمات", CB.settings)],
+      [btn("🎨 ساخت عکس", CB.imageGen), btn("🤖 انتخاب مدل", CB.selectList(0))],
+      [btn("🧠 پروفایل من", CB.profile)],
+    ]);
+  }
+  const rows = [
+    [btn("🆕 گفت‌وگوی جدید", CB.newConv), btn("💬 گفت‌وگوهای من", CB.convList(0))],
+  ];
+  if (Number(user.allow_manual) === 1) {
+    rows.push([btn("🎨 ساخت عکس", CB.imageGen), btn("🤖 انتخاب مدل", CB.selectList(0))]);
+  } else {
+    rows.push([btn("🎨 ساخت عکس", CB.imageGen)]);
+  }
+  rows.push([btn("📊 آمار من", CB.stats), btn("🧠 پروفایل من", CB.profile)]);
+  return kb(rows);
+}
+
+const homeRow = () => [btn("🏠 منوی اصلی", CB.home)];
+const cancelRow = () => [btn("✖️ لغو", CB.cancel)];
+
+function pageRow(page, totalPages, makeCb) {
+  const row = [];
+  if (page > 0) row.push(btn("⬅️ قبلی", makeCb(page - 1)));
+  row.push(btn(`${faNum(page + 1)} از ${faNum(Math.max(1, totalPages))}`, CB.noop));
+  if (page < totalPages - 1) row.push(btn("بعدی ➡️", makeCb(page + 1)));
+  return row;
+}
+
+function jalaliDate(unixSec) {
+  try {
+    return new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
+      year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(new Date(unixSec * 1000));
+  } catch {
+    return new Date(unixSec * 1000).toISOString().slice(0, 10);
+  }
+}
+
+async function showHome(cfg, chatId, user, messageId = null) {
+  const modeText = user.mode === "manual" ? "دستی" : "اتوماتیک";
+  await showScreen(cfg, chatId,
+    `# 🤖 ربات چت‌بات\n\nسلام! پیامت را بفرست تا پاسخ بدهم.\n\nحالت انتخاب مدل: **${modeText}**`,
+    mainMenu(user), messageId);
+}
+
+async function showPhase3(cfg, chatId, user, messageId, what) {
+  await showScreen(cfg, chatId,
+    `# ${what}\n\nاین بخش در مرحله ۳ اضافه می‌شود.`,
+    kb([homeRow()]), messageId);
+}
+
+// ------------------------------------------------- provider/model management
+
+const CAP_LABELS = [
+  ["tx", "text", "متن"], ["im", "image", "عکس"], ["fi", "file", "فایل"],
+  ["vo", "voice", "صوت"], ["se", "search", "جست‌وجو"], ["ig", "image_gen", "ساخت عکس"],
+];
+const capByCode = (code) => CAP_LABELS.find(([c]) => c === code);
+
+async function showModelsHome(cfg, chatId, messageId) {
+  const counts = await dbFirst(cfg.db,
+    `SELECT (SELECT COUNT(*) FROM chat_providers) AS providers,
+            (SELECT COUNT(*) FROM chat_models) AS models`);
+  await showScreen(cfg, chatId,
+    `# 🤖 مدل‌ها\n\nارائه‌دهنده‌ها: **${faNum(counts.providers)}**\nمدل‌ها: **${faNum(counts.models)}**\n\nشماره ۱ قوی‌ترین مدل است و جایگزینی به همین ترتیب انجام می‌شود.`,
+    kb([
+      [btn("📋 فهرست مدل‌ها", CB.modelsList(0)), btn("🏢 ارائه‌دهنده‌ها", CB.providers(0))],
+      [btn("➕ افزودن ارائه‌دهنده", CB.addProvider)],
+      homeRow(),
+    ]), messageId);
+}
+
+async function showProviders(cfg, chatId, page, messageId) {
+  const per = 10;
+  const total = Number((await dbFirst(cfg.db,
+    "SELECT COUNT(*) AS c FROM chat_providers"))?.c) || 0;
+  const rows = await dbAll(cfg.db,
+    `SELECT p.*, (SELECT COUNT(*) FROM chat_models m WHERE m.provider_id=p.id) AS model_count
+     FROM chat_providers p ORDER BY p.id ASC LIMIT ? OFFSET ?`,
+    per, page * per);
+  const buttons = rows.map((p) => [btn(
+    `${Number(p.enabled) ? "🟢" : "🔴"} ${truncateText(p.name, 30)} (${faNum(p.model_count)} مدل)`,
+    CB.provider(p.id))]);
+  buttons.push([btn("➕ افزودن ارائه‌دهنده", CB.addProvider)]);
+  if (total > per) buttons.push(pageRow(page, Math.ceil(total / per), CB.providers));
+  buttons.push([btn("🔙 مدل‌ها", CB.models), ...homeRow()]);
+  await showScreen(cfg, chatId,
+    total ? "# 🏢 ارائه‌دهنده‌ها" : "# 🏢 ارائه‌دهنده‌ها\n\nهنوز ارائه‌دهنده‌ای اضافه نشده است.",
+    kb(buttons), messageId);
+}
+
+async function showProvider(cfg, chatId, providerId, messageId) {
+  const p = await dbFirst(cfg.db, "SELECT * FROM chat_providers WHERE id=?", providerId);
+  if (!p) return showProviders(cfg, chatId, 0, messageId);
+  const models = await dbAll(cfg.db,
+    "SELECT display_name, priority FROM chat_models WHERE provider_id=? ORDER BY priority LIMIT 20",
+    providerId);
+  const modelLines = models.length
+    ? models.map((m) => `- ${faNum(m.priority)}. ${m.display_name}`).join("\n")
+    : "مدلی ندارد.";
+  await showScreen(cfg, chatId,
+    `# 🏢 ${p.name}\n\nآدرس: \`${p.base_url}\`\nوضعیت: **${Number(p.enabled) ? "فعال" : "غیرفعال"}**\nکلید API: 🔒 ذخیره‌شده (نمایش داده نمی‌شود)\n\n## مدل‌ها\n${modelLines}`,
+    kb([
+      [btn("➕ افزودن مدل", CB.providerModels(p.id)),
+       btn(Number(p.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن", CB.providerToggle(p.id))],
+      [btn("✏️ تغییر آدرس", CB.providerBase(p.id)), btn("🔑 تعویض کلید", CB.providerKey(p.id))],
+      [btn("🗑️ حذف ارائه‌دهنده", CB.providerDel(p.id))],
+      [btn("🔙 ارائه‌دهنده‌ها", CB.providers(0)), ...homeRow()],
+    ]), messageId);
+}
+
+async function showModelsList(cfg, chatId, page, messageId) {
+  const per = 10;
+  const total = Number((await dbFirst(cfg.db,
+    "SELECT COUNT(*) AS c FROM chat_models"))?.c) || 0;
+  const rows = await dbAll(cfg.db,
+    `SELECT m.*, p.name AS provider_name, p.enabled AS provider_enabled
+     FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id
+     ORDER BY m.priority ASC, m.id ASC LIMIT ? OFFSET ?`, per, page * per);
+  const now = nowSec();
+  const buttons = rows.map((m) => [btn(
+    `${faNum(m.priority)}. ${Number(m.enabled) && Number(m.provider_enabled) ? "🟢" : "🔴"} ` +
+    `${truncateText(m.display_name, 34)}${Number(m.cooldown_until) > now ? " ⏳" : ""}`,
+    CB.model(m.id))]);
+  buttons.push([btn("🏢 ارائه‌دهنده‌ها", CB.providers(0)),
+    btn("➕ افزودن ارائه‌دهنده", CB.addProvider)]);
+  if (total > per) buttons.push(pageRow(page, Math.ceil(total / per), CB.modelsList));
+  buttons.push([btn("🔙 مدل‌ها", CB.models), ...homeRow()]);
+  await showScreen(cfg, chatId,
+    total ? "# 📋 مدل‌ها\n\nبه ترتیب قدرت؛ شماره ۱ قوی‌ترین است."
+      : "# 📋 مدل‌ها\n\nهنوز مدلی اضافه نشده است. اول یک ارائه‌دهنده اضافه کن.",
+    kb(buttons), messageId);
+}
+
+async function showModel(cfg, chatId, modelId, messageId) {
+  const m = await dbFirst(cfg.db,
+    `SELECT m.*, p.name AS provider_name, p.enabled AS provider_enabled
+     FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id WHERE m.id=?`,
+    modelId);
+  if (!m) return showModelsList(cfg, chatId, 0, messageId);
+  const caps = CAP_LABELS.map(([code, key, label]) =>
+    `${Number(m[CAP_COLUMN[key]]) ? "✅" : "❌"} ${label}`).join("  ");
+  const cooldown = Number(m.cooldown_until) > nowSec()
+    ? `\n⏳ در استراحت تا ${jalaliDate(Number(m.cooldown_until))}` : "";
+  const lastError = m.last_error ? `\nآخرین خطا: ${truncateText(m.last_error, 120)}` : "";
+  const capButtons = [];
+  for (let i = 0; i < CAP_LABELS.length; i += 3) {
+    capButtons.push(CAP_LABELS.slice(i, i + 3).map(([code, key, label]) => btn(
+      `${Number(m[CAP_COLUMN[key]]) ? "✅" : "❌"} ${label}`, CB.modelCap(m.id, code))));
+  }
+  await showScreen(cfg, chatId,
+    `# ${faNum(m.priority)}. ${m.display_name}\n\n` +
+    `ارائه‌دهنده: **${m.provider_name}**\nشناسه مدل: \`${m.model_id}\`\n` +
+    `وضعیت: **${Number(m.enabled) ? "فعال" : "غیرفعال"}**${cooldown}${lastError}\n\nقابلیت‌ها: ${caps}`,
+    kb([
+      [btn(Number(m.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن", CB.modelToggle(m.id)),
+       btn("⬆️ بالاتر", CB.modelUp(m.id)), btn("⬇️ پایین‌تر", CB.modelDown(m.id))],
+      ...capButtons,
+      [btn("🧪 تست قابلیت‌ها", CB.modelTest(m.id)),
+       btn("🎨 تست ساخت عکس", CB.modelTestGen(m.id))],
+      [btn("✏️ تغییر نام", CB.modelRename(m.id)), btn("🗑️ حذف مدل", CB.modelDel(m.id))],
+      [btn("🔙 فهرست مدل‌ها", CB.modelsList(0)), ...homeRow()],
+    ]), messageId);
+}
+
+async function fetchProviderModelIds(cfg, provider) {
+  const apiKey = await decryptSecret(cfg.encMaterial, provider.api_key_enc);
+  const res = await fetch(`${provider.base_url}/models`, {
+    headers: { authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const ids = (data.data || data.models || [])
+    .map((x) => (typeof x === "string" ? x : x.id || x.name))
+    .filter(Boolean).slice(0, 100);
+  if (!ids.length) throw new Error("empty model list");
+  return ids;
+}
+
+/** After adding a provider (or pressing add-models): list or manual entry. */
+async function startProviderModelsFlow(cfg, chatId, userId, provider, messageId = null) {
+  await showScreen(cfg, chatId,
+    `# 🏢 ${provider.name}\n\nدر حال گرفتن فهرست مدل‌ها از ارائه‌دهنده…`,
+    kb([cancelRow()]), messageId);
+  let ids;
+  try {
+    ids = await fetchProviderModelIds(cfg, provider);
+  } catch {
+    await setPending(cfg, userId, `add_model_manual:${provider.id}`, {});
+    await showScreen(cfg, chatId,
+      `# 🏢 ${provider.name}\n\nفهرست مدل‌ها گرفته نشد. شناسه مدل (model_id) را بفرست تا دستی اضافه کنم.`,
+      kb([cancelRow()]));
+    return;
+  }
+  const existing = new Set((await dbAll(cfg.db,
+    "SELECT model_id FROM chat_models WHERE provider_id=?", provider.id))
+    .map((r) => r.model_id));
+  await setPending(cfg, userId, `provider_models:${provider.id}`,
+    { models: ids, selected: [], page: 0, existing: [...existing] });
+  await showProviderModelsPage(cfg, chatId, userId, provider.id, 0);
+}
+
+async function showProviderModelsPage(cfg, chatId, userId, providerId, page, messageId = null) {
+  const pending = await getPending(cfg, userId);
+  if (!pending || pending.kind !== `provider_models:${providerId}`) {
+    return showProvider(cfg, chatId, providerId, messageId);
+  }
+  const ids = pending.data.models || pending.data.ids || [];
+  const selected = pending.data.selected || [];
+  const existing = pending.data.existing || [];
+  const per = 10;
+  const totalPages = Math.ceil(ids.length / per);
+  const buttons = ids.slice(page * per, page * per + per).map((id, i) => {
+    const idx = page * per + i;
+    const mark = existing.includes(id) ? "✔️" : selected.includes(idx) ? "✅" : "⬜";
+    return [btn(`${mark} ${truncateText(id, 44)}`, CB.provModelToggle(providerId, idx))];
+  });
+  if (totalPages > 1) {
+    buttons.push(pageRow(page, totalPages, (p) => CB.provModelsPage(providerId, p)));
+  }
+  buttons.push([
+    btn(`➕ افزودن انتخاب‌شده‌ها (${faNum(selected.length)})`, CB.provModelsDone(providerId)),
+    btn("✏️ ورود دستی", CB.provManual(providerId)),
+  ]);
+  buttons.push(cancelRow());
+  await showScreen(cfg, chatId,
+    "# انتخاب مدل‌ها\n\nمدل‌هایی را که می‌خواهی انتخاب کن، بعد «افزودن» را بزن. ✔️ یعنی قبلاً اضافه شده.",
+    kb(buttons), messageId);
+}
+
+async function addModelRow(cfg, providerId, modelId) {
+  const priority = await nextPriority(cfg);
+  await dbRun(cfg.db,
+    `INSERT OR IGNORE INTO chat_models(provider_id,model_id,display_name,priority,created_at)
+     VALUES(?,?,?,?,?)`, providerId, modelId, modelId, priority, nowSec());
+}
+
+// ---------------------------------------------------------- user management
+
+async function showUsers(cfg, chatId, page, messageId) {
+  const per = 10;
+  const total = Number((await dbFirst(cfg.db,
+    "SELECT COUNT(*) AS c FROM chat_users"))?.c) || 0;
+  const rows = await dbAll(cfg.db,
+    `SELECT * FROM chat_users ORDER BY is_owner DESC, telegram_id ASC
+     LIMIT ? OFFSET ?`, per, page * per);
+  const buttons = rows.map((u) => [btn(
+    `${Number(u.is_owner) ? "👑" : Number(u.enabled) ? "🟢" : "🔴"} ${u.telegram_id}`,
+    CB.user(u.telegram_id))]);
+  buttons.push([btn("➕ افزودن کاربر با آیدی عددی", CB.addUser)]);
+  if (total > per) buttons.push(pageRow(page, Math.ceil(total / per), CB.users));
+  buttons.push(homeRow());
+  await showScreen(cfg, chatId, "# 👥 کاربرهای مجاز", kb(buttons), messageId);
+}
+
+async function showUserDetail(cfg, chatId, telegramId, messageId) {
+  const u = await dbFirst(cfg.db,
+    "SELECT * FROM chat_users WHERE telegram_id=?", telegramId);
+  if (!u) return showUsers(cfg, chatId, 0, messageId);
+  const isOwner = Number(u.is_owner) === 1;
+  const buttons = [];
+  if (!isOwner) {
+    buttons.push([
+      btn(Number(u.enabled) ? "⏸️ غیرفعال کن" : "▶️ فعال کن", CB.userToggle(telegramId)),
+      btn(`انتخاب دستی مدل: ${Number(u.allow_manual) ? "✅" : "❌"}`, CB.userManual(telegramId)),
+    ]);
+    buttons.push([btn("🗑️ حذف کاربر", CB.userDel(telegramId))]);
+  }
+  buttons.push([btn("🔙 کاربرها", CB.users(0)), ...homeRow()]);
+  await showScreen(cfg, chatId,
+    `# 👤 ${telegramId}${isOwner ? " (مالک)" : ""}\n\n` +
+    `وضعیت: **${Number(u.enabled) ? "فعال" : "غیرفعال"}**\n` +
+    `حالت مدل: **${u.mode === "manual" ? "دستی" : "اتوماتیک"}**\n` +
+    `اجازه انتخاب دستی: **${Number(u.allow_manual) ? "دارد" : "ندارد"}**`,
+    kb(buttons), messageId);
+}
+
+// ------------------------------------------------------------- conversations
+
+async function createConversation(cfg, userId, title = "گفت‌وگوی جدید") {
+  const res = await dbRun(cfg.db,
+    `INSERT INTO chat_conversations(user_id,title,created_at,updated_at)
+     VALUES(?,?,?,?)`, userId, title, nowSec(), nowSec());
+  const id = Number(res.meta.last_row_id);
+  await dbRun(cfg.db,
+    "UPDATE chat_users SET active_conversation_id=? WHERE telegram_id=?", id, userId);
+  return id;
+}
+
+async function activeConversation(cfg, user) {
+  if (user.active_conversation_id) {
+    const conv = await dbFirst(cfg.db,
+      "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+      user.active_conversation_id, user.telegram_id);
+    if (conv) return conv;
+  }
+  const id = await createConversation(cfg, user.telegram_id);
+  return dbFirst(cfg.db, "SELECT * FROM chat_conversations WHERE id=?", id);
+}
+
+async function showConversations(cfg, chatId, user, page, messageId) {
+  const per = 8;
+  const total = Number((await dbFirst(cfg.db,
+    "SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id=?",
+    user.telegram_id))?.c) || 0;
+  const rows = await dbAll(cfg.db,
+    `SELECT * FROM chat_conversations WHERE user_id=?
+     ORDER BY updated_at DESC LIMIT ? OFFSET ?`, user.telegram_id, per, page * per);
+  const buttons = rows.map((c) => [btn(
+    `${Number(c.id) === Number(user.active_conversation_id) ? "🟢 " : ""}` +
+    `${truncateText(c.title || "بدون عنوان", 36)} · ${jalaliDate(c.updated_at)}`,
+    CB.convOpen(c.id))]);
+  buttons.push([btn("🆕 گفت‌وگوی جدید", CB.newConv)]);
+  if (total > per) buttons.push(pageRow(page, Math.ceil(total / per), CB.convList));
+  buttons.push(homeRow());
+  await showScreen(cfg, chatId,
+    total ? "# 💬 گفت‌وگوهای من" : "# 💬 گفت‌وگوهای من\n\nهنوز گفت‌وگویی نداری.",
+    kb(buttons), messageId);
+}
+
+async function showConversation(cfg, chatId, user, convId, messageId) {
+  const conv = await dbFirst(cfg.db,
+    "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+    convId, user.telegram_id);
+  if (!conv) return showConversations(cfg, chatId, user, 0, messageId);
+  await dbRun(cfg.db,
+    "UPDATE chat_users SET active_conversation_id=? WHERE telegram_id=?",
+    convId, user.telegram_id);
+  const count = Number((await dbFirst(cfg.db,
+    "SELECT COUNT(*) AS c FROM chat_messages WHERE conversation_id=?", convId))?.c) || 0;
+  await showScreen(cfg, chatId,
+    `# 💬 ${conv.title || "بدون عنوان"}\n\n${faNum(count)} پیام · ${jalaliDate(conv.updated_at)}\n\nاین گفت‌وگو فعال شد؛ پیام بعدی‌ات همین‌جا ادامه پیدا می‌کند.`,
+    kb([
+      [btn("✏️ تغییر نام", CB.convRename(convId)), btn("🗑️ حذف", CB.convDel(convId))],
+      [btn("🔙 گفت‌وگوها", CB.convList(0)), ...homeRow()],
+    ]), messageId);
+}
+
+// ------------------------------------------------------------ model selection
+
+async function showSelectModel(cfg, chatId, user, page, messageId) {
+  const per = 10;
+  const models = (await listModels(cfg)).filter(
+    (m) => Number(m.enabled) === 1 && Number(m.provider_enabled) === 1);
+  const totalPages = Math.max(1, Math.ceil(models.length / per));
+  const buttons = [[btn(
+    `${user.mode === "auto" ? "✅ " : ""}🔄 اتوماتیک (قوی‌ترین مدل موجود)`, CB.selectAuto)]];
+  for (const m of models.slice(page * per, page * per + per)) {
+    const mark = user.mode === "manual" &&
+      Number(user.selected_model_id) === Number(m.id) ? "✅ " : "";
+    buttons.push([btn(`${mark}${faNum(m.priority)}. ${truncateText(m.display_name, 40)}`,
+      CB.selectModel(m.id))]);
+  }
+  if (totalPages > 1) buttons.push(pageRow(page, totalPages, CB.selectList));
+  buttons.push(homeRow());
+  await showScreen(cfg, chatId,
+    models.length ? "# 🤖 انتخاب مدل" : "# 🤖 انتخاب مدل\n\nهنوز مدلی اضافه نشده است.",
+    kb(buttons), messageId);
+}
+
+// -------------------------------------------------------------- chat engine
+
+class ProviderError extends Error {
+  constructor(status, message, retryAfter = 0) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+function parseRetryAfter(res) {
+  const v = Number(res.headers.get("retry-after"));
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+async function providerFetch(cfg, model, path, body, timeoutMs) {
+  const apiKey = await decryptSecret(cfg.encMaterial, model.api_key_enc);
+  return fetch(`${model.base_url}${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
+async function readErrorBody(res) {
+  const text = await res.text().catch(() => "");
+  try {
+    const data = JSON.parse(text);
+    return String(data.error?.message || data.message || text).slice(0, 300);
+  } catch {
+    return text.slice(0, 300);
+  }
+}
+
+/**
+ * One chat attempt against one model. Streaming first with a 20s progress
+ * deadline; falls back to non-streaming when the provider rejects stream,
+ * stream_options, or web_search_options. Returns {text, tokens}.
+ */
+async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
+  const base = { model: model.model_id, messages };
+  let search = useSearch && Number(model.cap_search) === 1;
+  let includeUsage = true;
+
+  for (let variant = 0; variant < 3; variant++) {
+    const body = { ...base, stream: true };
+    if (includeUsage) body.stream_options = { include_usage: true };
+    if (search) body.web_search_options = {};
+    let res;
+    try {
+      res = await providerFetch(cfg, model, "/chat/completions", body, OVERALL_CAP_MS);
+    } catch (err) {
+      throw new ProviderError(0, `network: ${err.message}`);
+    }
+    if (!res.ok) {
+      const message = await readErrorBody(res);
+      const lower = message.toLowerCase();
+      if (search && lower.includes("web_search")) {
+        search = false;
+        await dbRun(cfg.db, "UPDATE chat_models SET cap_search=0 WHERE id=?", model.id);
+        continue;
+      }
+      if (includeUsage && (lower.includes("stream_options") || lower.includes("include_usage"))) {
+        includeUsage = false;
+        continue;
+      }
+      if ([400, 404, 422].includes(res.status) && lower.includes("stream")) {
+        return attemptChatNonStream(cfg, model, messages, search);
+      }
+      throw new ProviderError(res.status, message, parseRetryAfter(res));
+    }
+    // Stream: 20s to first token, 20s no-progress thereafter.
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const parser = createSseParser();
+    let text = "";
+    let tokens = 0;
+    const started = Date.now();
+    try {
+      for (;;) {
+        if (Date.now() - started > OVERALL_CAP_MS) {
+          throw new ProviderError(0, "timeout: overall cap");
+        }
+        let timer;
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new ProviderError(0, "timeout: no progress")),
+              PROGRESS_DEADLINE_MS);
+          }),
+        ]).finally(() => clearTimeout(timer));
+        if (chunk.done) break;
+        for (const event of parser.push(decoder.decode(chunk.value, { stream: true }))) {
+          text += streamDeltaText(event);
+          tokens = usageTokens(event.usage) || tokens;
+          if (event.error) {
+            throw new ProviderError(0, String(event.error.message || "stream error"));
+          }
+        }
+      }
+    } catch (err) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      if (!text && err instanceof ProviderError && err.message.includes("no progress")) {
+        throw err;
+      }
+      if (!text) throw err;
+      // Partial text then failure: treat as failure so fallback answers fully.
+      throw err instanceof ProviderError ? err
+        : new ProviderError(0, `network: ${err.message}`);
+    }
+    if (!text.trim()) throw new ProviderError(0, "empty response");
+    return { text, tokens };
+  }
+  throw new ProviderError(0, "server: request variants exhausted");
+}
+
+async function attemptChatNonStream(cfg, model, messages, search) {
+  const body = { model: model.model_id, messages, stream: false };
+  if (search) body.web_search_options = {};
+  let res;
+  try {
+    res = await providerFetch(cfg, model, "/chat/completions", body, NONSTREAM_CAP_MS);
+  } catch (err) {
+    throw new ProviderError(0, `network: ${err.message}`);
+  }
+  if (!res.ok) {
+    const message = await readErrorBody(res);
+    if (search && message.toLowerCase().includes("web_search")) {
+      await dbRun(cfg.db, "UPDATE chat_models SET cap_search=0 WHERE id=?", model.id);
+      return attemptChatNonStream(cfg, model, messages, false);
+    }
+    throw new ProviderError(res.status, message, parseRetryAfter(res));
+  }
+  const data = await res.json().catch(() => ({}));
+  const text = streamDeltaText({ choices: data.choices });
+  if (!text.trim()) throw new ProviderError(0, "empty response");
+  return { text, tokens: usageTokens(data.usage) };
+}
+
+async function markModelFailure(cfg, model, err) {
+  const { kind, cooldownSec } = classifyError(
+    err.status || 0, err.message, err.retryAfter || 0);
+  await dbRun(cfg.db,
+    "UPDATE chat_models SET cooldown_until=?, last_error=? WHERE id=?",
+    nowSec() + cooldownSec,
+    truncateText(`${kind}: ${err.message}`, 200), model.id);
+  return kind;
+}
+
+async function markModelSuccess(cfg, model, latencyMs) {
+  const prev = Number(model.avg_latency_ms) || 0;
+  const avg = prev ? Math.round(prev * 0.7 + latencyMs * 0.3) : Math.round(latencyMs);
+  await dbRun(cfg.db,
+    "UPDATE chat_models SET cooldown_until=0, last_error=NULL, avg_latency_ms=? WHERE id=?",
+    avg, model.id);
+}
+
+// --------------------------------------------------------------------- media
+
+async function downloadTelegramFile(cfg, fileId) {
+  const file = await tg(cfg, "getFile", { file_id: fileId });
+  if (Number(file.file_size) > MAX_MEDIA_BYTES) {
+    throw new Error("فایل بزرگ‌تر از ۲۰ مگابایت است.");
+  }
+  const res = await fetch(
+    `https://api.telegram.org/file/bot${cfg.token}/${file.file_path}`,
+    { signal: AbortSignal.timeout(60000) });
+  if (!res.ok) throw new Error("دانلود فایل از تلگرام ناموفق بود.");
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > MAX_MEDIA_BYTES) {
+    throw new Error("فایل بزرگ‌تر از ۲۰ مگابایت است.");
+  }
+  return { bytes: new Uint8Array(buf), path: file.file_path };
+}
+
+/** Build the OpenAI content part for a media attachment. */
+async function buildMediaPart(cfg, media) {
+  const { bytes } = await downloadTelegramFile(cfg, media.fileId);
+  const mime = media.mime || "application/octet-stream";
+  if (media.kind === "image") {
+    return { type: "image_url",
+      image_url: { url: `data:${mime};base64,${bytesToB64(bytes)}` } };
+  }
+  if (media.kind === "voice") {
+    return { type: "input_audio",
+      input_audio: { data: bytesToB64(bytes), format: voiceFormat(mime, media.name) } };
+  }
+  // file
+  const name = media.name || "file";
+  if (isTextLike(name, mime)) {
+    const text = new TextDecoder().decode(bytes).slice(0, 60000);
+    return { type: "text", text: `محتوای فایل «${name}»:\n\n${text}` };
+  }
+  if (mime === "application/pdf" || name.toLowerCase().endsWith(".pdf")) {
+    const text = await extractPdfText(bytes);
+    if (text) return { type: "text", text: `متن استخراج‌شده از PDF «${name}»:\n\n${text}` };
+  }
+  return { type: "file",
+    file: { filename: name, file_data: `data:${mime};base64,${bytesToB64(bytes)}` } };
+}
+
+const MEDIA_FA = { image: "عکس", file: "فایل", voice: "پیام صوتی" };
+const MEDIA_DEFAULT_PROMPT = {
+  image: "این عکس را توضیح بده.",
+  file: "این فایل را بررسی و خلاصه کن.",
+  voice: "به این پیام صوتی پاسخ بده.",
+};
+
+// ------------------------------------------------------------------- summary
+
+async function maybeSummarize(cfg, conv, candidate) {
+  const stats = await dbFirst(cfg.db,
+    `SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(content)),0) AS chars
+     FROM chat_messages WHERE conversation_id=? AND id>?`,
+    conv.id, conv.summary_upto_id || 0);
+  if (!needsSummary(Number(stats.c), Number(stats.chars))) return conv;
+  const older = await dbAll(cfg.db,
+    `SELECT id, role, content FROM chat_messages
+     WHERE conversation_id=? AND id>?
+     ORDER BY id DESC LIMIT 200 OFFSET 20`, conv.id, conv.summary_upto_id || 0);
+  if (!older.length) return conv;
+  older.reverse();
+  const transcript = older
+    .map((m) => `${m.role === "user" ? "کاربر" : "دستیار"}: ${truncateText(m.content, 2000)}`)
+    .join("\n").slice(0, 30000);
+  try {
+    const { text } = await attemptChatNonStream(cfg, candidate, [
+      { role: "system", content: "تو خلاصه‌ساز گفت‌وگو هستی." },
+      { role: "user", content:
+        `خلاصه قبلی:\n${conv.summary || "(ندارد)"}\n\nبخش تازه گفت‌وگو:\n${transcript}\n\n` +
+        "یک خلاصه یکپارچه و کوتاه فارسی از کل گفت‌وگو بنویس که موضوع‌ها، تصمیم‌ها و نکته‌های مهم را نگه دارد." },
+    ], false);
+    const upto = older[older.length - 1].id;
+    await dbRun(cfg.db,
+      "UPDATE chat_conversations SET summary=?, summary_upto_id=? WHERE id=?",
+      text.slice(0, 8000), upto, conv.id);
+    return { ...conv, summary: text.slice(0, 8000), summary_upto_id: upto };
+  } catch {
+    return conv; // summary failure: context builder caps to last 30
+  }
+}
+
+async function buildContext(cfg, conv, mediaPart, promptText) {
+  const rows = await dbAll(cfg.db,
+    `SELECT role, content FROM chat_messages
+     WHERE conversation_id=? AND id>?
+     ORDER BY id DESC LIMIT 30`, conv.id, conv.summary_upto_id || 0);
+  rows.reverse();
+  let chars = 0;
+  const history = [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    chars += rows[i].content.length;
+    if (chars > 30000 && history.length) break;
+    history.unshift({ role: rows[i].role, content: rows[i].content });
+  }
+  // The current user message is already saved; attach media to it.
+  if (mediaPart && history.length && history[history.length - 1].role === "user") {
+    history[history.length - 1] = {
+      role: "user",
+      content: [{ type: "text", text: promptText }, mediaPart],
+    };
+  }
+  const messages = [{ role: "system", content: SYSTEM_PROMPT }];
+  if (conv.summary) {
+    messages.push({ role: "system", content: `خلاصه بخش‌های قبلی گفت‌وگو:\n${conv.summary}` });
+  }
+  return [...messages, ...history];
+}
+
+// --------------------------------------------------------------- chat job
+
+async function saveRequest(cfg, userId, convId, payload, status) {
+  const res = await dbRun(cfg.db,
+    `INSERT INTO chat_requests(user_id,conversation_id,payload,status,created_at,updated_at)
+     VALUES(?,?,?,?,?,?)`,
+    userId, convId, JSON.stringify(payload), status, nowSec(), nowSec());
+  return Number(res.meta.last_row_id);
+}
+
+async function notifyOwner(cfg, text) {
+  if (!cfg.ownerId) return;
+  try { await tgSend(cfg, cfg.ownerId, text); } catch { /* owner unreachable */ }
+}
+
+async function sendAnswer(cfg, chatId, text, footer) {
+  const full = `${text}\n\n—\n${footer}`;
+  if (full.length <= RICH_MAX_LEN) {
+    try {
+      await tgSendRich(cfg, chatId, markdownToRich(full));
+      return;
+    } catch { /* classic fallback */ }
+  }
+  const chunks = chunkText(markdownToClassic(full));
+  for (const chunk of chunks) {
+    await tg(cfg, "sendMessage", {
+      chat_id: chatId, text: chunk, parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+  }
+}
+
+/**
+ * Process one chat job. Payload shape is shared with the Python primary:
+ * {kind:'chat', text, media_kind, file_id, file_name, mime,
+ *  forced_model_id, saved_user_msg_id, conversation_id}
+ */
+async function processChat(cfg, user, chatId, payload) {
+  const db = cfg.db;
+  let conv = null;
+  if (payload.conversation_id) {
+    conv = await dbFirst(cfg.db,
+      "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+      payload.conversation_id, user.telegram_id);
+  }
+  if (!conv) conv = await activeConversation(cfg, user);
+  payload.conversation_id = conv.id;
+  const mediaKind = payload.media_kind
+    ? { photo: "image", document: "file", voice: "voice", audio: "voice" }[payload.media_kind]
+    : null;
+  const promptText = (payload.text || "").trim() ||
+    MEDIA_DEFAULT_PROMPT[mediaKind] || "";
+  const models = await listModels(cfg);
+  const cap = mediaKind || "text";
+
+  // Unsupported-media prompt: first candidate lacks the capability.
+  if (mediaKind && !payload.forced_model_id) {
+    const first = firstCandidate(models, user);
+    if (first && Number(first[CAP_COLUMN[cap]]) !== 1) {
+      const requestId = payload.request_id ||
+        await saveRequest(cfg, user.telegram_id, conv.id, payload, "awaiting_media_choice");
+      await tgSend(cfg, chatId,
+        `مدل فعلی «${first.display_name}» ${MEDIA_FA[cap]} را پشتیبانی نمی‌کند.`,
+        kb([[btn("🔄 تغییر مدل و ارسال", CB.mediaSwitch(requestId)),
+             btn("✖️ لغو و نوشتن متن", CB.mediaCancel(requestId))]]));
+      return;
+    }
+  }
+
+  const { ordered, ready, earliestCooldown } =
+    orderCandidates(models, user, { cap, nowSec: nowSec() });
+  let candidates = ready;
+  if (payload.forced_model_id) {
+    const forced = ordered.find((m) => Number(m.id) === Number(payload.forced_model_id));
+    candidates = forced
+      ? [forced, ...ready.filter((m) => Number(m.id) !== Number(forced.id))]
+      : ready;
+  }
+
+  if (!ordered.length) {
+    const requestId = payload.request_id ||
+      await saveRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+    await tgSend(cfg, chatId,
+      mediaKind
+        ? `هیچ مدل فعالی ${MEDIA_FA[cap]} را پشتیبانی نمی‌کند.`
+        : "هنوز مدل فعالی اضافه نشده است. مالک باید از بخش «مدل‌ها» یک ارائه‌دهنده و مدل اضافه کند.",
+      kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
+    if (Number(user.is_owner) !== 1) {
+      await notifyOwner(cfg, "⚠️ کاربر پیام فرستاد ولی مدل فعالی برای پاسخ وجود ندارد.");
+    }
+    return;
+  }
+  if (!candidates.length) {
+    const requestId = payload.request_id ||
+      await saveRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+    await tgSend(cfg, chatId,
+      `همه مدل‌ها موقتاً در استراحت‌اند. زودترین زمان بازگشت: ${jalaliDate(earliestCooldown)}`,
+      kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
+    return;
+  }
+
+  // Media download/build once, before attempts.
+  let mediaPart = null;
+  if (mediaKind) {
+    try {
+      mediaPart = await buildMediaPart(cfg, {
+        kind: mediaKind, fileId: payload.file_id,
+        name: payload.file_name || "", mime: payload.mime || "",
+      });
+    } catch (err) {
+      await tgSend(cfg, chatId, `❌ ${err.message}`);
+      return;
+    }
+  }
+
+  // Save the user message (once; retry reuses it).
+  if (!payload.saved_user_msg_id) {
+    const res = await dbRun(db,
+      `INSERT INTO chat_messages(conversation_id,user_id,role,content,media_kind,
+         media_file_id,media_name,created_at) VALUES(?,?,'user',?,?,?,?,?)`,
+      conv.id, user.telegram_id, promptText,
+      payload.media_kind || "", payload.file_id || "",
+      payload.file_name || "", nowSec());
+    payload.saved_user_msg_id = Number(res.meta.last_row_id);
+    if (!conv.title || conv.title === "گفت‌وگوی جدید") {
+      await dbRun(db, "UPDATE chat_conversations SET title=? WHERE id=?",
+        truncateText(promptText, 40) || "گفت‌وگو", conv.id);
+    }
+  }
+  await dbRun(db, "UPDATE chat_conversations SET updated_at=? WHERE id=?",
+    nowSec(), conv.id);
+
+  conv = await maybeSummarize(cfg, conv, candidates[0]);
+  const messages = await buildContext(cfg, conv, mediaPart, promptText);
+
+  // Status message with estimated progress.
+  const jobStart = Date.now();
+  let currentModel = candidates[0];
+  let statusId = null;
+  let edits = 0;
+  const statusText = () => {
+    const pct = estimatePct(Date.now() - jobStart, currentModel.avg_latency_ms);
+    return `🤖 ${currentModel.display_name} در حال پاسخ…\n${progressBar(pct)} ${faNum(pct)}٪`;
+  };
+  try {
+    const sent = await tg(cfg, "sendMessage", { chat_id: chatId, text: statusText() });
+    statusId = sent.message_id;
+  } catch { /* status is best-effort */ }
+  const timer = setInterval(async () => {
+    if (!statusId || edits >= MAX_STATUS_EDITS) return;
+    edits++;
+    try {
+      await tg(cfg, "editMessageText",
+        { chat_id: chatId, message_id: statusId, text: statusText() });
+    } catch { /* ignore */ }
+  }, 5000);
+
+  const failures = [];
+  try {
+    const attempts = candidates.slice(0, MAX_ATTEMPTS);
+    for (let i = 0; i < attempts.length; i++) {
+      const model = attempts[i];
+      currentModel = model;
+      const started = Date.now();
+      try {
+        const { text, tokens } = await attemptChat(cfg, model, messages,
+          { useSearch: true });
+        const latency = Date.now() - started;
+        await markModelSuccess(cfg, model, latency);
+        await dbRun(db,
+          `INSERT INTO chat_messages(conversation_id,user_id,role,content,
+             model_name,tokens,created_at) VALUES(?,?,'assistant',?,?,?,?)`,
+          conv.id, user.telegram_id, text, model.display_name, tokens, nowSec());
+        await dbRun(db, "UPDATE chat_conversations SET updated_at=? WHERE id=?",
+          nowSec(), conv.id);
+        if (payload.request_id) {
+          await dbRun(db,
+            "UPDATE chat_requests SET status='done', payload=?, updated_at=? WHERE id=?",
+            JSON.stringify(payload), nowSec(), payload.request_id);
+        }
+        clearInterval(timer);
+        if (statusId) {
+          try {
+            await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: statusId });
+          } catch { /* ignore */ }
+        }
+        const footer = `🤖 ${model.display_name} · ⏱️ ${faNum((latency / 1000).toFixed(1))} ثانیه` +
+          (tokens ? ` · 🎟️ ${faNum(tokens)} توکن` : "");
+        await sendAnswer(cfg, chatId, text, footer);
+        return;
+      } catch (err) {
+        const kind = await markModelFailure(cfg, model, err);
+        failures.push(`${model.display_name}: ${errorReasonFa(kind)}`);
+        const next = attempts[i + 1];
+        if (next) {
+          currentModel = next;
+          try {
+            await tgSend(cfg, chatId,
+              `⚠️ مدل «${model.display_name}» کار نکرد (${errorReasonFa(kind)}). ادامه چت به مدل «${next.display_name}» منتقل شد.`);
+          } catch { /* ignore */ }
+        }
+      }
+    }
+  } finally {
+    clearInterval(timer);
+  }
+
+  if (statusId) {
+    try {
+      await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: statusId });
+    } catch { /* ignore */ }
+  }
+  const requestId = payload.request_id ||
+    await saveRequest(cfg, user.telegram_id, conv.id, payload, "failed");
+  if (payload.request_id) {
+    await dbRun(db,
+      "UPDATE chat_requests SET status='failed', payload=?, updated_at=? WHERE id=?",
+      JSON.stringify(payload), nowSec(), requestId);
+  }
+  await tgSend(cfg, chatId,
+    "❌ همه مدل‌ها ناموفق بودند. پیامت ذخیره شده؛ می‌توانی دوباره تلاش کنی.",
+    kb([[btn("🔁 تلاش دوباره", CB.retry(requestId))]]));
+  if (Number(user.is_owner) !== 1) {
+    await notifyOwner(cfg,
+      `⚠️ همه مدل‌ها برای یک کاربر ناموفق بودند:\n${failures.map((f) => `- ${f}`).join("\n")}`);
+  }
+}
+
+// ---------------------------------------------------------- image generation
+
+async function processImageGen(cfg, user, chatId, prompt, requestId = null) {
+  const models = await listModels(cfg);
+  const { ready, ordered } = orderCandidates(models, user,
+    { cap: "image_gen", nowSec: nowSec() });
+  if (!ordered.length) {
+    await tgSend(cfg, chatId,
+      "هیچ مدل فعالی ساخت عکس را پشتیبانی نمی‌کند. مالک باید قابلیت «ساخت عکس» یک مدل را فعال کند.");
+    return;
+  }
+  const failures = [];
+  const attempts = ready.slice(0, MAX_ATTEMPTS);
+  for (let i = 0; i < attempts.length; i++) {
+    const model = attempts[i];
+    try {
+      await tg(cfg, "sendChatAction", { chat_id: chatId, action: "upload_photo" })
+        .catch(() => {});
+      const res = await providerFetch(cfg, model, "/images/generations",
+        { model: model.model_id, prompt, n: 1 }, NONSTREAM_CAP_MS);
+      if (!res.ok) {
+        throw new ProviderError(res.status, await readErrorBody(res), parseRetryAfter(res));
+      }
+      const data = await res.json();
+      const item = data.data?.[0] || {};
+      if (item.b64_json) {
+        const bytes = b64ToBytes(item.b64_json);
+        const form = new FormData();
+        form.append("chat_id", String(chatId));
+        form.append("photo", new Blob([bytes], { type: "image/png" }), "image.png");
+        form.append("caption", `🎨 ${model.display_name}`);
+        const up = await fetch(`${TELEGRAM_API}${cfg.token}/sendPhoto`,
+          { method: "POST", body: form });
+        const upData = await up.json().catch(() => ({}));
+        if (!upData.ok) throw new Error(upData.description || "sendPhoto failed");
+      } else if (item.url) {
+        await tg(cfg, "sendPhoto",
+          { chat_id: chatId, photo: item.url, caption: `🎨 ${model.display_name}` });
+      } else {
+        throw new ProviderError(0, "empty image response");
+      }
+      await dbRun(cfg.db,
+        "UPDATE chat_models SET cooldown_until=0, last_error=NULL WHERE id=?",
+        model.id).catch(() => {});
+      if (requestId) {
+        await dbRun(cfg.db,
+          "UPDATE chat_requests SET status='done', updated_at=? WHERE id=?",
+          nowSec(), requestId);
+      }
+      return;
+    } catch (err) {
+      const kind = err instanceof ProviderError
+        ? await markModelFailure(cfg, model, err) : "server";
+      failures.push(`${model.display_name}: ${errorReasonFa(kind)}`);
+      const next = attempts[i + 1];
+      if (next) {
+        await tgSend(cfg, chatId,
+          `⚠️ مدل «${model.display_name}» برای ساخت عکس کار نکرد. ادامه با مدل «${next.display_name}».`)
+          .catch(() => {});
+      }
+    }
+  }
+  const conv = await activeConversation(cfg, user);
+  const reqId = requestId || await saveRequest(cfg, user.telegram_id, conv.id,
+    { kind: "image_gen", prompt }, "failed");
+  await tgSend(cfg, chatId, "❌ ساخت عکس با همه مدل‌ها ناموفق بود.",
+    kb([[btn("🔁 تلاش دوباره", CB.retry(reqId))]]));
+  if (Number(user.is_owner) !== 1) {
+    await notifyOwner(cfg,
+      `⚠️ ساخت عکس برای یک کاربر ناموفق بود:\n${failures.map((f) => `- ${f}`).join("\n")}`);
+  }
+}
+
+// ---------------------------------------------------------- capability tests
+
+function tinyWavBase64() {
+  const sampleRate = 8000;
+  const samples = 800; // 0.1s silence
+  const bytes = new Uint8Array(44 + samples * 2);
+  const view = new DataView(bytes.buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) bytes[off + i] = s.charCodeAt(i); };
+  writeStr(0, "RIFF"); view.setUint32(4, 36 + samples * 2, true);
+  writeStr(8, "WAVEfmt "); view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeStr(36, "data"); view.setUint32(40, samples * 2, true);
+  return bytesToB64(bytes);
+}
+
+const TINY_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+async function capabilityProbe(cfg, model, content) {
+  try {
+    await attemptChatNonStream(cfg, model,
+      [{ role: "user", content }], false);
+    return { ok: true, error: "" };
+  } catch (err) {
+    return { ok: false, error: truncateText(err.message, 80) };
+  }
+}
+
+async function runCapabilityTests(cfg, chatId, modelId, messageId) {
+  const model = await dbFirst(cfg.db,
+    `SELECT m.*, p.base_url, p.api_key_enc, p.enabled AS provider_enabled
+     FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id WHERE m.id=?`,
+    modelId);
+  if (!model) return;
+  await showScreen(cfg, chatId,
+    `# 🧪 تست قابلیت‌های ${model.display_name}\n\nدر حال تست متن، عکس، فایل و صوت…`,
+    kb([cancelRow()]), messageId);
+  const probes = [
+    ["text", "متن", "فقط بگو: سلام"],
+    ["image", "عکس", [
+      { type: "text", text: "این عکس چیست؟ کوتاه بگو." },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${TINY_PNG_B64}` } },
+    ]],
+    ["file", "فایل", [
+      { type: "text", text: "محتوای فایل را کوتاه بگو." },
+      { type: "file", file: { filename: "test.txt",
+        file_data: `data:text/plain;base64,${btoa("hello test file")}` } },
+    ]],
+    ["voice", "صوت", [
+      { type: "text", text: "به این صوت کوتاه پاسخ بده." },
+      { type: "input_audio", input_audio: { data: tinyWavBase64(), format: "wav" } },
+    ]],
+  ];
+  const lines = [];
+  for (const [cap, label, content] of probes) {
+    const { ok, error } = await capabilityProbe(cfg, model, content);
+    await dbRun(cfg.db,
+      `UPDATE chat_models SET ${CAP_COLUMN[cap]}=? WHERE id=?`, ok ? 1 : 0, modelId);
+    lines.push(`${ok ? "✅" : "❌"} ${label}${ok ? "" : ` — ${error}`}`);
+  }
+  lines.push("", "جست‌وجو خودکار تست نمی‌شود؛ دستی فعالش کن. اگر نتیجه‌ای اشتباه بود، از صفحه مدل دستی اصلاحش کن.");
+  await showScreen(cfg, chatId,
+    `# 🧪 نتیجه تست ${model.display_name}\n\n${lines.join("\n")}`,
+    kb([[btn("🔙 صفحه مدل", CB.model(modelId)), ...homeRow()]]));
+}
+
+async function runImageGenTest(cfg, chatId, modelId) {
+  const model = await dbFirst(cfg.db,
+    `SELECT m.*, p.base_url, p.api_key_enc
+     FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id WHERE m.id=?`,
+    modelId);
+  if (!model) return;
+  await tgSend(cfg, chatId, `🎨 در حال تست ساخت عکس با «${model.display_name}»…`);
+  try {
+    const res = await providerFetch(cfg, model, "/images/generations",
+      { model: model.model_id, prompt: "a small red circle on white background", n: 1 },
+      NONSTREAM_CAP_MS);
+    if (!res.ok) throw new ProviderError(res.status, await readErrorBody(res));
+    const data = await res.json();
+    if (!data.data?.[0]?.b64_json && !data.data?.[0]?.url) {
+      throw new ProviderError(0, "empty image response");
+    }
+    await dbRun(cfg.db, "UPDATE chat_models SET cap_image_gen=1 WHERE id=?", modelId);
+    await tgSend(cfg, chatId, `✅ ساخت عکس با «${model.display_name}» کار می‌کند.`,
+      kb([[btn("🔙 صفحه مدل", CB.model(modelId))]]));
+  } catch (err) {
+    await dbRun(cfg.db, "UPDATE chat_models SET cap_image_gen=0 WHERE id=?", modelId);
+    await tgSend(cfg, chatId,
+      `❌ ساخت عکس ناموفق بود: ${truncateText(err.message, 160)}`,
+      kb([[btn("🔙 صفحه مدل", CB.model(modelId))]]));
+  }
+}
+
+// ------------------------------------------------------------ update handling
+
+function validBaseUrl(text) {
+  try {
+    const url = new URL(String(text).trim());
+    if (!["http:", "https:"].includes(url.protocol)) return null;
+    return String(text).trim().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+async function handlePendingText(cfg, user, chatId, text, messageId) {
+  const pending = await getPending(cfg, user.telegram_id);
+  if (!pending) return false;
+  const { kind, data } = pending;
+  const isOwner = Number(user.is_owner) === 1;
+
+  if (kind === "add_provider_name" && isOwner) {
+    await setPending(cfg, user.telegram_id, "add_provider_base",
+      { name: truncateText(text.trim(), 60) });
+    await tgSend(cfg, chatId,
+      "آدرس پایه ارائه‌دهنده (base_url) را بفرست؛ مثلاً `https://api.example.com/v1`",
+      kb([cancelRow()]));
+    return true;
+  }
+  if (kind === "add_provider_base" && isOwner) {
+    const base = validBaseUrl(text);
+    if (!base) {
+      await tgSend(cfg, chatId, "آدرس معتبر نیست. یک آدرس با http یا https بفرست.",
+        kb([cancelRow()]));
+      return true;
+    }
+    await setPending(cfg, user.telegram_id, "add_provider_key",
+      { name: data.name, base_url: base });
+    await tgSend(cfg, chatId,
+      "کلید API را بفرست. پیام حاوی کلید بلافاصله حذف و کلید رمزنگاری‌شده ذخیره می‌شود و هیچ‌جا نمایش داده نمی‌شود.",
+      kb([cancelRow()]));
+    return true;
+  }
+  if (kind === "add_provider_key" && isOwner) {
+    try {
+      await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: messageId });
+    } catch { /* deletion best-effort */ }
+    const enc = await encryptSecret(cfg.encMaterial, text.trim());
+    const res = await dbRun(cfg.db,
+      `INSERT INTO chat_providers(name,base_url,api_key_enc,enabled,created_at)
+       VALUES(?,?,?,1,?)`, data.name, data.base_url, enc, nowSec());
+    await clearPending(cfg, user.telegram_id);
+    const provider = await dbFirst(cfg.db,
+      "SELECT * FROM chat_providers WHERE id=?", Number(res.meta.last_row_id));
+    await tgSend(cfg, chatId, `✅ ارائه‌دهنده «${provider.name}» اضافه شد.`);
+    await startProviderModelsFlow(cfg, chatId, user.telegram_id, provider);
+    return true;
+  }
+  if (kind.startsWith("edit_provider_key:") && isOwner) {
+    const providerId = Number(kind.split(":")[1]);
+    try {
+      await tg(cfg, "deleteMessage", { chat_id: chatId, message_id: messageId });
+    } catch { /* ignore */ }
+    const enc = await encryptSecret(cfg.encMaterial, text.trim());
+    await dbRun(cfg.db, "UPDATE chat_providers SET api_key_enc=? WHERE id=?",
+      enc, providerId);
+    await clearPending(cfg, user.telegram_id);
+    await tgSend(cfg, chatId, "✅ کلید API تعویض شد.");
+    await showProvider(cfg, chatId, providerId);
+    return true;
+  }
+  if (kind.startsWith("edit_provider_base:") && isOwner) {
+    const providerId = Number(kind.split(":")[1]);
+    const base = validBaseUrl(text);
+    if (!base) {
+      await tgSend(cfg, chatId, "آدرس معتبر نیست. یک آدرس با http یا https بفرست.",
+        kb([cancelRow()]));
+      return true;
+    }
+    await dbRun(cfg.db, "UPDATE chat_providers SET base_url=? WHERE id=?",
+      base, providerId);
+    await clearPending(cfg, user.telegram_id);
+    await showProvider(cfg, chatId, providerId);
+    return true;
+  }
+  if (kind.startsWith("add_model_manual:") && isOwner) {
+    const providerId = Number(kind.split(":")[1]);
+    await addModelRow(cfg, providerId, text.trim());
+    await clearPending(cfg, user.telegram_id);
+    await tgSend(cfg, chatId, `✅ مدل «${text.trim()}» اضافه شد.`);
+    await showProvider(cfg, chatId, providerId);
+    return true;
+  }
+  if (kind.startsWith("edit_model_name:") && isOwner) {
+    const modelId = Number(kind.split(":")[1]);
+    await dbRun(cfg.db, "UPDATE chat_models SET display_name=? WHERE id=?",
+      truncateText(text.trim(), 60), modelId);
+    await clearPending(cfg, user.telegram_id);
+    await showModel(cfg, chatId, modelId);
+    return true;
+  }
+  if (kind === "add_user" && isOwner) {
+    const idText = text.trim();
+    if (!/^\d{5,15}$/.test(idText)) {
+      await tgSend(cfg, chatId,
+        "فقط آیدی عددی تلگرام را بفرست (عدد، بدون @).", kb([cancelRow()]));
+      return true;
+    }
+    await dbRun(cfg.db,
+      `INSERT INTO chat_users(telegram_id,is_owner,enabled,mode,created_at,last_seen_at)
+       VALUES(?,0,1,'auto',?,?)
+       ON CONFLICT(telegram_id) DO UPDATE SET enabled=1`,
+      Number(idText), nowSec(), nowSec());
+    await clearPending(cfg, user.telegram_id);
+    await tgSend(cfg, chatId, `✅ کاربر ${idText} مجاز شد.`);
+    await showUsers(cfg, chatId, 0);
+    return true;
+  }
+  if (kind.startsWith("rename_conv:")) {
+    const convId = Number(kind.split(":")[1]);
+    await dbRun(cfg.db,
+      "UPDATE chat_conversations SET title=? WHERE id=? AND user_id=?",
+      truncateText(text.trim(), 60), convId, user.telegram_id);
+    await clearPending(cfg, user.telegram_id);
+    await showConversation(cfg, chatId, user, convId);
+    return true;
+  }
+  if (kind === "image_prompt") {
+    await clearPending(cfg, user.telegram_id);
+    await processImageGen(cfg, user, chatId, text.trim());
+    return true;
+  }
+  return false;
+}
+
+async function handleMessage(cfg, msg) {
+  const chatId = msg.chat.id;
+  const fromId = msg.from?.id;
+  if (!fromId || msg.chat.type !== "private") return;
+  const user = await getUser(cfg, fromId);
+  if (!user) {
+    await tgSend(cfg, chatId,
+      `سلام! این ربات خصوصی است.\n\nآیدی عددی تلگرام تو: \`${fromId}\`\nاین عدد را برای مالک بفرست تا مجازت کند.`);
+    return;
+  }
+  if (!Number(user.enabled)) {
+    await tgSend(cfg, chatId, "دسترسی تو غیرفعال شده است.");
+    return;
+  }
+  await dbRun(cfg.db, "UPDATE chat_users SET last_seen_at=? WHERE telegram_id=?",
+    nowSec(), fromId);
+
+  const text = (msg.text || "").trim();
+  if (text === "/start" || text === "/menu") {
+    await clearPending(cfg, fromId);
+    await showHome(cfg, chatId, user);
+    return;
+  }
+  if (text === "/cancel") {
+    await clearPending(cfg, fromId);
+    await showHome(cfg, chatId, user);
+    return;
+  }
+  if (text === "/new") {
+    await createConversation(cfg, fromId);
+    await tgSend(cfg, chatId, "🆕 گفت‌وگوی جدید شروع شد. پیامت را بفرست.",
+      mainMenu(user));
+    return;
+  }
+
+  if (text && await handlePendingText(cfg, user, chatId, text, msg.message_id)) return;
+
+  let media = null;
+  if (msg.photo?.length) {
+    const largest = msg.photo[msg.photo.length - 1];
+    media = { media_kind: "photo", file_id: largest.file_id, mime: "image/jpeg",
+      file_size: largest.file_size || 0, file_name: "" };
+  } else if (msg.document) {
+    media = { media_kind: "document", file_id: msg.document.file_id,
+      mime: msg.document.mime_type || "",
+      file_size: msg.document.file_size || 0,
+      file_name: msg.document.file_name || "" };
+  } else if (msg.voice) {
+    media = { media_kind: "voice", file_id: msg.voice.file_id,
+      mime: msg.voice.mime_type || "audio/ogg",
+      file_size: msg.voice.file_size || 0, file_name: "" };
+  } else if (msg.audio) {
+    media = { media_kind: "audio", file_id: msg.audio.file_id,
+      mime: msg.audio.mime_type || "audio/mpeg",
+      file_size: msg.audio.file_size || 0,
+      file_name: msg.audio.file_name || "" };
+  }
+
+  if (!text && !media) {
+    await tgSend(cfg, chatId,
+      "این نوع پیام پشتیبانی نمی‌شود. متن، عکس، فایل یا پیام صوتی بفرست.",
+      mainMenu(user));
+    return;
+  }
+  if (media && media.file_size > MAX_MEDIA_BYTES) {
+    await tgSend(cfg, chatId, "❌ حجم فایل بیشتر از ۲۰ مگابایت است و نمی‌توانم پردازشش کنم.");
+    return;
+  }
+  await processChat(cfg, user, chatId, media
+    ? { kind: "chat", text: (msg.caption || "").trim(), ...media }
+    : { kind: "chat", text });
+}
+
+/** Translate shared callback data (identical to chatbot/main.py) to the
+ *  internal dispatch tokens used below. */
+export function translateCallback(data) {
+  const parts = String(data || "").split(":");
+  const [a, b, c, d] = parts;
+  const capCode = { tx: "tx", im: "im", fi: "fi", vo: "vo", se: "se", ig: "ig" };
+  switch (a) {
+    case "home": return "h";
+    case "newconv": return "nc";
+    case "cancel": return "x";
+    case "noop": return "noop";
+    case "stats": return "st";
+    case "profile": return "pf";
+    case "settings": return "se";
+    case "imggen": return "ig";
+    case "convs": return `cl:${b || 0}`;
+    case "conv":
+      return { o: `co:${c}`, r: `crn:${c}`, d: `cdel:${c}`, dy: `cdelY:${c}` }[b] || "h";
+    case "models": return `ml:${b || 0}`;
+    case "model":
+      if (!b || /^\d+$/.test(b)) return `mdt:${b}`;
+      return {
+        t: `mtg:${c}`, up: `mup:${c}`, dn: `mdn:${c}`,
+        cap: `mcap:${c}:${capCode[d] || d}`, test: `mtest:${c}`,
+        igt: `mtestg:${c}`, igty: `mtestgY:${c}`, ren: `mrn:${c}`,
+        d: `mdel:${c}`, dy: `mdelY:${c}`,
+      }[b] || "h";
+    case "providers": return `pv:${b || 0}`;
+    case "prov":
+      if (b === "add") return "pva";
+      if (/^\d+$/.test(b || "")) return `pvd:${b}`;
+      return {
+        t: `pve:${c}`, base: `pvb:${c}`, key: `pvk:${c}`,
+        models: `pvm:${c}`, manual: `pmanual:${c}`,
+        d: `pvdel:${c}`, dy: `pvdelY:${c}`,
+      }[b] || "h";
+    case "pm":
+      return { t: `pmt:${c}:${d}`, p: `pm:${c}:${d}`, ok: `pmdone:${c}` }[b] || "h";
+    case "users": return `us:${b || 0}`;
+    case "user":
+      if (b === "add") return "usa";
+      if (/^\d+$/.test(b || "")) return `usd:${b}`;
+      return { t: `ust:${c}`, am: `usm:${c}`, d: `usdel:${c}`, dy: `usdelY:${c}` }[b] || "h";
+    case "selmodel": return `sel:${b || 0}`;
+    case "sel": return b === "auto" ? "sela" : `selm:${b}`;
+    case "retry": return `rt:${b}`;
+    case "media": return b === "go" ? `msw:${c}` : `mcan:${c}`;
+    default: return data;
+  }
+}
+
+async function handleCallback(cfg, query) {
+  const chatId = query.message?.chat?.id;
+  const messageId = query.message?.message_id;
+  const fromId = query.from?.id;
+  const data = translateCallback(query.data || "");
+  if (!chatId || !fromId) return;
+  const user = await getUser(cfg, fromId);
+  if (!user || !Number(user.enabled)) {
+    await answerCallback(cfg, query.id, "دسترسی نداری.");
+    return;
+  }
+  await answerCallback(cfg, query.id);
+  const isOwner = Number(user.is_owner) === 1;
+  const ownerOnly = async () => {
+    if (isOwner) return false;
+    await tgSend(cfg, chatId, "این بخش فقط برای مالک است.");
+    return true;
+  };
+  const [head, arg1, arg2] = data.split(":");
+  const n1 = Number(arg1);
+
+  switch (head) {
+    case "h":
+      await clearPending(cfg, fromId);
+      return showHome(cfg, chatId, user, messageId);
+    case "x":
+      await clearPending(cfg, fromId);
+      return showHome(cfg, chatId, user, messageId);
+    case "noop":
+      return;
+    case "nc": {
+      await createConversation(cfg, fromId);
+      return showScreen(cfg, chatId,
+        "# 🆕 گفت‌وگوی جدید\n\nپیامت را بفرست.", mainMenu(user), messageId);
+    }
+    case "cl": return showConversations(cfg, chatId, user, n1 || 0, messageId);
+    case "co": return showConversation(cfg, chatId, user, n1, messageId);
+    case "crn":
+      await setPending(cfg, fromId, `rename_conv:${n1}`, {});
+      return showScreen(cfg, chatId, "نام جدید گفت‌وگو را بفرست.",
+        kb([cancelRow()]), messageId);
+    case "cdel":
+      return showScreen(cfg, chatId, "این گفت‌وگو و همه پیام‌هایش حذف شود؟",
+        kb([[btn("🗑️ بله، حذف کن", CB.convDelYes(n1)), btn("✖️ لغو", CB.convOpen(n1))]]),
+        messageId);
+    case "cdelY": {
+      await dbRun(cfg.db,
+        "DELETE FROM chat_messages WHERE conversation_id IN " +
+        "(SELECT id FROM chat_conversations WHERE id=? AND user_id=?)", n1, fromId);
+      await dbRun(cfg.db,
+        "DELETE FROM chat_conversations WHERE id=? AND user_id=?", n1, fromId);
+      if (Number(user.active_conversation_id) === n1) {
+        await dbRun(cfg.db,
+          "UPDATE chat_users SET active_conversation_id=NULL WHERE telegram_id=?", fromId);
+      }
+      return showConversations(cfg, chatId, user, 0, messageId);
+    }
+    case "st":
+      return showPhase3(cfg, chatId, user, messageId,
+        isOwner ? "📊 آمار کلی" : "📊 آمار من");
+    case "pf":
+      return showPhase3(cfg, chatId, user, messageId, "🧠 پروفایل من");
+    case "se":
+      if (await ownerOnly()) return;
+      return showScreen(cfg, chatId,
+        "# ⚙️ تنظیمات\n\nتنظیمات مدل‌ها و کاربرها از همان بخش‌ها انجام می‌شود. تنظیمات بیشتر در مرحله ۳ اضافه می‌شود.",
+        kb([[btn("🤖 مدل‌ها", CB.models), btn("👥 کاربرهای مجاز", CB.users(0))], homeRow()]),
+        messageId);
+    case "ig":
+      await setPending(cfg, fromId, "image_prompt", {});
+      return showScreen(cfg, chatId,
+        "# 🎨 ساخت عکس\n\nتوضیح عکسی را که می‌خواهی بفرست.",
+        kb([cancelRow()]), messageId);
+    case "sel":
+      if (!isOwner && !Number(user.allow_manual)) {
+        return tgSend(cfg, chatId, "انتخاب دستی مدل برای تو فعال نیست.");
+      }
+      return showSelectModel(cfg, chatId, user, n1 || 0, messageId);
+    case "sela":
+      await dbRun(cfg.db,
+        "UPDATE chat_users SET mode='auto', selected_model_id=NULL WHERE telegram_id=?",
+        fromId);
+      user.mode = "auto"; user.selected_model_id = null;
+      return showSelectModel(cfg, chatId, user, 0, messageId);
+    case "selm": {
+      if (!isOwner && !Number(user.allow_manual)) {
+        return tgSend(cfg, chatId, "انتخاب دستی مدل برای تو فعال نیست.");
+      }
+      await dbRun(cfg.db,
+        "UPDATE chat_users SET mode='manual', selected_model_id=? WHERE telegram_id=?",
+        n1, fromId);
+      user.mode = "manual"; user.selected_model_id = n1;
+      return showSelectModel(cfg, chatId, user, 0, messageId);
+    }
+    case "rt": {
+      const req = await dbFirst(cfg.db,
+        "SELECT * FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
+      if (!req) return tgSend(cfg, chatId, "این درخواست پیدا نشد.");
+      const payload = JSON.parse(req.payload || "{}");
+      if (payload.kind === "image_gen") {
+        return processImageGen(cfg, user, chatId, payload.prompt || "", n1);
+      }
+      payload.request_id = n1;
+      return processChat(cfg, user, chatId, payload);
+    }
+    case "msw": {
+      const req = await dbFirst(cfg.db,
+        "SELECT * FROM chat_requests WHERE id=? AND user_id=?", n1, fromId);
+      if (!req) return tgSend(cfg, chatId, "این درخواست پیدا نشد.");
+      const payload = JSON.parse(req.payload || "{}");
+      const models = await listModels(cfg);
+      const capKind = { photo: "image", document: "file", voice: "voice",
+        audio: "voice" }[payload.media_kind];
+      const { ready } = orderCandidates(models, user,
+        { cap: capKind, nowSec: nowSec() });
+      if (!ready.length) {
+        return tgSend(cfg, chatId,
+          `هیچ مدل آماده‌ای ${MEDIA_FA[capKind] || ""} را پشتیبانی نمی‌کند.`);
+      }
+      payload.forced_model_id = ready[0].id;
+      payload.request_id = n1;
+      await dbRun(cfg.db,
+        "UPDATE chat_requests SET status='processing', payload=?, updated_at=? WHERE id=?",
+        JSON.stringify(payload), nowSec(), n1);
+      return processChat(cfg, user, chatId, payload);
+    }
+    case "mcan": {
+      await dbRun(cfg.db,
+        "UPDATE chat_requests SET status='cancelled', updated_at=? WHERE id=? AND user_id=?",
+        nowSec(), n1, fromId);
+      return showScreen(cfg, chatId,
+        "لغو شد. می‌توانی متنت را بنویسی.", mainMenu(user), messageId);
+    }
+  }
+
+  // Owner-only management below.
+  if (await ownerOnly()) return;
+  switch (head) {
+    case "md": return showModelsHome(cfg, chatId, messageId);
+    case "pv": return showProviders(cfg, chatId, n1 || 0, messageId);
+    case "pva":
+      await setPending(cfg, fromId, "add_provider_name", {});
+      return showScreen(cfg, chatId,
+        "# ➕ افزودن ارائه‌دهنده\n\nاسم ارائه‌دهنده را بفرست (مثلاً اسم سرویس API).",
+        kb([cancelRow()]), messageId);
+    case "pvd": return showProvider(cfg, chatId, n1, messageId);
+    case "pve": {
+      await dbRun(cfg.db,
+        "UPDATE chat_providers SET enabled=1-enabled WHERE id=?", n1);
+      return showProvider(cfg, chatId, n1, messageId);
+    }
+    case "pvk":
+      await setPending(cfg, fromId, `edit_provider_key:${n1}`, {});
+      return showScreen(cfg, chatId,
+        "کلید API جدید را بفرست. پیامش بلافاصله حذف می‌شود.",
+        kb([cancelRow()]), messageId);
+    case "pvb":
+      await setPending(cfg, fromId, `edit_provider_base:${n1}`, {});
+      return showScreen(cfg, chatId, "آدرس پایه جدید (base_url) را بفرست.",
+        kb([cancelRow()]), messageId);
+    case "pvm": {
+      const provider = await dbFirst(cfg.db,
+        "SELECT * FROM chat_providers WHERE id=?", n1);
+      if (provider) await startProviderModelsFlow(cfg, chatId, fromId, provider, messageId);
+      return;
+    }
+    case "pvdel":
+      return showScreen(cfg, chatId,
+        "ارائه‌دهنده و همه مدل‌هایش حذف شود؟",
+        kb([[btn("🗑️ بله، حذف کن", CB.providerDelYes(n1)),
+             btn("✖️ لغو", CB.provider(n1))]]), messageId);
+    case "pvdelY":
+      await dbRun(cfg.db, "DELETE FROM chat_models WHERE provider_id=?", n1);
+      await dbRun(cfg.db, "DELETE FROM chat_providers WHERE id=?", n1);
+      return showProviders(cfg, chatId, 0, messageId);
+    case "pm":
+      return showProviderModelsPage(cfg, chatId, fromId, n1, Number(arg2) || 0, messageId);
+    case "pmt": {
+      const pending = await getPending(cfg, fromId);
+      if (!pending || pending.kind !== `provider_models:${n1}`) {
+        return showProvider(cfg, chatId, n1, messageId);
+      }
+      const idx = Number(arg2);
+      const selected = new Set(pending.data.selected || []);
+      if (selected.has(idx)) selected.delete(idx); else selected.add(idx);
+      pending.data.selected = [...selected];
+      await setPending(cfg, fromId, pending.kind, pending.data);
+      return showProviderModelsPage(cfg, chatId, fromId, n1,
+        Math.floor(idx / 10), messageId);
+    }
+    case "pmdone": {
+      const pending = await getPending(cfg, fromId);
+      if (!pending || pending.kind !== `provider_models:${n1}`) {
+        return showProvider(cfg, chatId, n1, messageId);
+      }
+      let added = 0;
+      const pendingIds = pending.data.models || pending.data.ids || [];
+      for (const idx of pending.data.selected || []) {
+        const modelId = pendingIds[idx];
+        if (modelId && !(pending.data.existing || []).includes(modelId)) {
+          await addModelRow(cfg, n1, modelId);
+          added++;
+        }
+      }
+      await clearPending(cfg, fromId);
+      await tgSend(cfg, chatId, `✅ ${faNum(added)} مدل اضافه شد.`);
+      return showProvider(cfg, chatId, n1);
+    }
+    case "pmanual":
+      await setPending(cfg, fromId, `add_model_manual:${n1}`, {});
+      return showScreen(cfg, chatId, "شناسه مدل (model_id) را بفرست.",
+        kb([cancelRow()]), messageId);
+    case "ml": return showModelsList(cfg, chatId, n1 || 0, messageId);
+    case "mdt": return showModel(cfg, chatId, n1, messageId);
+    case "mtg":
+      await dbRun(cfg.db, "UPDATE chat_models SET enabled=1-enabled WHERE id=?", n1);
+      return showModel(cfg, chatId, n1, messageId);
+    case "mup":
+    case "mdn": {
+      const model = await dbFirst(cfg.db,
+        "SELECT id, priority FROM chat_models WHERE id=?", n1);
+      if (model) {
+        const neighbor = await dbFirst(cfg.db,
+          head === "mup"
+            ? `SELECT id, priority FROM chat_models WHERE priority<?
+               ORDER BY priority DESC LIMIT 1`
+            : `SELECT id, priority FROM chat_models WHERE priority>?
+               ORDER BY priority ASC LIMIT 1`,
+          model.priority);
+        if (neighbor) {
+          await dbRun(cfg.db, "UPDATE chat_models SET priority=? WHERE id=?",
+            neighbor.priority, model.id);
+          await dbRun(cfg.db, "UPDATE chat_models SET priority=? WHERE id=?",
+            model.priority, neighbor.id);
+        }
+      }
+      return showModel(cfg, chatId, n1, messageId);
+    }
+    case "mcap": {
+      const cap = capByCode(arg2);
+      if (cap) {
+        await dbRun(cfg.db,
+          `UPDATE chat_models SET ${CAP_COLUMN[cap[1]]}=1-${CAP_COLUMN[cap[1]]} WHERE id=?`,
+          n1);
+      }
+      return showModel(cfg, chatId, n1, messageId);
+    }
+    case "mtest": return runCapabilityTests(cfg, chatId, n1, messageId);
+    case "mtestg":
+      return showScreen(cfg, chatId,
+        "تست ساخت عکس سهمیه مصرف می‌کند. ادامه بدهم؟",
+        kb([[btn("🎨 بله، تست کن", CB.modelTestGenYes(n1)),
+             btn("✖️ لغو", CB.model(n1))]]), messageId);
+    case "mtestgY": return runImageGenTest(cfg, chatId, n1);
+    case "mrn":
+      await setPending(cfg, fromId, `edit_model_name:${n1}`, {});
+      return showScreen(cfg, chatId, "نام نمایشی جدید مدل را بفرست.",
+        kb([cancelRow()]), messageId);
+    case "mdel":
+      return showScreen(cfg, chatId, "این مدل حذف شود؟",
+        kb([[btn("🗑️ بله، حذف کن", CB.modelDelYes(n1)),
+             btn("✖️ لغو", CB.model(n1))]]), messageId);
+    case "mdelY":
+      await dbRun(cfg.db, "DELETE FROM chat_models WHERE id=?", n1);
+      return showModelsList(cfg, chatId, 0, messageId);
+    case "us": return showUsers(cfg, chatId, n1 || 0, messageId);
+    case "usa":
+      await setPending(cfg, fromId, "add_user", {});
+      return showScreen(cfg, chatId,
+        "# ➕ افزودن کاربر\n\nآیدی عددی تلگرام کاربر را بفرست (فقط عدد). اگر نمی‌داند، از او بخواه به ربات پیام بدهد؛ ربات آیدی‌اش را نشانش می‌دهد.",
+        kb([cancelRow()]), messageId);
+    case "usd": return showUserDetail(cfg, chatId, n1, messageId);
+    case "ust":
+      await dbRun(cfg.db,
+        "UPDATE chat_users SET enabled=1-enabled WHERE telegram_id=? AND is_owner=0", n1);
+      return showUserDetail(cfg, chatId, n1, messageId);
+    case "usm":
+      await dbRun(cfg.db,
+        "UPDATE chat_users SET allow_manual=1-allow_manual WHERE telegram_id=?", n1);
+      return showUserDetail(cfg, chatId, n1, messageId);
+    case "usdel":
+      return showScreen(cfg, chatId, `کاربر ${n1} حذف شود؟`,
+        kb([[btn("🗑️ بله، حذف کن", CB.userDelYes(n1)),
+             btn("✖️ لغو", CB.user(n1))]]), messageId);
+    case "usdelY":
+      await dbRun(cfg.db,
+        "DELETE FROM chat_users WHERE telegram_id=? AND is_owner=0", n1);
+      return showUsers(cfg, chatId, 0, messageId);
+    default:
+      return showHome(cfg, chatId, user, messageId);
+  }
+}
+
+async function processUpdate(cfg, update) {
+  await ensureSchema(cfg.db);
+  const updateId = Number(update.update_id) || 0;
+  if (updateId) {
+    const last = Number(await getState(cfg.db, "last_update_id")) || 0;
+    if (updateId <= last) return;
+    await setState(cfg.db, "last_update_id", updateId);
+  }
+  if (update.message) await handleMessage(cfg, update.message);
+  else if (update.callback_query) await handleCallback(cfg, update.callback_query);
+}
+
+// ------------------------------------------------------------------- failover
+
+async function runCron(cfg) {
+  await ensureSchema(cfg.db);
+  await ensureOwner(cfg);
+  const heartbeatAt = await getState(cfg.db, "heartbeat_at");
+  const mode = (await getState(cfg.db, "active_mode")) || "primary";
+  const decision = failoverDecision({
+    now: nowSec(), heartbeatAt, mode, threshold: cfg.failoverAfter,
+  });
+  if (decision !== "takeover") return; // idle, or primary reclaims itself
+  if (!cfg.backupUrl || cfg.backupUrl.includes("REPLACE_ME")) return;
+  await tg(cfg, "setWebhook", {
+    url: `${cfg.backupUrl}/webhook`,
+    secret_token: cfg.webhookSecret || undefined,
+    allowed_updates: ["message", "callback_query"],
+    drop_pending_updates: false,
+  });
+  await setState(cfg.db, "active_mode", "backup");
+  await notifyOwner(cfg,
+    "🟡 سرور اصلی چت‌بات در دسترس نیست؛ پشتیبان روی Cloudflare فعال شد.");
+}
+
+function timingSafeEqual(a, b) {
+  const ea = new TextEncoder().encode(String(a));
+  const eb = new TextEncoder().encode(String(b));
+  let diff = ea.length ^ eb.length;
+  for (let i = 0; i < Math.min(ea.length, eb.length); i++) diff |= ea[i] ^ eb[i];
+  return diff === 0;
+}
+
+// --------------------------------------------------------------------- worker
+
+export default {
+  async fetch(request, env, ctx) {
+    const cfg = getConfig(env);
+    const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, service: "chatbot-backup" });
+    }
+    if (url.pathname === "/webhook" && request.method === "POST") {
+      const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+      if (!cfg.webhookSecret || !timingSafeEqual(secret, cfg.webhookSecret)) {
+        return new Response("forbidden", { status: 403 });
+      }
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("bad request", { status: 400 });
+      }
+      if (cfg.queue) {
+        await cfg.queue.send(update);
+      } else {
+        ctx.waitUntil(processUpdate(cfg, update).catch(() => {}));
+      }
+      return new Response("ok");
+    }
+    return new Response("not found", { status: 404 });
+  },
+
+  async scheduled(event, env, ctx) {
+    const cfg = getConfig(env);
+    ctx.waitUntil(runCron(cfg).catch(() => {}));
+  },
+
+  async queue(batch, env) {
+    const cfg = getConfig(env);
+    for (const message of batch.messages) {
+      try {
+        await processUpdate(cfg, message.body);
+      } catch (err) {
+        // Dedupe state is written before processing, so a queue retry would
+        // be skipped anyway; ack to avoid poison-message loops. Never log
+        // payloads (they may contain provider keys in flow messages).
+        console.error("chatbot queue error:", String(err?.message || err).slice(0, 200));
+      }
+      message.ack();
+    }
+  },
+};

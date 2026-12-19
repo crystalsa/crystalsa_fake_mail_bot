@@ -1,0 +1,2645 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+crystalsa AI chatbot — primary (Wispbyte) side.
+
+Separate Telegram bot/process beside the email bot. Python stdlib only.
+State lives in the shared Cloudflare D1 database (chat_* tables) so the
+Cloudflare Worker backup (chatbot-backup-worker/) can take over by webhook
+when this primary's heartbeat goes stale, and hand back when it returns.
+
+Secrets come only from environment variables; provider API keys are stored
+encrypted in D1 (ChaCha20 + HMAC-SHA256, see encrypt_secret) and are never
+displayed or logged. Importing this module needs no env and no network.
+"""
+import base64
+import hashlib
+import hmac
+import html
+import http.client
+import io
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+import zlib
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
+CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+MAX_TG_LEN = 3900
+RICH_MAX_LEN = 28000
+PROGRESS_DEADLINE = 20          # s: first token, then no-progress gap
+OVERALL_CAP = 300               # s per model attempt (streaming)
+NONSTREAM_CAP = 120             # s per model attempt (non-streaming)
+PENDING_TTL = 15 * 60
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_FILE_TEXT_CHARS = 60000
+SYSTEM_PROMPT = ("تو یک دستیار هوش مصنوعی فارسی‌زبان هستی. دقیق، مفید و "
+                 "روشن جواب بده؛ اگر سؤال فارسی است فارسی جواب بده.")
+CAP_COLUMNS = {"tx": "cap_text", "im": "cap_image", "fi": "cap_file",
+               "vo": "cap_voice", "se": "cap_search", "ig": "cap_image_gen"}
+CAP_LABELS = {"tx": "متن", "im": "عکس", "fi": "فایل", "vo": "صوت",
+              "se": "جست‌وجو", "ig": "ساخت عکس"}
+MEDIA_CAP = {"photo": "cap_image", "document": "cap_file",
+             "voice": "cap_voice", "audio": "cap_voice"}
+MEDIA_LABEL = {"photo": "عکس", "document": "فایل", "voice": "پیام صوتی",
+               "audio": "پیام صوتی"}
+MEDIA_DEFAULT_PROMPT = {
+    "photo": "این عکس را توضیح بده.",
+    "document": "این فایل را بررسی کن و خلاصه‌اش را بگو.",
+    "voice": "این پیام صوتی را گوش کن و به آن پاسخ بده.",
+    "audio": "این پیام صوتی را گوش کن و به آن پاسخ بده.",
+}
+TEXT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py",
+             ".js", ".ts", ".java", ".c", ".cpp", ".h", ".css", ".log",
+             ".yaml", ".yml", ".toml", ".ini", ".sh", ".sql", ".rtf"}
+# 1x1 white PNG, used only for the image-capability test.
+TINY_PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+                "Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+
+
+# ------------------------------------------------------------------ helpers
+
+def esc(text):
+    return html.escape(str(text if text is not None else ""), quote=False)
+
+
+def fa_digits(value):
+    return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def chunk_text(text, limit=MAX_TG_LEN):
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text] if text else []
+    chunks, rest = [], text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip("\n ")
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+def paginate(total, page, per_page):
+    total_pages = max(1, (int(total) + per_page - 1) // per_page)
+    page = min(max(0, int(page or 0)), total_pages - 1)
+    return page, total_pages, page * per_page
+
+
+def page_nav(page, total_pages, prefix):
+    """Prev/next row; callback '<prefix><page>'. Empty when one page."""
+    if total_pages <= 1:
+        return []
+    row = []
+    if page > 0:
+        row.append({"text": "⬅️ قبلی", "callback_data": "%s%d" % (prefix, page - 1)})
+    row.append({"text": "%s از %s" % (fa_digits(page + 1), fa_digits(total_pages)),
+                "callback_data": "noop"})
+    if page < total_pages - 1:
+        row.append({"text": "بعدی ➡️", "callback_data": "%s%d" % (prefix, page + 1)})
+    return [row]
+
+
+def _gregorian_to_jalali(gy, gm, gd):
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100
+            + (gy2 + 399) // 400 + gd + g_d_m[gm - 1])
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm, jd = 1 + days // 31, 1 + days % 31
+    else:
+        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def fa_date(unix_ts):
+    try:
+        t = time.gmtime(int(unix_ts) + 3 * 3600 + 30 * 60)  # Tehran
+        jy, jm, jd = _gregorian_to_jalali(t.tm_year, t.tm_mon, t.tm_mday)
+        return fa_digits("%04d/%02d/%02d" % (jy, jm, jd))
+    except Exception:
+        return ""
+
+
+def valid_base_url(url):
+    url = str(url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return url
+    return ""
+
+
+def short_error(text, limit=160):
+    text = re.sub(r"(?i)(bearer|api[_-]?key|authorization)[^\s,;]*",
+                  r"\1 …", str(text or ""))
+    text = re.sub(r"sk-[A-Za-z0-9_\-]{8,}", "sk-…", text)
+    return text.strip()[:limit]
+
+
+# ------------------------------------------------------------------- crypto
+# Shared with the backup Worker: key material = CHATBOT_ENCRYPTION_KEY or the
+# bot token; enc_key=SHA256('chatbot-enc-v1:'+material),
+# mac_key=SHA256('chatbot-mac-v1:'+material); ChaCha20, 12-byte nonce,
+# counter 0; stored 'v1.<nonce_b64>.<ct_b64>.<tag_b64>' with
+# tag=HMAC-SHA256(mac_key, nonce||ciphertext).
+
+def _rotl(v, c):
+    return ((v << c) | (v >> (32 - c))) & 0xFFFFFFFF
+
+
+def _quarter_round(x, a, b, c, d):
+    x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl(x[d] ^ x[a], 16)
+    x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl(x[b] ^ x[c], 12)
+    x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl(x[d] ^ x[a], 8)
+    x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl(x[b] ^ x[c], 7)
+
+
+def chacha20_block(key, nonce, counter=0):
+    consts = b"expand 32-byte k"
+    state = list(struct.unpack("<4I", consts) + struct.unpack("<8I", key)
+                 + (counter,) + struct.unpack("<3I", nonce))
+    work = list(state)
+    for _ in range(10):
+        _quarter_round(work, 0, 4, 8, 12)
+        _quarter_round(work, 1, 5, 9, 13)
+        _quarter_round(work, 2, 6, 10, 14)
+        _quarter_round(work, 3, 7, 11, 15)
+        _quarter_round(work, 0, 5, 10, 15)
+        _quarter_round(work, 1, 6, 11, 12)
+        _quarter_round(work, 2, 7, 8, 13)
+        _quarter_round(work, 3, 4, 9, 14)
+    out = [(work[i] + state[i]) & 0xFFFFFFFF for i in range(16)]
+    return struct.pack("<16I", *out)
+
+
+def chacha20_xor(key, nonce, data, counter=0):
+    out = bytearray()
+    for offset in range(0, len(data), 64):
+        block = chacha20_block(key, nonce, counter)
+        counter += 1
+        chunk = data[offset:offset + 64]
+        out.extend(b ^ block[i] for i, b in enumerate(chunk))
+    return bytes(out)
+
+
+def _secret_keys(material):
+    material = str(material or "")
+    enc = hashlib.sha256(("chatbot-enc-v1:" + material).encode()).digest()
+    mac = hashlib.sha256(("chatbot-mac-v1:" + material).encode()).digest()
+    return enc, mac
+
+
+def encrypt_secret(material, plaintext, nonce=None):
+    enc_key, mac_key = _secret_keys(material)
+    nonce = nonce if nonce is not None else os.urandom(12)
+    ct = chacha20_xor(enc_key, nonce, str(plaintext).encode("utf-8"))
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    b64 = lambda b: base64.b64encode(b).decode("ascii")  # noqa: E731
+    return "v1.%s.%s.%s" % (b64(nonce), b64(ct), b64(tag))
+
+
+def decrypt_secret(material, stored):
+    parts = str(stored or "").split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        raise ValueError("bad stored secret format")
+    nonce = base64.b64decode(parts[1])
+    ct = base64.b64decode(parts[2])
+    tag = base64.b64decode(parts[3])
+    enc_key, mac_key = _secret_keys(material)
+    expect = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(expect, tag):
+        raise ValueError("secret tag mismatch")
+    return chacha20_xor(enc_key, nonce, ct).decode("utf-8")
+
+
+# ------------------------------------------------------- markdown -> rich
+
+def _inline_rich(text):
+    """Escape, then apply inline markdown (code first, then links/bold/em)."""
+    placeholders = []
+
+    def stash(html_text):
+        placeholders.append(html_text)
+        return "\x00%d\x00" % (len(placeholders) - 1)
+
+    text = re.sub(r"`([^`\n]+)`",
+                  lambda m: stash("<code>%s</code>" % esc(m.group(1))), text)
+    text = esc(text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+                  r'<a href="\2">\1</a>', text)
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"__([^_\n]+)__", r"<b>\1</b>", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", text)
+    text = re.sub(r"(?<!_)_([^_\n]+)_(?!_)", r"<i>\1</i>", text)
+    for i, html_text in enumerate(placeholders):
+        text = text.replace("\x00%d\x00" % i, html_text)
+    return text
+
+
+def markdown_to_rich(text):
+    """Markdown-lite -> Telegram Rich HTML. Everything else is escaped."""
+    lines = str(text or "").replace("\r\n", "\n").split("\n")
+    out, para, list_tag = [], [], None
+
+    def flush_para():
+        if para:
+            out.append("<p>%s</p>" % "<br>".join(_inline_rich(l) for l in para))
+            del para[:]
+
+    def flush_list():
+        nonlocal list_tag
+        if list_tag:
+            out.append("</%s>" % list_tag)
+            list_tag = None
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        fence = re.match(r"^```(\w*)\s*$", line.strip())
+        if fence:
+            flush_para(); flush_list()
+            code = []
+            i += 1
+            while i < len(lines) and not re.match(r"^```\s*$", lines[i].strip()):
+                code.append(lines[i]); i += 1
+            out.append("<pre>%s</pre>" % esc("\n".join(code)))
+            i += 1
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)$", line.strip())
+        if heading:
+            flush_para(); flush_list()
+            level = min(len(heading.group(1)) + 1, 6)
+            out.append("<h%d>%s</h%d>" % (level, _inline_rich(heading.group(2)),
+                                          level))
+            i += 1
+            continue
+        item = re.match(r"^\s*[-*+]\s+(.*)$", line)
+        numbered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
+        if item or numbered:
+            flush_para()
+            want = "ul" if item else "ol"
+            if list_tag != want:
+                flush_list()
+                out.append("<%s>" % want)
+                list_tag = want
+            out.append("<li>%s</li>" % _inline_rich((item or numbered).group(1)))
+            i += 1
+            continue
+        if not line.strip():
+            flush_para(); flush_list()
+            i += 1
+            continue
+        flush_list()
+        para.append(line.strip())
+        i += 1
+    flush_para(); flush_list()
+    return "".join(out)
+
+
+def screen_to_rich(html_text):
+    body = str(html_text or "").replace("\n", "<br>")
+    return "<p>%s</p>" % body
+
+
+# ------------------------------------------------------------ pure decisions
+
+def classify_error(status, message="", retry_after=None):
+    """-> (kind, cooldown_seconds, short_reason_fa)."""
+    msg = str(message or "").lower()
+    if status == 429 or "rate limit" in msg or "quota" in msg \
+            or "insufficient" in msg:
+        cooldown = int(retry_after) if retry_after else 1800
+        return "quota", max(60, min(cooldown, 86400)), "سهمیه تمام شده"
+    if status in (401, 403):
+        return "auth", 86400, "کلید یا دسترسی رد شد"
+    if status == 404:
+        return "notfound", 86400, "مدل پیدا نشد"
+    if status is None and ("timeout" in msg or "timed out" in msg):
+        return "timeout", 300, "پاسخ نداد"
+    return "server", 300, "خطای سرور یا شبکه"
+
+
+def candidate_order(models, user, capability=None, now=None, forced_id=None):
+    """Order enabled models for an attempt.
+
+    models: dicts with priority/enabled/provider_enabled/cooldown_until and
+    cap_* flags. Returns (candidates, earliest_cooldown_until_or_None).
+    When every otherwise-usable model is in cooldown, candidates is empty
+    and the earliest expiry is returned (caller shows error + retry).
+    """
+    now = int(time.time()) if now is None else int(now)
+    usable = [m for m in models
+              if int(m.get("enabled") or 0) and int(m.get("provider_enabled", 1) or 0)]
+    if capability:
+        usable = [m for m in usable if int(m.get(capability) or 0)]
+    usable.sort(key=lambda m: (int(m.get("priority") or 0), int(m.get("id") or 0)))
+    if forced_id:
+        forced = [m for m in usable if int(m["id"]) == int(forced_id)]
+        usable = forced + [m for m in usable if int(m["id"]) != int(forced_id)]
+    elif user and user.get("mode") == "manual" and user.get("selected_model_id"):
+        sel = int(user["selected_model_id"])
+        chosen = [m for m in usable if int(m["id"]) == sel]
+        usable = chosen + [m for m in usable if int(m["id"]) != sel]
+    ready = [m for m in usable if int(m.get("cooldown_until") or 0) <= now]
+    if ready:
+        return ready, None
+    if usable:
+        return [], min(int(m.get("cooldown_until") or 0) for m in usable)
+    return [], None
+
+
+def summary_needed(message_count, total_chars):
+    return int(message_count) > 40 or int(total_chars) > 30000
+
+
+def pending_expired(expires_at, now=None):
+    now = int(time.time()) if now is None else int(now)
+    return int(expires_at or 0) <= now
+
+
+def estimate_pct(elapsed_ms, avg_latency_ms):
+    avg = int(avg_latency_ms or 0) or 15000
+    pct = int(100 * float(elapsed_ms) / float(avg))
+    return max(1, min(95, pct))
+
+
+def progress_bar(pct):
+    filled = max(0, min(10, int(round(pct / 10.0))))
+    return "█" * filled + "░" * (10 - filled)
+
+
+def status_text(model_name, pct):
+    return "🤖 <b>%s</b> در حال پاسخ…\n%s %s٪" % (
+        esc(model_name), progress_bar(pct), fa_digits(pct))
+
+
+def model_display(model):
+    return str(model.get("display_name") or model.get("model_id") or "مدل")
+
+
+# --------------------------------------------------------------- PDF (basic)
+
+def pdf_extract_text(data, limit=MAX_FILE_TEXT_CHARS):
+    """Best-effort text from FlateDecode streams (Tj / TJ operators)."""
+    texts = []
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data or b"",
+                             re.S):
+        raw = match.group(1)
+        try:
+            content = zlib.decompress(raw)
+        except Exception:
+            content = raw
+        for s in re.findall(rb"\((?:\\.|[^()\\])*\)\s*Tj", content):
+            texts.append(_pdf_unescape(s[1:s.rfind(b")")]))
+        for arr in re.findall(rb"\[(.*?)\]\s*TJ", content, re.S):
+            parts = re.findall(rb"\((?:\\.|[^()\\])*\)", arr)
+            texts.append("".join(_pdf_unescape(p[1:-1]) for p in parts))
+        if sum(len(t) for t in texts) > limit:
+            break
+    return "\n".join(t for t in texts if t.strip())[:limit]
+
+
+def _pdf_unescape(raw):
+    raw = raw.replace(b"\\(", b"(").replace(b"\\)", b")") \
+             .replace(b"\\\\", b"\\").replace(b"\\n", b"\n")
+    raw = re.sub(rb"\\([0-7]{1,3})",
+                 lambda m: bytes([int(m.group(1), 8) & 0xFF]), raw)
+    for enc in ("utf-8", "cp1256", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return ""
+
+
+def tiny_wav_b64():
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 800)  # 0.1s silence
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+# ----------------------------------------------------------------- callbacks
+# Short prefixes, numeric IDs only, always <= 64 bytes (tested).
+
+def cb_home():            return "home"
+def cb_new_conv():        return "newconv"
+def cb_convs(page):       return "convs:%d" % int(page)
+def cb_conv_open(cid):    return "conv:o:%d" % int(cid)
+def cb_conv_rename(cid):  return "conv:r:%d" % int(cid)
+def cb_conv_del(cid):     return "conv:d:%d" % int(cid)
+def cb_conv_del_yes(cid): return "conv:dy:%d" % int(cid)
+def cb_models(page):      return "models:%d" % int(page)
+def cb_model(mid):        return "model:%d" % int(mid)
+def cb_model_toggle(mid): return "model:t:%d" % int(mid)
+def cb_model_up(mid):     return "model:up:%d" % int(mid)
+def cb_model_down(mid):   return "model:dn:%d" % int(mid)
+def cb_model_cap(mid, cap): return "model:cap:%d:%s" % (int(mid), cap)
+def cb_model_test(mid):   return "model:test:%d" % int(mid)
+def cb_model_ig_test(mid): return "model:igt:%d" % int(mid)
+def cb_model_ig_test_yes(mid): return "model:igty:%d" % int(mid)
+def cb_model_rename(mid): return "model:ren:%d" % int(mid)
+def cb_model_del(mid):    return "model:d:%d" % int(mid)
+def cb_model_del_yes(mid): return "model:dy:%d" % int(mid)
+def cb_providers(page):   return "providers:%d" % int(page)
+def cb_provider(pid):     return "prov:%d" % int(pid)
+def cb_provider_add():    return "prov:add"
+def cb_provider_toggle(pid): return "prov:t:%d" % int(pid)
+def cb_provider_base(pid): return "prov:base:%d" % int(pid)
+def cb_provider_key(pid): return "prov:key:%d" % int(pid)
+def cb_provider_models(pid): return "prov:models:%d" % int(pid)
+def cb_provider_manual(pid): return "prov:manual:%d" % int(pid)
+def cb_provider_del(pid): return "prov:d:%d" % int(pid)
+def cb_provider_del_yes(pid): return "prov:dy:%d" % int(pid)
+def cb_pm_toggle(pid, idx): return "pm:t:%d:%d" % (int(pid), int(idx))
+def cb_pm_page(pid, page): return "pm:p:%d:%d" % (int(pid), int(page))
+def cb_pm_ok(pid):        return "pm:ok:%d" % int(pid)
+def cb_users(page):       return "users:%d" % int(page)
+def cb_user(uid):         return "user:%d" % int(uid)
+def cb_user_add():        return "user:add"
+def cb_user_toggle(uid):  return "user:t:%d" % int(uid)
+def cb_user_allow_manual(uid): return "user:am:%d" % int(uid)
+def cb_user_del(uid):     return "user:d:%d" % int(uid)
+def cb_user_del_yes(uid): return "user:dy:%d" % int(uid)
+def cb_select_page(page): return "selmodel:%d" % int(page)
+def cb_select_auto():     return "sel:auto"
+def cb_select(mid):       return "sel:%d" % int(mid)
+def cb_image_gen():       return "imggen"
+def cb_retry(rid):        return "retry:%d" % int(rid)
+def cb_media_go(rid):     return "media:go:%d" % int(rid)
+def cb_media_cancel(rid): return "media:cancel:%d" % int(rid)
+def cb_stats():           return "stats"
+def cb_profile():         return "profile"
+def cb_settings():        return "settings"
+def cb_cancel():          return "cancel"
+
+
+# -------------------------------------------------------------------- config
+
+def load_dotenv():
+    """Read KEY=VALUE from ../.env (repo root) then ./.env; env vars win."""
+    for path in (os.path.join(BASE_DIR, "..", ".env"),
+                 os.path.join(BASE_DIR, ".env")):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key, value = key.strip(), value.strip().strip('"').strip("'")
+                    if key and key not in os.environ:
+                        os.environ[key] = value
+        except OSError:
+            pass
+
+
+class Config:
+    def __init__(self, env=None):
+        if env is None:
+            load_dotenv()
+            env = os.environ
+        self.bot_token = (env.get("CHATBOT_BOT_TOKEN") or "").strip()
+        self.owner_id = int(env.get("OWNER_ID") or 0)
+        self.cf_api_token = (env.get("CF_API_TOKEN") or "").strip()
+        self.cf_account_id = (env.get("CF_ACCOUNT_ID") or "").strip()
+        self.cf_d1_database_id = (env.get("CF_D1_DATABASE_ID") or "").strip()
+        self.encryption_key = (env.get("CHATBOT_ENCRYPTION_KEY") or "").strip()
+        self.webhook_secret = (env.get("CHATBOT_WEBHOOK_SECRET") or "").strip()
+        self.heartbeat_seconds = 20
+        self.failover_after_seconds = max(
+            30, int(env.get("FAILOVER_AFTER_SECONDS") or 90))
+
+    @property
+    def key_material(self):
+        return self.encryption_key or self.bot_token
+
+    def missing(self):
+        out = []
+        if not self.bot_token: out.append("CHATBOT_BOT_TOKEN")
+        if not self.owner_id: out.append("OWNER_ID")
+        if not self.cf_api_token: out.append("CF_API_TOKEN")
+        if not self.cf_account_id: out.append("CF_ACCOUNT_ID")
+        if not self.cf_d1_database_id: out.append("CF_D1_DATABASE_ID")
+        return out
+
+
+class ApiError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def http_json(url, method="GET", body=None, headers=None, timeout=35):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "crystalsa-chatbot/1.0")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            payload = json.loads(e.read().decode("utf-8", "replace") or "{}")
+            errs = payload.get("errors") or []
+            detail = "; ".join(str(x.get("message", x)) for x in errs) or \
+                str(payload.get("description") or "")
+        except Exception:
+            pass
+        raise ApiError(detail or ("HTTP %s" % e.code), status=e.code)
+    except Exception as e:
+        raise ApiError(str(e))
+
+
+# ------------------------------------------------------------------ telegram
+
+class Telegram:
+    def __init__(self, token):
+        self.token = token
+
+    def call(self, method, payload=None, timeout=35):
+        url = TELEGRAM_API.format(token=self.token, method=method)
+        data = http_json(url, method="POST", body=payload or {}, timeout=timeout)
+        if not data.get("ok"):
+            raise ApiError(str(data.get("description") or "Telegram API error"))
+        return data.get("result")
+
+    def send(self, chat_id, text, keyboard=None):
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        if keyboard is not None:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        return self.call("sendMessage", payload)
+
+    def send_rich(self, chat_id, rich_html, keyboard=None):
+        payload = {"chat_id": chat_id,
+                   "rich_message": {"html": rich_html, "is_rtl": True,
+                                    "skip_entity_detection": True}}
+        if keyboard is not None:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        return self.call("sendRichMessage", payload)
+
+    def send_screen(self, chat_id, html_text, keyboard=None):
+        """Rich first, classic fallback."""
+        try:
+            return self.send_rich(chat_id, screen_to_rich(html_text), keyboard)
+        except Exception:
+            return self.send(chat_id, html_text, keyboard)
+
+    def edit(self, chat_id, message_id, text, keyboard=None):
+        payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+                   "parse_mode": "HTML", "disable_web_page_preview": True}
+        if keyboard is not None:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        try:
+            return self.call("editMessageText", payload)
+        except ApiError as e:
+            if "not modified" in str(e).lower():
+                return None
+            return self.send(chat_id, text, keyboard)
+
+    def delete(self, chat_id, message_id):
+        try:
+            self.call("deleteMessage",
+                      {"chat_id": chat_id, "message_id": message_id}, timeout=15)
+        except Exception:
+            pass
+
+    def answer(self, callback_id, text=None):
+        payload = {"callback_query_id": callback_id}
+        if text:
+            payload["text"] = text[:200]
+        try:
+            self.call("answerCallbackQuery", payload, timeout=15)
+        except Exception:
+            pass
+
+    def send_photo_bytes(self, chat_id, data, caption=None):
+        boundary = "----museChatBoundary7MA4YWxkTrZu0gW"
+        parts = [("--%s\r\nContent-Disposition: form-data; name=\"chat_id\""
+                  "\r\n\r\n%s\r\n" % (boundary, chat_id)).encode()]
+        if caption:
+            parts.append(("--%s\r\nContent-Disposition: form-data; "
+                          "name=\"caption\"\r\n\r\n%s\r\n"
+                          % (boundary, caption)).encode("utf-8"))
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"photo\"; "
+                      "filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n"
+                      % boundary).encode())
+        body = b"".join(parts) + data + ("\r\n--%s--\r\n" % boundary).encode()
+        url = TELEGRAM_API.format(token=self.token, method="sendPhoto")
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Content-Type": "multipart/form-data; boundary=%s" % boundary})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        if not payload.get("ok"):
+            raise ApiError(str(payload.get("description") or "sendPhoto failed"))
+        return payload.get("result")
+
+    def send_photo_url(self, chat_id, url, caption=None):
+        payload = {"chat_id": chat_id, "photo": url}
+        if caption:
+            payload["caption"] = caption
+        return self.call("sendPhoto", payload, timeout=60)
+
+    def download_file(self, file_id):
+        info = self.call("getFile", {"file_id": file_id}, timeout=30) or {}
+        path = info.get("file_path") or ""
+        size = int(info.get("file_size") or 0)
+        if not path:
+            raise ApiError("file_path missing")
+        if size > MAX_MEDIA_BYTES:
+            raise ApiError("file too large")
+        url = "https://api.telegram.org/file/bot%s/%s" % (self.token, path)
+        with urllib.request.urlopen(url, timeout=120) as resp:
+            data = resp.read(MAX_MEDIA_BYTES + 1)
+        if len(data) > MAX_MEDIA_BYTES:
+            raise ApiError("file too large")
+        return data
+
+
+# ------------------------------------------------------------------------ D1
+
+class D1:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.headers = {"Authorization": "Bearer " + cfg.cf_api_token}
+
+    def query(self, sql, params=None):
+        path = "/accounts/%s/d1/database/%s/query" % (
+            self.cfg.cf_account_id, self.cfg.cf_d1_database_id)
+        data = http_json(CLOUDFLARE_API + path, method="POST",
+                         body={"sql": sql, "params": params or []},
+                         headers=self.headers, timeout=35)
+        if not data.get("success", True):
+            errs = data.get("errors") or []
+            raise ApiError("; ".join(str(x.get("message", x)) for x in errs)
+                           or "Cloudflare API error")
+        result = data.get("result") or []
+        if result and isinstance(result, list):
+            return result[0].get("results") or []
+        return []
+
+    def one(self, sql, params=None):
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def last_id(self, table):
+        row = self.one("SELECT last_insert_rowid() AS id")
+        return int(row["id"]) if row else 0
+
+
+# ------------------------------------------------------------ provider client
+
+class ModelError(Exception):
+    def __init__(self, message, status=None, retry_after=None, got_tokens=False):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.got_tokens = got_tokens
+
+
+def _provider_error_body(raw):
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+        err = payload.get("error") or {}
+        if isinstance(err, dict):
+            return str(err.get("message") or err.get("code") or "")
+        return str(err or payload.get("message") or "")
+    except Exception:
+        return raw.decode("utf-8", "replace")[:300]
+
+
+class ProviderClient:
+    """OpenAI-compatible chat/images calls for one provider."""
+
+    def __init__(self, base_url, api_key):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+
+    def _headers(self):
+        return {"Authorization": "Bearer " + self.api_key,
+                "Content-Type": "application/json",
+                "User-Agent": "crystalsa-chatbot/1.0"}
+
+    def list_models(self, timeout=30):
+        req = urllib.request.Request(self.base_url + "/models",
+                                     headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise ModelError(_provider_error_body(e.read()) or "HTTP %s" % e.code,
+                             status=e.code,
+                             retry_after=_retry_after(e.headers))
+        except Exception as e:
+            raise ModelError(str(e))
+        ids = []
+        for item in (payload.get("data") or []):
+            mid = item.get("id") if isinstance(item, dict) else None
+            if mid:
+                ids.append(str(mid))
+        return ids[:200]
+
+    def chat_nonstream(self, payload, timeout=NONSTREAM_CAP):
+        body = dict(payload)
+        body["stream"] = False
+        req = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(body).encode("utf-8"), method="POST",
+            headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        except urllib.error.HTTPError as e:
+            raise ModelError(_provider_error_body(e.read()) or "HTTP %s" % e.code,
+                             status=e.code, retry_after=_retry_after(e.headers))
+        except (socket.timeout, TimeoutError):
+            raise ModelError("timeout")
+        except Exception as e:
+            raise ModelError(str(e))
+        choices = data.get("choices") or []
+        content = ""
+        if choices:
+            content = str((choices[0].get("message") or {}).get("content") or "")
+        usage = data.get("usage") or {}
+        return content, int(usage.get("total_tokens") or 0), bool(choices)
+
+    def chat_stream(self, payload, on_progress=None):
+        """Collect a streamed completion.
+
+        20s deadline to first token and 20s no-progress gap afterwards;
+        300s overall cap. Returns (content, total_tokens).
+        """
+        body = dict(payload)
+        body["stream"] = True
+        parsed = urllib.parse.urlparse(self.base_url + "/chat/completions")
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn_cls = (http.client.HTTPSConnection if parsed.scheme == "https"
+                    else http.client.HTTPConnection)
+        kwargs = {"timeout": PROGRESS_DEADLINE}
+        if parsed.scheme == "https":
+            kwargs["context"] = ssl.create_default_context()
+        conn = conn_cls(parsed.hostname, parsed.port, **kwargs)
+        started = time.time()
+        last_progress = started
+        content_parts, tokens, got_tokens = [], 0, False
+        try:
+            conn.request("POST", path, body=json.dumps(body).encode("utf-8"),
+                         headers=self._headers())
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                raw = resp.read(65536)
+                raise ModelError(_provider_error_body(raw)
+                                 or "HTTP %s" % resp.status,
+                                 status=resp.status,
+                                 retry_after=_retry_after(resp.headers))
+            sock = conn.sock
+            buffer = b""
+            while True:
+                now = time.time()
+                if now - started > OVERALL_CAP:
+                    raise ModelError("timeout overall", got_tokens=got_tokens)
+                wait = min(PROGRESS_DEADLINE - (now - last_progress),
+                           OVERALL_CAP - (now - started))
+                if wait <= 0:
+                    raise ModelError("timeout no progress",
+                                     got_tokens=got_tokens)
+                if sock is not None:
+                    sock.settimeout(max(1.0, wait))
+                try:
+                    chunk = resp.read1(65536) if hasattr(resp, "read1") \
+                        else resp.read(65536)
+                except (socket.timeout, TimeoutError):
+                    raise ModelError("timeout no progress",
+                                     got_tokens=got_tokens)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    line = line.strip()
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        buffer = b""
+                        chunk = b""
+                        break
+                    try:
+                        obj = json.loads(data.decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    usage = obj.get("usage") or {}
+                    if usage.get("total_tokens"):
+                        tokens = int(usage["total_tokens"])
+                    for choice in obj.get("choices") or []:
+                        delta = choice.get("delta") or choice.get("message") or {}
+                        piece = delta.get("content") or ""
+                        if piece:
+                            content_parts.append(str(piece))
+                            got_tokens = True
+                            last_progress = time.time()
+                            if on_progress:
+                                on_progress()
+                        elif delta.get("reasoning_content"):
+                            last_progress = time.time()
+                if chunk == b"" and buffer == b"":
+                    break
+        except ModelError:
+            raise
+        except (socket.timeout, TimeoutError):
+            raise ModelError("timeout", got_tokens=got_tokens)
+        except Exception as e:
+            raise ModelError(str(e), got_tokens=got_tokens)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        content = "".join(content_parts)
+        if not content:
+            raise ModelError("empty response", got_tokens=got_tokens)
+        return content, tokens
+
+    def generate_image(self, model_id, prompt, timeout=180):
+        body = {"model": model_id, "prompt": prompt, "n": 1}
+        req = urllib.request.Request(
+            self.base_url + "/images/generations",
+            data=json.dumps(body).encode("utf-8"), method="POST",
+            headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        except urllib.error.HTTPError as e:
+            raise ModelError(_provider_error_body(e.read()) or "HTTP %s" % e.code,
+                             status=e.code, retry_after=_retry_after(e.headers))
+        except (socket.timeout, TimeoutError):
+            raise ModelError("timeout")
+        except Exception as e:
+            raise ModelError(str(e))
+        items = data.get("data") or []
+        if not items:
+            raise ModelError("empty image response")
+        first = items[0] or {}
+        if first.get("b64_json"):
+            return "b64", first["b64_json"]
+        if first.get("url"):
+            return "url", first["url"]
+        raise ModelError("image response without data")
+
+
+def _retry_after(headers):
+    try:
+        value = headers.get("Retry-After") if headers else None
+        return int(float(value)) if value else None
+    except Exception:
+        return None
+
+
+# ----------------------------------------------------------------------- bot
+
+SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS chat_state (key TEXT PRIMARY KEY, value TEXT)",
+    """CREATE TABLE IF NOT EXISTS chat_users (
+        telegram_id INTEGER PRIMARY KEY, is_owner INTEGER, enabled INTEGER,
+        mode TEXT DEFAULT 'auto', selected_model_id INTEGER,
+        allow_manual INTEGER DEFAULT 1, active_conversation_id INTEGER DEFAULT 0,
+        created_at INTEGER, last_seen_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS chat_providers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, base_url TEXT,
+        api_key_enc TEXT, enabled INTEGER DEFAULT 1, created_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS chat_models (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER,
+        model_id TEXT, display_name TEXT, priority INTEGER,
+        enabled INTEGER DEFAULT 1, cap_text INTEGER DEFAULT 1,
+        cap_image INTEGER DEFAULT 0, cap_file INTEGER DEFAULT 0,
+        cap_voice INTEGER DEFAULT 0, cap_search INTEGER DEFAULT 0,
+        cap_image_gen INTEGER DEFAULT 0, cooldown_until INTEGER DEFAULT 0,
+        last_error TEXT, avg_latency_ms INTEGER DEFAULT 0,
+        created_at INTEGER, UNIQUE(provider_id, model_id))""",
+    """CREATE TABLE IF NOT EXISTS chat_conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, title TEXT,
+        summary TEXT DEFAULT '', summary_upto_id INTEGER DEFAULT 0,
+        created_at INTEGER, updated_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER,
+        user_id INTEGER, role TEXT, content TEXT, media_kind TEXT DEFAULT '',
+        media_file_id TEXT DEFAULT '', media_name TEXT DEFAULT '',
+        model_name TEXT DEFAULT '', tokens INTEGER DEFAULT 0,
+        created_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS chat_pending (
+        user_id INTEGER PRIMARY KEY, kind TEXT, data TEXT, expires_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS chat_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+        conversation_id INTEGER, payload TEXT, status TEXT,
+        created_at INTEGER, updated_at INTEGER)""",
+]
+
+
+class Bot:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.tg = Telegram(cfg.bot_token)
+        self.db = D1(cfg)
+        self.offset = 0
+        self._user_locks = {}
+        self._locks_guard = threading.Lock()
+        self._job_sem = threading.Semaphore(4)
+
+    # ----- schema / state -----
+    def ensure_schema(self):
+        for sql in SCHEMA:
+            self.db.query(sql)
+        cols = {r.get("name") for r in
+                self.db.query("PRAGMA table_info(chat_users)")}
+        if "active_conversation_id" not in cols:
+            self.db.query("ALTER TABLE chat_users ADD COLUMN "
+                          "active_conversation_id INTEGER DEFAULT 0")
+        now = int(time.time())
+        self.db.query(
+            "INSERT OR IGNORE INTO chat_users (telegram_id, is_owner, enabled,"
+            " mode, allow_manual, created_at, last_seen_at)"
+            " VALUES (?, 1, 1, 'auto', 1, ?, ?)",
+            [self.cfg.owner_id, now, now])
+        self.db.query("UPDATE chat_users SET is_owner=1, enabled=1"
+                      " WHERE telegram_id=?", [self.cfg.owner_id])
+
+    def get_state(self):
+        return {r["key"]: r["value"] for r in
+                self.db.query("SELECT key, value FROM chat_state")}
+
+    def set_state(self, key, value):
+        self.db.query("INSERT INTO chat_state (key, value) VALUES (?, ?)"
+                      " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      [key, str(value)])
+
+    def write_heartbeat(self):
+        self.set_state("heartbeat_at", int(time.time()))
+
+    def reclaim_primary(self, reason=""):
+        previous = None
+        try:
+            previous = self.get_state().get("active_mode")
+        except Exception:
+            pass
+        self.tg.call("deleteWebhook", {"drop_pending_updates": False}, timeout=20)
+        self.set_state("active_mode", "primary")
+        self.write_heartbeat()
+        print("chatbot failover: primary reclaimed control (%s)"
+              % (reason or "startup"))
+        if previous == "backup":
+            try:
+                self.tg.send(self.cfg.owner_id,
+                             "✅ سرور اصلی برگشت؛ ربات چت‌بات دوباره روی "
+                             "Wispbyte فعال شد و پشتیبان کنار رفت.",
+                             self.main_keyboard(self.get_user(self.cfg.owner_id)))
+            except Exception as e:
+                print("chatbot handback message failed: %s" % e)
+
+    def heartbeat_loop(self):
+        while True:
+            try:
+                self.ensure_schema()
+                state = self.get_state()
+                mode = state.get("active_mode")
+                heartbeat = state.get("heartbeat_at")
+                age = None
+                try:
+                    age = time.time() - float(heartbeat)
+                except (TypeError, ValueError):
+                    age = None
+                if mode != "backup":
+                    if mode != "primary":
+                        self.set_state("active_mode", "primary")
+                    self.write_heartbeat()
+                elif age is None or age > self.cfg.failover_after_seconds:
+                    # Backup active but our heartbeat is stale: we were down
+                    # and are back — reclaim. Fresh heartbeat + backup mode
+                    # means backup just took over; wait, do not fight it.
+                    self.reclaim_primary("heartbeat stale while backup active")
+            except Exception as e:
+                print("chatbot heartbeat error: %s" % e)
+            time.sleep(self.cfg.heartbeat_seconds)
+
+    # ----- users -----
+    def get_user(self, telegram_id):
+        return self.db.one("SELECT * FROM chat_users WHERE telegram_id=?",
+                           [int(telegram_id)])
+
+    def touch_user(self, user):
+        try:
+            self.db.query("UPDATE chat_users SET last_seen_at=? "
+                          "WHERE telegram_id=?",
+                          [int(time.time()), int(user["telegram_id"])])
+        except Exception:
+            pass
+
+    def is_owner(self, user):
+        return bool(user and int(user.get("is_owner") or 0))
+
+    # ----- pending flows -----
+    def set_pending(self, user_id, kind, data=None):
+        self.db.query(
+            "INSERT INTO chat_pending (user_id, kind, data, expires_at)"
+            " VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
+            " kind=excluded.kind, data=excluded.data,"
+            " expires_at=excluded.expires_at",
+            [int(user_id), kind, json.dumps(data or {}),
+             int(time.time()) + PENDING_TTL])
+
+    def get_pending(self, user_id):
+        row = self.db.one("SELECT * FROM chat_pending WHERE user_id=?",
+                          [int(user_id)])
+        if not row:
+            return None
+        if pending_expired(row.get("expires_at")):
+            self.clear_pending(user_id)
+            return None
+        try:
+            row["data"] = json.loads(row.get("data") or "{}")
+        except Exception:
+            row["data"] = {}
+        return row
+
+    def clear_pending(self, user_id):
+        self.db.query("DELETE FROM chat_pending WHERE user_id=?", [int(user_id)])
+
+    # ----- models / providers -----
+    def all_models(self):
+        return self.db.query(
+            "SELECT m.*, p.name AS provider_name, p.base_url AS base_url,"
+            " p.api_key_enc AS api_key_enc, p.enabled AS provider_enabled"
+            " FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id"
+            " ORDER BY m.priority, m.id")
+
+    def get_model(self, model_id):
+        return self.db.one(
+            "SELECT m.*, p.name AS provider_name, p.base_url AS base_url,"
+            " p.api_key_enc AS api_key_enc, p.enabled AS provider_enabled"
+            " FROM chat_models m JOIN chat_providers p ON p.id=m.provider_id"
+            " WHERE m.id=?", [int(model_id)])
+
+    def provider_client(self, model):
+        api_key = decrypt_secret(self.cfg.key_material, model["api_key_enc"])
+        return ProviderClient(model["base_url"], api_key)
+
+    def next_priority(self):
+        row = self.db.one("SELECT MAX(priority) AS p FROM chat_models")
+        return int((row or {}).get("p") or 0) + 1
+
+    def add_model(self, provider_id, model_id):
+        model_id = str(model_id).strip()
+        if not model_id:
+            return None
+        existing = self.db.one(
+            "SELECT id FROM chat_models WHERE provider_id=? AND model_id=?",
+            [int(provider_id), model_id])
+        if existing:
+            return int(existing["id"])
+        self.db.query(
+            "INSERT INTO chat_models (provider_id, model_id, display_name,"
+            " priority, created_at) VALUES (?, ?, ?, ?, ?)",
+            [int(provider_id), model_id, model_id[:80], self.next_priority(),
+             int(time.time())])
+        return self.db.last_id("chat_models")
+
+    # ----- conversations -----
+    def active_conversation(self, user, create=True):
+        cid = int(user.get("active_conversation_id") or 0)
+        conv = None
+        if cid:
+            conv = self.db.one(
+                "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+                [cid, int(user["telegram_id"])])
+        if not conv and create:
+            now = int(time.time())
+            self.db.query(
+                "INSERT INTO chat_conversations (user_id, title, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?)",
+                [int(user["telegram_id"]), "گفت‌وگوی جدید", now, now])
+            cid = self.db.last_id("chat_conversations")
+            self.db.query("UPDATE chat_users SET active_conversation_id=?"
+                          " WHERE telegram_id=?",
+                          [cid, int(user["telegram_id"])])
+            user["active_conversation_id"] = cid
+            conv = self.db.one("SELECT * FROM chat_conversations WHERE id=?",
+                               [cid])
+        return conv
+
+    def new_conversation(self, user):
+        now = int(time.time())
+        self.db.query(
+            "INSERT INTO chat_conversations (user_id, title, created_at,"
+            " updated_at) VALUES (?, ?, ?, ?)",
+            [int(user["telegram_id"]), "گفت‌وگوی جدید", now, now])
+        cid = self.db.last_id("chat_conversations")
+        self.db.query("UPDATE chat_users SET active_conversation_id=?"
+                      " WHERE telegram_id=?", [cid, int(user["telegram_id"])])
+        user["active_conversation_id"] = cid
+        return cid
+
+    # ----- keyboards / screens -----
+    def main_keyboard(self, user):
+        if self.is_owner(user):
+            return [
+                [{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
+                 {"text": "💬 گفت‌وگوهای من", "callback_data": cb_convs(0)}],
+                [{"text": "🤖 مدل‌ها", "callback_data": cb_models(0)},
+                 {"text": "👥 کاربرهای مجاز", "callback_data": cb_users(0)}],
+                [{"text": "📊 آمار کلی", "callback_data": cb_stats()},
+                 {"text": "⚙️ تنظیمات", "callback_data": cb_settings()}],
+                [{"text": "🎨 ساخت عکس", "callback_data": cb_image_gen()},
+                 {"text": "🤖 انتخاب مدل", "callback_data": cb_select_page(0)}],
+                [{"text": "🧠 پروفایل من", "callback_data": cb_profile()}],
+            ]
+        rows = [
+            [{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
+             {"text": "💬 گفت‌وگوهای من", "callback_data": cb_convs(0)}],
+        ]
+        if int(user.get("allow_manual") or 0):
+            rows.append([{"text": "🎨 ساخت عکس", "callback_data": cb_image_gen()},
+                         {"text": "🤖 انتخاب مدل",
+                          "callback_data": cb_select_page(0)}])
+        else:
+            rows.append([{"text": "🎨 ساخت عکس", "callback_data": cb_image_gen()}])
+        rows.append([{"text": "📊 آمار من", "callback_data": cb_stats()},
+                     {"text": "🧠 پروفایل من", "callback_data": cb_profile()}])
+        return rows
+
+    def home_text(self, user):
+        mode = "دستی" if user.get("mode") == "manual" else "اتوماتیک"
+        return ("سلام 👋\nبه ربات چت‌بات هوش مصنوعی خوش آمدی.\n"
+                "حالت انتخاب مدل: <b>%s</b>\n\n"
+                "پیامت را همین‌جا بنویس یا یکی را انتخاب کن:" % mode)
+
+    def show_home(self, chat_id, user, message_id=None):
+        text = self.home_text(user)
+        keyboard = self.main_keyboard(user)
+        if message_id:
+            self.tg.edit(chat_id, message_id, text, keyboard)
+        else:
+            self.tg.send_screen(chat_id, text, keyboard)
+
+    def show_screen(self, chat_id, text, keyboard, message_id=None):
+        if message_id:
+            self.tg.edit(chat_id, message_id, text, keyboard)
+        else:
+            self.tg.send_screen(chat_id, text, keyboard)
+
+    @staticmethod
+    def back_row(callback):
+        return [{"text": "⬅️ برگشت", "callback_data": callback},
+                {"text": "🏠 منوی اصلی", "callback_data": cb_home()}]
+
+    def show_phase3(self, chat_id, what, message_id=None):
+        self.show_screen(
+            chat_id,
+            "🚧 <b>%s</b>\n\nاین بخش در مرحله ۳ اضافه می‌شود." % esc(what),
+            [self.back_row(cb_home())], message_id)
+
+    def show_conversations(self, chat_id, user, page, message_id=None):
+        total = int((self.db.one(
+            "SELECT COUNT(*) AS c FROM chat_conversations WHERE user_id=?",
+            [int(user["telegram_id"])]) or {}).get("c") or 0)
+        page, total_pages, offset = paginate(total, page, 8)
+        rows = self.db.query(
+            "SELECT * FROM chat_conversations WHERE user_id=?"
+            " ORDER BY updated_at DESC LIMIT 8 OFFSET ?",
+            [int(user["telegram_id"]), offset])
+        active = int(user.get("active_conversation_id") or 0)
+        keyboard = []
+        for conv in rows:
+            mark = "✅ " if int(conv["id"]) == active else ""
+            label = "%s%s — %s" % (mark, str(conv.get("title") or "گفت‌وگو")[:40],
+                                   fa_date(conv.get("updated_at")))
+            keyboard.append([{"text": label,
+                              "callback_data": cb_conv_open(conv["id"])}])
+        keyboard += page_nav(page, total_pages, "convs:")
+        keyboard.append([{"text": "🆕 گفت‌وگوی جدید",
+                          "callback_data": cb_new_conv()}])
+        keyboard.append(self.back_row(cb_home()))
+        text = "💬 <b>گفت‌وگوهای من</b>" if rows else \
+            "💬 هنوز گفت‌وگویی نداری. یک پیام بنویس تا شروع شود."
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def show_conversation(self, chat_id, user, conv_id, message_id=None):
+        conv = self.db.one(
+            "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+            [int(conv_id), int(user["telegram_id"])])
+        if not conv:
+            self.show_conversations(chat_id, user, 0, message_id)
+            return
+        self.db.query("UPDATE chat_users SET active_conversation_id=?"
+                      " WHERE telegram_id=?",
+                      [int(conv_id), int(user["telegram_id"])])
+        user["active_conversation_id"] = int(conv_id)
+        count = int((self.db.one(
+            "SELECT COUNT(*) AS c FROM chat_messages WHERE conversation_id=?",
+            [int(conv_id)]) or {}).get("c") or 0)
+        text = ("💬 <b>%s</b>\nتاریخ: %s | پیام‌ها: %s\n\n"
+                "این گفت‌وگو فعال شد؛ پیام بعدی‌ات همین‌جا ادامه پیدا می‌کند."
+                % (esc(conv.get("title") or "گفت‌وگو"),
+                   fa_date(conv.get("updated_at")), fa_digits(count)))
+        keyboard = [
+            [{"text": "✏️ تغییر نام", "callback_data": cb_conv_rename(conv_id)},
+             {"text": "🗑️ حذف", "callback_data": cb_conv_del(conv_id)}],
+            self.back_row(cb_convs(0)),
+        ]
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def show_select_model(self, chat_id, user, page, message_id=None):
+        models = [m for m in self.all_models()
+                  if int(m.get("enabled") or 0)
+                  and int(m.get("provider_enabled") or 0)]
+        page, total_pages, offset = paginate(len(models), page, 10)
+        mode = user.get("mode") or "auto"
+        selected = int(user.get("selected_model_id") or 0)
+        keyboard = [[{"text": ("✅ " if mode == "auto" else "")
+                       + "🔄 اتوماتیک (قوی‌ترین مدل موجود)",
+                      "callback_data": cb_select_auto()}]]
+        for m in models[offset:offset + 10]:
+            mark = "✅ " if mode == "manual" and int(m["id"]) == selected else ""
+            keyboard.append([{
+                "text": "%s%s. %s" % (mark, fa_digits(m["priority"]),
+                                      model_display(m)[:45]),
+                "callback_data": cb_select(m["id"])}])
+        keyboard += page_nav(page, total_pages, "selmodel:")
+        keyboard.append(self.back_row(cb_home()))
+        text = ("🤖 <b>انتخاب مدل</b>\nحالت فعلی: <b>%s</b>\n"
+                "در حالت دستی اگر مدل خراب شود، خودکار به مدل بعدی می‌رویم "
+                "و خبرت می‌کنیم."
+                % ("دستی" if mode == "manual" else "اتوماتیک"))
+        if not models:
+            text += "\n\nهنوز مدلی اضافه نشده است."
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def show_settings(self, chat_id, user, message_id=None):
+        state = {}
+        try:
+            state = self.get_state()
+        except Exception:
+            pass
+        mode = state.get("active_mode") or "primary"
+        text = ("⚙️ <b>تنظیمات</b>\n\n"
+                "سرور فعال: <b>%s</b>\n"
+                "مهلت پاسخ ندادن مدل: <b>%s ثانیه</b>\n"
+                "رمزنگاری کلیدها: <b>%s</b>\n\n"
+                "تنظیمات بیشتر در مرحله ۳ اضافه می‌شود."
+                % ("Wispbyte (اصلی)" if mode == "primary" else "Worker (پشتیبان)",
+                   fa_digits(PROGRESS_DEADLINE),
+                   "کلید جدا" if self.cfg.encryption_key else "توکن ربات"))
+        self.show_screen(chat_id, text, [self.back_row(cb_home())], message_id)
+
+
+    # ----- owner: models -----
+    def show_models(self, chat_id, page, message_id=None):
+        models = self.all_models()
+        page, total_pages, offset = paginate(len(models), page, 10)
+        keyboard = []
+        for m in models[offset:offset + 10]:
+            state = "" if int(m.get("enabled") or 0) else " ⛔"
+            keyboard.append([{
+                "text": "%s. %s%s" % (fa_digits(m["priority"]),
+                                      model_display(m)[:45], state),
+                "callback_data": cb_model(m["id"])}])
+        keyboard += page_nav(page, total_pages, "models:")
+        keyboard.append([{"text": "➕ افزودن ارائه‌دهنده",
+                          "callback_data": cb_provider_add()},
+                         {"text": "🏢 ارائه‌دهنده‌ها",
+                          "callback_data": cb_providers(0)}])
+        keyboard.append(self.back_row(cb_home()))
+        text = ("🤖 <b>مدل‌ها</b> (شماره ۱ قوی‌ترین است)"
+                if models else
+                "🤖 هنوز مدلی نیست. اول یک ارائه‌دهنده اضافه کن.")
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def show_model(self, chat_id, model_id, message_id=None):
+        m = self.get_model(model_id)
+        if not m:
+            self.show_models(chat_id, 0, message_id)
+            return
+        caps = " | ".join("%s %s" % ("✅" if int(m.get(col) or 0) else "❌",
+                                     CAP_LABELS[key])
+                          for key, col in CAP_COLUMNS.items())
+        cooldown = int(m.get("cooldown_until") or 0)
+        cool_text = ""
+        if cooldown > int(time.time()):
+            mins = max(1, (cooldown - int(time.time())) // 60)
+            cool_text = "\n⏸️ در استراحت تا %s دقیقه دیگر" % fa_digits(mins)
+        err = ("\nآخرین خطا: <code>%s</code>" % esc(short_error(m["last_error"]))) \
+            if m.get("last_error") else ""
+        text = ("🤖 <b>%s. %s</b>\nارائه‌دهنده: %s\nمدل: <code>%s</code>\n"
+                "وضعیت: %s%s%s\nقابلیت‌ها: %s"
+                % (fa_digits(m["priority"]), esc(model_display(m)),
+                   esc(m.get("provider_name") or ""), esc(m["model_id"]),
+                   "فعال ✅" if int(m.get("enabled") or 0) else "غیرفعال ⛔",
+                   cool_text, err, caps))
+        cap_row1 = [{"text": "%s %s" % ("✅" if int(m.get(CAP_COLUMNS[k]) or 0)
+                                        else "❌", CAP_LABELS[k]),
+                     "callback_data": cb_model_cap(model_id, k)}
+                    for k in ("tx", "im", "fi")]
+        cap_row2 = [{"text": "%s %s" % ("✅" if int(m.get(CAP_COLUMNS[k]) or 0)
+                                        else "❌", CAP_LABELS[k]),
+                     "callback_data": cb_model_cap(model_id, k)}
+                    for k in ("vo", "se", "ig")]
+        keyboard = [
+            [{"text": "⛔ غیرفعال کن" if int(m.get("enabled") or 0)
+              else "✅ فعال کن", "callback_data": cb_model_toggle(model_id)},
+             {"text": "⬆️ بالاتر", "callback_data": cb_model_up(model_id)},
+             {"text": "⬇️ پایین‌تر", "callback_data": cb_model_down(model_id)}],
+            cap_row1, cap_row2,
+            [{"text": "🧪 تست قابلیت‌ها",
+              "callback_data": cb_model_test(model_id)},
+             {"text": "🎨 تست ساخت عکس",
+              "callback_data": cb_model_ig_test(model_id)}],
+            [{"text": "✏️ تغییر نام", "callback_data": cb_model_rename(model_id)},
+             {"text": "🗑️ حذف", "callback_data": cb_model_del(model_id)}],
+            self.back_row(cb_models(0)),
+        ]
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def move_model(self, model_id, direction):
+        models = self.all_models()
+        idx = next((i for i, m in enumerate(models)
+                    if int(m["id"]) == int(model_id)), None)
+        if idx is None:
+            return
+        j = idx + direction
+        if j < 0 or j >= len(models):
+            return
+        a, b = models[idx], models[j]
+        self.db.query("UPDATE chat_models SET priority=? WHERE id=?",
+                      [int(b["priority"]), int(a["id"])])
+        self.db.query("UPDATE chat_models SET priority=? WHERE id=?",
+                      [int(a["priority"]), int(b["id"])])
+
+    # ----- owner: providers -----
+    def show_providers(self, chat_id, page, message_id=None):
+        providers = self.db.query(
+            "SELECT p.*, (SELECT COUNT(*) FROM chat_models m"
+            " WHERE m.provider_id=p.id) AS model_count FROM chat_providers p"
+            " ORDER BY p.id")
+        page, total_pages, offset = paginate(len(providers), page, 10)
+        keyboard = []
+        for p in providers[offset:offset + 10]:
+            state = "" if int(p.get("enabled") or 0) else " ⛔"
+            keyboard.append([{
+                "text": "🏢 %s (%s مدل)%s" % (str(p.get("name") or "")[:35],
+                                              fa_digits(p.get("model_count") or 0),
+                                              state),
+                "callback_data": cb_provider(p["id"])}])
+        keyboard += page_nav(page, total_pages, "providers:")
+        keyboard.append([{"text": "➕ افزودن ارائه‌دهنده",
+                          "callback_data": cb_provider_add()}])
+        keyboard.append(self.back_row(cb_models(0)))
+        self.show_screen(chat_id, "🏢 <b>ارائه‌دهنده‌ها</b>", keyboard, message_id)
+
+    def show_provider(self, chat_id, provider_id, message_id=None):
+        p = self.db.one("SELECT * FROM chat_providers WHERE id=?",
+                        [int(provider_id)])
+        if not p:
+            self.show_providers(chat_id, 0, message_id)
+            return
+        count = int((self.db.one(
+            "SELECT COUNT(*) AS c FROM chat_models WHERE provider_id=?",
+            [int(provider_id)]) or {}).get("c") or 0)
+        text = ("🏢 <b>%s</b>\nآدرس: <code>%s</code>\nمدل‌ها: %s\nوضعیت: %s"
+                % (esc(p.get("name") or ""), esc(p.get("base_url") or ""),
+                   fa_digits(count),
+                   "فعال ✅" if int(p.get("enabled") or 0) else "غیرفعال ⛔"))
+        keyboard = [
+            [{"text": "➕ افزودن مدل از فهرست",
+              "callback_data": cb_provider_models(provider_id)},
+             {"text": "✍️ افزودن مدل دستی",
+              "callback_data": cb_provider_manual(provider_id)}],
+            [{"text": "🔗 تغییر آدرس", "callback_data": cb_provider_base(provider_id)},
+             {"text": "🔑 تعویض کلید", "callback_data": cb_provider_key(provider_id)}],
+            [{"text": "⛔ غیرفعال کن" if int(p.get("enabled") or 0)
+              else "✅ فعال کن", "callback_data": cb_provider_toggle(provider_id)},
+             {"text": "🗑️ حذف", "callback_data": cb_provider_del(provider_id)}],
+            self.back_row(cb_providers(0)),
+        ]
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def start_provider_models(self, chat_id, user, provider_id, message_id=None):
+        p = self.db.one("SELECT * FROM chat_providers WHERE id=?",
+                        [int(provider_id)])
+        if not p:
+            self.show_providers(chat_id, 0, message_id)
+            return
+        try:
+            client = ProviderClient(
+                p["base_url"],
+                decrypt_secret(self.cfg.key_material, p["api_key_enc"]))
+            ids = client.list_models()
+        except Exception as e:
+            ids = []
+            self.tg.send(chat_id,
+                         "⚠️ فهرست مدل‌ها گرفته نشد (%s). مدل را دستی وارد کن."
+                         % esc(short_error(str(e))))
+        if not ids:
+            self.set_pending(user["telegram_id"],
+                             "add_model_manual:%d" % int(provider_id))
+            self.show_screen(
+                chat_id,
+                "✍️ <b>model_id</b> را بفرست (مثلاً <code>gpt-4o</code>):",
+                [[{"text": "✖️ لغو", "callback_data": cb_cancel()}]],
+                message_id)
+            return
+        self.set_pending(user["telegram_id"],
+                         "provider_models:%d" % int(provider_id),
+                         {"models": ids, "selected": [], "page": 0})
+        self.show_provider_models(chat_id, user, provider_id, message_id)
+
+    def show_provider_models(self, chat_id, user, provider_id, message_id=None):
+        pending = self.get_pending(user["telegram_id"])
+        if not pending or pending["kind"] != "provider_models:%d" % int(provider_id):
+            self.show_provider(chat_id, provider_id, message_id)
+            return
+        data = pending["data"]
+        ids = data.get("models") or []
+        selected = set(data.get("selected") or [])
+        page, total_pages, offset = paginate(len(ids), data.get("page") or 0, 10)
+        keyboard = []
+        for idx in range(offset, min(offset + 10, len(ids))):
+            mark = "✅ " if idx in selected else "⬜ "
+            keyboard.append([{"text": mark + str(ids[idx])[:50],
+                              "callback_data": cb_pm_toggle(provider_id, idx)}])
+        keyboard += page_nav(page, total_pages, "pm:p:%d:" % int(provider_id))
+        keyboard.append([
+            {"text": "✅ افزودن انتخاب‌شده‌ها (%s)" % fa_digits(len(selected)),
+             "callback_data": cb_pm_ok(provider_id)},
+            {"text": "✍️ مدل دستی", "callback_data": cb_provider_manual(provider_id)}])
+        keyboard.append(self.back_row(cb_provider(provider_id)))
+        self.show_screen(
+            chat_id,
+            "🤖 مدل‌هایی را که می‌خواهی انتخاب کن، بعد «افزودن» را بزن:",
+            keyboard, message_id)
+
+    # ----- owner: users -----
+    def show_users(self, chat_id, page, message_id=None):
+        users = self.db.query("SELECT * FROM chat_users ORDER BY is_owner DESC,"
+                              " telegram_id")
+        page, total_pages, offset = paginate(len(users), page, 10)
+        keyboard = []
+        for u in users[offset:offset + 10]:
+            label = "👑 مالک" if int(u.get("is_owner") or 0) else "👤 کاربر"
+            state = "" if int(u.get("enabled") or 0) else " ⛔"
+            keyboard.append([{
+                "text": "%s %s%s" % (label, fa_digits(u["telegram_id"]), state),
+                "callback_data": cb_user(u["telegram_id"])}])
+        keyboard += page_nav(page, total_pages, "users:")
+        keyboard.append([{"text": "➕ افزودن کاربر با آیدی عددی",
+                          "callback_data": cb_user_add()}])
+        keyboard.append(self.back_row(cb_home()))
+        self.show_screen(chat_id, "👥 <b>کاربرهای مجاز</b>", keyboard, message_id)
+
+    def show_user(self, chat_id, telegram_id, message_id=None):
+        u = self.get_user(telegram_id)
+        if not u:
+            self.show_users(chat_id, 0, message_id)
+            return
+        text = ("👤 <b>%s</b>%s\nوضعیت: %s\nحالت مدل: %s\n"
+                "اجازه انتخاب دستی مدل: %s"
+                % (fa_digits(u["telegram_id"]),
+                   " (مالک 👑)" if int(u.get("is_owner") or 0) else "",
+                   "فعال ✅" if int(u.get("enabled") or 0) else "غیرفعال ⛔",
+                   "دستی" if u.get("mode") == "manual" else "اتوماتیک",
+                   "دارد ✅" if int(u.get("allow_manual") or 0) else "ندارد ❌"))
+        keyboard = []
+        if not int(u.get("is_owner") or 0):
+            keyboard.append([
+                {"text": "⛔ غیرفعال کن" if int(u.get("enabled") or 0)
+                 else "✅ فعال کن",
+                 "callback_data": cb_user_toggle(telegram_id)},
+                {"text": "🤖 انتخاب دستی: %s"
+                 % ("روشن" if int(u.get("allow_manual") or 0) else "خاموش"),
+                 "callback_data": cb_user_allow_manual(telegram_id)}])
+            keyboard.append([{"text": "🗑️ حذف کاربر",
+                              "callback_data": cb_user_del(telegram_id)}])
+        keyboard.append(self.back_row(cb_users(0)))
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def confirm_screen(self, chat_id, text, yes_cb, back_cb, message_id=None):
+        keyboard = [[{"text": "✅ بله، حذف کن", "callback_data": yes_cb},
+                     {"text": "✖️ نه", "callback_data": back_cb}]]
+        self.show_screen(chat_id, text, keyboard, message_id)
+
+    def ask_text(self, chat_id, user, kind, prompt, data=None):
+        self.set_pending(user["telegram_id"], kind, data)
+        self.tg.send_screen(chat_id, prompt,
+                            [[{"text": "✖️ لغو", "callback_data": cb_cancel()}]])
+
+
+    # ----- chat engine -----
+    def save_request(self, user, conversation_id, payload, status="pending"):
+        now = int(time.time())
+        self.db.query(
+            "INSERT INTO chat_requests (user_id, conversation_id, payload,"
+            " status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [int(user["telegram_id"]), int(conversation_id or 0),
+             json.dumps(payload), status, now, now])
+        return self.db.last_id("chat_requests")
+
+    def update_request(self, request_id, payload=None, status=None):
+        if payload is not None:
+            self.db.query("UPDATE chat_requests SET payload=?, updated_at=?"
+                          " WHERE id=?",
+                          [json.dumps(payload), int(time.time()), int(request_id)])
+        if status is not None:
+            self.db.query("UPDATE chat_requests SET status=?, updated_at=?"
+                          " WHERE id=?",
+                          [status, int(time.time()), int(request_id)])
+
+    def user_lock(self, user_id):
+        with self._locks_guard:
+            return self._user_locks.setdefault(int(user_id), threading.Lock())
+
+    def run_job(self, fn, *args):
+        def target():
+            with self._job_sem:
+                try:
+                    fn(*args)
+                except Exception as e:
+                    print("chatbot job error: %s" % short_error(str(e)))
+        threading.Thread(target=target, daemon=True).start()
+
+    def build_context(self, conv, exclude_msg_id=None):
+        rows = self.db.query(
+            "SELECT * FROM chat_messages WHERE conversation_id=? AND id>?"
+            " ORDER BY id DESC LIMIT 60",
+            [int(conv["id"]), int(conv.get("summary_upto_id") or 0)])
+        rows = list(reversed(rows))
+        if exclude_msg_id:
+            rows = [r for r in rows if int(r["id"]) != int(exclude_msg_id)]
+        rows = rows[-30:]
+        total, kept = 0, []
+        for row in reversed(rows):
+            total += len(row.get("content") or "")
+            if total > 30000 and kept:
+                break
+            kept.append(row)
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if conv.get("summary"):
+            messages.append({"role": "system",
+                             "content": "خلاصه گفت‌وگوی قبلی:\n" + conv["summary"]})
+        for row in reversed(kept):
+            role = row.get("role") if row.get("role") in ("user", "assistant") \
+                else "user"
+            content = row.get("content") or ""
+            if row.get("media_kind"):
+                content = "[%s] %s" % (MEDIA_LABEL.get(row["media_kind"], "رسانه"),
+                                       content)
+            messages.append({"role": role, "content": content})
+        return messages
+
+    def maybe_summarize(self, conv, candidates):
+        rows = self.db.query(
+            "SELECT * FROM chat_messages WHERE conversation_id=? AND id>?"
+            " ORDER BY id",
+            [int(conv["id"]), int(conv.get("summary_upto_id") or 0)])
+        total_chars = sum(len(r.get("content") or "") for r in rows)
+        if not summary_needed(len(rows), total_chars) or len(rows) <= 20:
+            return conv
+        older = rows[:-20]
+        transcript = "\n".join(
+            "%s: %s" % ("کاربر" if r.get("role") == "user" else "دستیار",
+                        (r.get("content") or "")[:2000]) for r in older)
+        prompt = ("گفت‌وگوی زیر را به فارسی خلاصه کن؛ نکته‌های مهم، تصمیم‌ها و "
+                  "ترجیح‌های کاربر را نگه دار و کوتاه بنویس:\n\n" + transcript[:40000])
+        if conv.get("summary"):
+            prompt = "خلاصه قبلی:\n%s\n\n%s" % (conv["summary"], prompt)
+        for model in candidates[:2]:
+            try:
+                client = self.provider_client(model)
+                content, _, ok = client.chat_nonstream(
+                    {"model": model["model_id"],
+                     "messages": [{"role": "user", "content": prompt}],
+                     "max_tokens": 800}, timeout=90)
+                if ok and content.strip():
+                    upto = int(older[-1]["id"])
+                    self.db.query(
+                        "UPDATE chat_conversations SET summary=?,"
+                        " summary_upto_id=? WHERE id=?",
+                        [content.strip()[:8000], upto, int(conv["id"])])
+                    conv = dict(conv)
+                    conv["summary"] = content.strip()[:8000]
+                    conv["summary_upto_id"] = upto
+                    return conv
+            except Exception:
+                continue
+        return conv  # summary failure: context builder caps to last 30
+
+    def media_content_part(self, payload):
+        """Download media and build the OpenAI content part (+extra text)."""
+        kind = payload.get("media_kind")
+        data = self.tg.download_file(payload["file_id"])
+        mime = payload.get("mime") or ""
+        name = payload.get("file_name") or ""
+        if kind == "photo":
+            b64 = base64.b64encode(data).decode("ascii")
+            return {"type": "image_url",
+                    "image_url": {"url": "data:%s;base64,%s"
+                                  % (mime or "image/jpeg", b64)}}, ""
+        if kind in ("voice", "audio"):
+            fmt = "ogg"
+            if "wav" in mime or name.lower().endswith(".wav"):
+                fmt = "wav"
+            elif "mpeg" in mime or name.lower().endswith(".mp3"):
+                fmt = "mp3"
+            return {"type": "input_audio",
+                    "input_audio": {"data": base64.b64encode(data).decode("ascii"),
+                                    "format": fmt}}, ""
+        # document
+        ext = os.path.splitext(name.lower())[1]
+        text = ""
+        if ext == ".pdf" or mime == "application/pdf":
+            text = pdf_extract_text(data)
+        elif ext in TEXT_EXTS or mime.startswith("text/") or \
+                mime in ("application/json", "application/xml"):
+            text = data.decode("utf-8", "replace")[:MAX_FILE_TEXT_CHARS]
+        if text.strip():
+            return None, "\n\n--- متن فایل %s ---\n%s" % (name or "فایل", text)
+        b64 = base64.b64encode(data).decode("ascii")
+        return {"type": "file",
+                "file": {"filename": name or "file",
+                         "file_data": "data:%s;base64,%s"
+                         % (mime or "application/octet-stream", b64)}}, ""
+
+    def attempt_model(self, model, messages):
+        """One model, with variant retries. Returns (content, tokens)."""
+        client = self.provider_client(model)
+        base = {"model": model["model_id"], "messages": messages}
+        use_search = bool(int(model.get("cap_search") or 0))
+        use_stream_options = True
+        stream = True
+        for _ in range(4):
+            payload = dict(base)
+            if use_search:
+                payload["web_search_options"] = {}
+            try:
+                if stream:
+                    if use_stream_options:
+                        payload["stream_options"] = {"include_usage": True}
+                    return client.chat_stream(payload)
+                content, tokens, ok = client.chat_nonstream(payload)
+                if not ok or not content.strip():
+                    raise ModelError("empty response")
+                return content, tokens
+            except ModelError as e:
+                msg = str(e).lower()
+                if use_search and e.status in (400, 422) and \
+                        ("web_search" in msg or "search" in msg):
+                    use_search = False
+                    self.db.query("UPDATE chat_models SET cap_search=0"
+                                  " WHERE id=?", [int(model["id"])])
+                    continue
+                if stream and use_stream_options and e.status in (400, 422) \
+                        and ("stream_options" in msg or "include_usage" in msg):
+                    use_stream_options = False
+                    continue
+                if stream and not e.got_tokens and e.status in (400, 404, 422):
+                    # Stream unsupported or immediate pre-token error:
+                    # retry the same model once, non-streaming.
+                    stream = False
+                    continue
+                raise
+        raise ModelError("variant retries exhausted")
+
+    def mark_model_failure(self, model, error):
+        kind, cooldown, reason = classify_error(
+            error.status, str(error), error.retry_after)
+        self.db.query(
+            "UPDATE chat_models SET cooldown_until=?, last_error=? WHERE id=?",
+            [int(time.time()) + cooldown,
+             short_error("%s: %s" % (kind, error)), int(model["id"])])
+        return kind, reason
+
+    def mark_model_success(self, model, latency_ms):
+        old = int(model.get("avg_latency_ms") or 0)
+        avg = int(old * 0.7 + latency_ms * 0.3) if old else int(latency_ms)
+        self.db.query("UPDATE chat_models SET avg_latency_ms=?, last_error='',"
+                      " cooldown_until=0 WHERE id=?", [avg, int(model["id"])])
+
+    def notify_owner_failure(self, user, failures):
+        if int(user["telegram_id"]) == self.cfg.owner_id:
+            return
+        lines = "\n".join("• %s — %s" % (esc(name), esc(reason))
+                          for name, reason in failures)
+        try:
+            self.tg.send(self.cfg.owner_id,
+                         "⚠️ همه مدل‌ها برای کاربر %s خراب شدند:\n%s"
+                         % (fa_digits(user["telegram_id"]), lines))
+        except Exception:
+            pass
+
+    def run_chat(self, user, chat_id, payload, request_id=None):
+        with self.user_lock(user["telegram_id"]):
+            self._run_chat_locked(user, chat_id, payload, request_id)
+
+    def _run_chat_locked(self, user, chat_id, payload, request_id=None):
+        conv = None
+        if payload.get("conversation_id"):
+            conv = self.db.one(
+                "SELECT * FROM chat_conversations WHERE id=? AND user_id=?",
+                [int(payload["conversation_id"]), int(user["telegram_id"])])
+        if not conv:
+            conv = self.active_conversation(user)
+        payload["conversation_id"] = int(conv["id"])
+        media_kind = payload.get("media_kind") or ""
+        capability = MEDIA_CAP.get(media_kind)
+        models = self.all_models()
+        candidates, earliest = candidate_order(
+            models, user, capability=capability,
+            forced_id=payload.get("forced_model_id"))
+        if not candidates:
+            if request_id is None:
+                request_id = self.save_request(user, conv["id"], payload)
+            else:
+                self.update_request(request_id, payload, "failed")
+            if earliest:
+                wait_min = max(1, (earliest - int(time.time()) + 59) // 60)
+                text = ("⏸️ همه مدل‌ها در استراحت‌اند؛ حدود %s دقیقه دیگر "
+                        "دوباره تلاش کن." % fa_digits(wait_min))
+            elif capability:
+                text = ("❌ هیچ مدل فعالی %s را پشتیبانی نمی‌کند."
+                        % MEDIA_LABEL.get(media_kind, "این رسانه"))
+            else:
+                text = "❌ هنوز مدل فعالی اضافه نشده است."
+            self.tg.send(chat_id, text,
+                         [[{"text": "🔁 تلاش دوباره",
+                            "callback_data": cb_retry(request_id)}],
+                          self.back_row(cb_home())])
+            return
+
+        # Save the user message once (retries reuse it).
+        text_prompt = (payload.get("text") or "").strip() or \
+            MEDIA_DEFAULT_PROMPT.get(media_kind, "")
+        saved_id = payload.get("saved_user_msg_id")
+        if not saved_id:
+            now = int(time.time())
+            self.db.query(
+                "INSERT INTO chat_messages (conversation_id, user_id, role,"
+                " content, media_kind, media_file_id, media_name, created_at)"
+                " VALUES (?, ?, 'user', ?, ?, ?, ?, ?)",
+                [int(conv["id"]), int(user["telegram_id"]), text_prompt,
+                 media_kind, payload.get("file_id") or "",
+                 payload.get("file_name") or "", now])
+            saved_id = self.db.last_id("chat_messages")
+            payload["saved_user_msg_id"] = saved_id
+            count = int((self.db.one(
+                "SELECT COUNT(*) AS c FROM chat_messages"
+                " WHERE conversation_id=?", [int(conv["id"])]) or {}).get("c") or 0)
+            title = conv.get("title") or ""
+            if count <= 1 or title in ("", "گفت‌وگوی جدید"):
+                title = (text_prompt or MEDIA_LABEL.get(media_kind, "گفت‌وگو"))[:40]
+            self.db.query("UPDATE chat_conversations SET title=?, updated_at=?"
+                          " WHERE id=?", [title, now, int(conv["id"])])
+            conv["title"] = title
+        if request_id is None:
+            request_id = self.save_request(user, conv["id"], payload)
+        else:
+            self.update_request(request_id, payload, "pending")
+
+        conv = self.maybe_summarize(conv, candidates)
+        messages = self.build_context(conv, exclude_msg_id=saved_id)
+        if media_kind:
+            try:
+                part, extra = self.media_content_part(payload)
+            except Exception as e:
+                self.update_request(request_id, payload, "failed")
+                self.tg.send(chat_id,
+                             "❌ فایل گرفته نشد (%s). اگر بزرگ‌تر از ۲۰ مگابایت "
+                             "است، کوچک‌ترش کن." % esc(short_error(str(e))),
+                             [[{"text": "🔁 تلاش دوباره",
+                                "callback_data": cb_retry(request_id)}]])
+                return
+            content = [{"type": "text", "text": text_prompt + extra}]
+            if part:
+                content.append(part)
+            messages.append({"role": "user", "content": content})
+        else:
+            messages.append({"role": "user", "content": text_prompt})
+
+        status = StatusMessage(self.tg, chat_id, candidates[0])
+        failures = []
+        answer = None
+        for idx, model in enumerate(candidates):
+            status.set_model(model)
+            started = time.time()
+            try:
+                content, tokens = self.attempt_model(model, messages)
+                latency_ms = int((time.time() - started) * 1000)
+                self.mark_model_success(model, latency_ms)
+                answer = (model, content, tokens, latency_ms)
+                break
+            except ModelError as e:
+                kind, reason = self.mark_model_failure(model, e)
+                failures.append((model_display(model), reason))
+                if idx + 1 < len(candidates):
+                    nxt = candidates[idx + 1]
+                    try:
+                        self.tg.send(
+                            chat_id,
+                            "⚠️ مدل «%s» کار نکرد (%s)؛ ادامه چت به مدل "
+                            "«%s» منتقل شد."
+                            % (esc(model_display(model)), esc(reason),
+                               esc(model_display(nxt))))
+                    except Exception:
+                        pass
+            except Exception as e:  # decrypt/config errors etc.
+                failures.append((model_display(model), short_error(str(e))))
+        status.delete()
+
+        if not answer:
+            self.update_request(request_id, payload, "failed")
+            self.tg.send(
+                chat_id,
+                "❌ همه مدل‌ها خراب شدند. پیامت ذخیره شده؛ کمی بعد دوباره "
+                "تلاش کن.",
+                [[{"text": "🔁 تلاش دوباره",
+                   "callback_data": cb_retry(request_id)}],
+                 self.back_row(cb_home())])
+            self.notify_owner_failure(user, failures)
+            return
+
+        model, content, tokens, latency_ms = answer
+        now = int(time.time())
+        self.db.query(
+            "INSERT INTO chat_messages (conversation_id, user_id, role,"
+            " content, model_name, tokens, created_at)"
+            " VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+            [int(conv["id"]), int(user["telegram_id"]), content,
+             model_display(model), int(tokens or 0), now])
+        self.db.query("UPDATE chat_conversations SET updated_at=? WHERE id=?",
+                      [now, int(conv["id"])])
+        self.update_request(request_id, payload, "done")
+        footer = "\n\n🤖 %s | ⏱ %s ثانیه | 🔢 %s توکن" % (
+            model_display(model), fa_digits(max(1, latency_ms // 1000)),
+            fa_digits(tokens or 0))
+        keyboard = [[{"text": "🆕 گفت‌وگوی جدید", "callback_data": cb_new_conv()},
+                     {"text": "💬 گفت‌وگوها", "callback_data": cb_convs(0)},
+                     {"text": "🏠 منو", "callback_data": cb_home()}]]
+        full = content + footer
+        if len(full) <= RICH_MAX_LEN:
+            try:
+                rich = markdown_to_rich(content) + \
+                    "<footer>%s</footer>" % esc(footer.strip())
+                self.tg.send_rich(chat_id, rich, keyboard)
+                return
+            except Exception:
+                pass
+        chunks = chunk_text(full)
+        for i, chunk in enumerate(chunks):
+            self.tg.send(chat_id, esc(chunk),
+                         keyboard if i == len(chunks) - 1 else None)
+
+    def run_image_gen(self, user, chat_id, prompt, request_id=None):
+        with self.user_lock(user["telegram_id"]):
+            payload = {"kind": "image_gen", "prompt": prompt}
+            candidates, earliest = candidate_order(
+                self.all_models(), user, capability="cap_image_gen")
+            if request_id is None:
+                request_id = self.save_request(user, 0, payload)
+            if not candidates:
+                self.update_request(request_id, payload, "failed")
+                text = ("⏸️ مدل‌های ساخت عکس در استراحت‌اند؛ کمی بعد تلاش کن."
+                        if earliest else
+                        "❌ هیچ مدل فعالی ساخت عکس را پشتیبانی نمی‌کند.")
+                self.tg.send(chat_id, text,
+                             [[{"text": "🔁 تلاش دوباره",
+                                "callback_data": cb_retry(request_id)}]])
+                return
+            status = StatusMessage(self.tg, chat_id, candidates[0],
+                                   verb="در حال ساخت عکس")
+            failures = []
+            for idx, model in enumerate(candidates):
+                status.set_model(model)
+                try:
+                    client = self.provider_client(model)
+                    kind, data = client.generate_image(model["model_id"], prompt)
+                    status.delete()
+                    caption = "🎨 %s" % model_display(model)
+                    if kind == "b64":
+                        self.tg.send_photo_bytes(
+                            chat_id, base64.b64decode(data), caption)
+                    else:
+                        self.tg.send_photo_url(chat_id, data, caption)
+                    self.update_request(request_id, payload, "done")
+                    return
+                except ModelError as e:
+                    kind_err, reason = self.mark_model_failure(model, e)
+                    failures.append((model_display(model), reason))
+                    if idx + 1 < len(candidates):
+                        try:
+                            self.tg.send(
+                                chat_id,
+                                "⚠️ مدل «%s» عکس نساخت (%s)؛ ادامه با مدل "
+                                "«%s»." % (esc(model_display(model)), esc(reason),
+                                           esc(model_display(candidates[idx + 1]))))
+                        except Exception:
+                            pass
+                except Exception as e:
+                    failures.append((model_display(model), short_error(str(e))))
+            status.delete()
+            self.update_request(request_id, payload, "failed")
+            self.tg.send(chat_id, "❌ ساخت عکس با همه مدل‌ها خراب شد.",
+                         [[{"text": "🔁 تلاش دوباره",
+                            "callback_data": cb_retry(request_id)}]])
+            self.notify_owner_failure(user, failures)
+
+    def run_capability_test(self, chat_id, model_id, image_gen_only=False):
+        model = self.get_model(model_id)
+        if not model:
+            return
+        client = self.provider_client(model)
+        results = []
+
+        def check(cap_key, messages, max_tokens=32):
+            try:
+                _, _, ok = client.chat_nonstream(
+                    {"model": model["model_id"], "messages": messages,
+                     "max_tokens": max_tokens}, timeout=45)
+                good = bool(ok)
+                detail = "" if good else "پاسخ خالی"
+            except ModelError as e:
+                good, detail = False, short_error(str(e), 80)
+            except Exception as e:
+                good, detail = False, short_error(str(e), 80)
+            self.db.query("UPDATE chat_models SET %s=? WHERE id=?"
+                          % CAP_COLUMNS[cap_key],
+                          [1 if good else 0, int(model_id)])
+            results.append((CAP_LABELS[cap_key], good, detail))
+
+        if image_gen_only:
+            try:
+                client.generate_image(model["model_id"],
+                                      "a tiny red circle on white background")
+                good, detail = True, ""
+            except Exception as e:
+                good, detail = False, short_error(str(e), 80)
+            self.db.query("UPDATE chat_models SET cap_image_gen=? WHERE id=?",
+                          [1 if good else 0, int(model_id)])
+            results.append((CAP_LABELS["ig"], good, detail))
+        else:
+            check("tx", [{"role": "user", "content": "فقط بنویس: سلام"}], 16)
+            check("im", [{"role": "user", "content": [
+                {"type": "text", "text": "در این عکس چه می‌بینی؟ کوتاه بگو."},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64," + TINY_PNG_B64}}]}])
+            file_b64 = base64.b64encode("سلام دنیا".encode()).decode()
+            check("fi", [{"role": "user", "content": [
+                {"type": "text", "text": "متن این فایل چیست؟"},
+                {"type": "file", "file": {
+                    "filename": "test.txt",
+                    "file_data": "data:text/plain;base64," + file_b64}}]}])
+            check("vo", [{"role": "user", "content": [
+                {"type": "text", "text": "این صوت را گوش کن و کوتاه جواب بده."},
+                {"type": "input_audio", "input_audio": {
+                    "data": tiny_wav_b64(), "format": "wav"}}]}])
+        lines = "\n".join("%s %s%s" % ("✅" if good else "❌", label,
+                                       (" — " + esc(detail)) if detail else "")
+                          for label, good, detail in results)
+        self.tg.send(chat_id,
+                     "🧪 نتیجه تست «%s»:\n%s\n\nجست‌وجو خودکار تست نمی‌شود؛ "
+                     "دستی روشن/خاموشش کن." % (esc(model_display(model)), lines),
+                     [[{"text": "🤖 برگشت به مدل",
+                        "callback_data": cb_model(model_id)}]])
+
+
+
+    # ----- update handling -----
+    def handle_update(self, update):
+        if "callback_query" in update:
+            self.handle_callback(update["callback_query"])
+        elif "message" in update:
+            self.handle_message(update["message"])
+
+    def authorized_user(self, telegram_id, chat_id):
+        user = self.get_user(telegram_id)
+        if not user or not int(user.get("enabled") or 0):
+            self.tg.send(
+                chat_id,
+                "سلام 👋 این ربات خصوصی است و هنوز برای تو فعال نشده.\n"
+                "آیدی عددی تلگرامت: <code>%s</code>\n"
+                "این آیدی را برای مالک ربات بفرست تا اضافه‌ات کند."
+                % fa_digits(telegram_id))
+            return None
+        self.touch_user(user)
+        return user
+
+    def handle_message(self, msg):
+        chat_id = (msg.get("chat") or {}).get("id")
+        sender = msg.get("from") or {}
+        if not chat_id or not sender.get("id"):
+            return
+        user = self.authorized_user(sender["id"], chat_id)
+        if not user:
+            return
+        text = (msg.get("text") or "").strip()
+        if text.startswith("/start") or text.startswith("/menu"):
+            self.clear_pending(user["telegram_id"])
+            self.show_home(chat_id, user)
+            return
+        if text.startswith("/new"):
+            self.new_conversation(user)
+            self.tg.send(chat_id, "🆕 گفت‌وگوی جدید شروع شد. پیامت را بنویس.",
+                         self.main_keyboard(user))
+            return
+        media = self.extract_media(msg)
+        if media:
+            self.handle_media(user, chat_id, media)
+            return
+        if not text:
+            self.tg.send(chat_id, "این نوع پیام را نمی‌شناسم؛ متن، عکس، فایل "
+                                  "یا پیام صوتی بفرست.")
+            return
+        pending = self.get_pending(user["telegram_id"])
+        if pending and self.handle_pending_text(user, chat_id, msg, text, pending):
+            return
+        self.run_job(self.run_chat, user, chat_id, {"kind": "chat", "text": text})
+
+    @staticmethod
+    def extract_media(msg):
+        caption = (msg.get("caption") or "").strip()
+        if msg.get("photo"):
+            photo = max(msg["photo"], key=lambda p: int(p.get("file_size") or 0))
+            return {"media_kind": "photo", "file_id": photo["file_id"],
+                    "file_size": int(photo.get("file_size") or 0),
+                    "mime": "image/jpeg", "file_name": "", "text": caption}
+        if msg.get("document"):
+            doc = msg["document"]
+            return {"media_kind": "document", "file_id": doc["file_id"],
+                    "file_size": int(doc.get("file_size") or 0),
+                    "mime": doc.get("mime_type") or "",
+                    "file_name": doc.get("file_name") or "", "text": caption}
+        for kind in ("voice", "audio"):
+            if msg.get(kind):
+                item = msg[kind]
+                return {"media_kind": kind, "file_id": item["file_id"],
+                        "file_size": int(item.get("file_size") or 0),
+                        "mime": item.get("mime_type") or "audio/ogg",
+                        "file_name": item.get("file_name") or "",
+                        "text": caption}
+        return None
+
+    def handle_media(self, user, chat_id, media):
+        if int(media.get("file_size") or 0) > MAX_MEDIA_BYTES:
+            self.tg.send(chat_id, "❌ حجم فایل بیشتر از ۲۰ مگابایت است.")
+            return
+        payload = {"kind": "chat", "text": media.get("text") or "",
+                   "media_kind": media["media_kind"],
+                   "file_id": media["file_id"],
+                   "file_name": media.get("file_name") or "",
+                   "mime": media.get("mime") or ""}
+        capability = MEDIA_CAP[media["media_kind"]]
+        models = self.all_models()
+        first_candidates, _ = candidate_order(models, user)
+        capable, _ = candidate_order(models, user, capability=capability)
+        if not capable:
+            self.tg.send(chat_id,
+                         "❌ هیچ مدل فعالی %s را پشتیبانی نمی‌کند."
+                         % MEDIA_LABEL[media["media_kind"]],
+                         self.main_keyboard(user))
+            return
+        first = first_candidates[0] if first_candidates else None
+        if first and not int(first.get(capability) or 0):
+            request_id = self.save_request(user, 0, payload,
+                                           status="awaiting_media_choice")
+            self.tg.send(
+                chat_id,
+                "مدل فعلی «%s» %s را پشتیبانی نمی‌کند."
+                % (esc(model_display(first)), MEDIA_LABEL[media["media_kind"]]),
+                [[{"text": "🔄 تغییر مدل و ارسال",
+                   "callback_data": cb_media_go(request_id)}],
+                 [{"text": "✖️ لغو و نوشتن متن",
+                   "callback_data": cb_media_cancel(request_id)}]])
+            return
+        self.run_job(self.run_chat, user, chat_id, payload)
+
+    def handle_pending_text(self, user, chat_id, msg, text, pending):
+        kind = pending["kind"]
+        data = pending.get("data") or {}
+        uid = user["telegram_id"]
+        owner_only = kind.startswith(("add_provider", "add_model_manual",
+                                      "add_user", "edit_provider",
+                                      "edit_model_name", "provider_models"))
+        if owner_only and not self.is_owner(user):
+            self.clear_pending(uid)
+            return True
+        if kind == "add_provider_name":
+            self.ask_text(chat_id, user, "add_provider_base",
+                          "🔗 حالا <b>base_url</b> ارائه‌دهنده را بفرست "
+                          "(مثلاً <code>https://api.example.com/v1</code>):",
+                          {"name": text[:80]})
+            return True
+        if kind == "add_provider_base":
+            base = valid_base_url(text)
+            if not base:
+                self.tg.send(chat_id, "❌ آدرس معتبر نیست؛ با http یا https "
+                                      "شروع شود. دوباره بفرست:")
+                return True
+            self.ask_text(chat_id, user, "add_provider_key",
+                          "🔑 حالا <b>کلید API</b> را بفرست. پیامت بلافاصله "
+                          "حذف و کلید رمزنگاری‌شده ذخیره می‌شود:",
+                          {"name": data.get("name") or "ارائه‌دهنده",
+                           "base_url": base})
+            return True
+        if kind == "add_provider_key":
+            self.tg.delete(chat_id, msg.get("message_id"))
+            self.clear_pending(uid)
+            self.db.query(
+                "INSERT INTO chat_providers (name, base_url, api_key_enc,"
+                " created_at) VALUES (?, ?, ?, ?)",
+                [data.get("name") or "ارائه‌دهنده", data.get("base_url") or "",
+                 encrypt_secret(self.cfg.key_material, text.strip()),
+                 int(time.time())])
+            provider_id = self.db.last_id("chat_providers")
+            self.tg.send(chat_id, "✅ ارائه‌دهنده «%s» اضافه شد. در حال گرفتن "
+                                  "فهرست مدل‌ها…" % esc(data.get("name") or ""))
+            self.start_provider_models(chat_id, user, provider_id)
+            return True
+        if kind.startswith("add_model_manual:"):
+            provider_id = int(kind.split(":", 1)[1])
+            model_db_id = self.add_model(provider_id, text)
+            self.clear_pending(uid)
+            if model_db_id:
+                self.tg.send(chat_id, "✅ مدل اضافه شد.")
+                self.show_model(chat_id, model_db_id)
+            else:
+                self.tg.send(chat_id, "❌ model_id خالی است.")
+            return True
+        if kind == "add_user":
+            self.clear_pending(uid)
+            if not re.fullmatch(r"\d{3,20}", text):
+                self.tg.send(chat_id, "❌ فقط آیدی عددی تلگرام را بفرست.")
+                self.show_users(chat_id, 0)
+                return True
+            now = int(time.time())
+            self.db.query(
+                "INSERT INTO chat_users (telegram_id, is_owner, enabled, mode,"
+                " allow_manual, created_at, last_seen_at)"
+                " VALUES (?, 0, 1, 'auto', 1, ?, ?)"
+                " ON CONFLICT(telegram_id) DO UPDATE SET enabled=1",
+                [int(text), now, now])
+            self.tg.send(chat_id, "✅ کاربر %s اضافه شد." % fa_digits(text))
+            self.show_user(chat_id, int(text))
+            return True
+        if kind.startswith("rename_conv:"):
+            conv_id = int(kind.split(":", 1)[1])
+            self.clear_pending(uid)
+            self.db.query("UPDATE chat_conversations SET title=? WHERE id=?"
+                          " AND user_id=?", [text[:80], conv_id, int(uid)])
+            self.show_conversation(chat_id, user, conv_id)
+            return True
+        if kind == "image_prompt":
+            self.clear_pending(uid)
+            self.run_job(self.run_image_gen, user, chat_id, text)
+            return True
+        if kind.startswith("edit_provider_key:"):
+            provider_id = int(kind.split(":", 1)[1])
+            self.tg.delete(chat_id, msg.get("message_id"))
+            self.clear_pending(uid)
+            self.db.query("UPDATE chat_providers SET api_key_enc=? WHERE id=?",
+                          [encrypt_secret(self.cfg.key_material, text.strip()),
+                           provider_id])
+            self.tg.send(chat_id, "✅ کلید عوض شد.")
+            self.show_provider(chat_id, provider_id)
+            return True
+        if kind.startswith("edit_provider_base:"):
+            provider_id = int(kind.split(":", 1)[1])
+            base = valid_base_url(text)
+            if not base:
+                self.tg.send(chat_id, "❌ آدرس معتبر نیست. دوباره بفرست:")
+                return True
+            self.clear_pending(uid)
+            self.db.query("UPDATE chat_providers SET base_url=? WHERE id=?",
+                          [base, provider_id])
+            self.show_provider(chat_id, provider_id)
+            return True
+        if kind.startswith("edit_model_name:"):
+            model_id = int(kind.split(":", 1)[1])
+            self.clear_pending(uid)
+            self.db.query("UPDATE chat_models SET display_name=? WHERE id=?",
+                          [text[:80], model_id])
+            self.show_model(chat_id, model_id)
+            return True
+        return False
+
+    def handle_callback(self, cb):
+        chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+        message_id = (cb.get("message") or {}).get("message_id")
+        sender = cb.get("from") or {}
+        data = cb.get("data") or ""
+        try:
+            if not chat_id or not sender.get("id"):
+                return
+            user = self.authorized_user(sender["id"], chat_id)
+            if not user:
+                return
+            self.dispatch_callback(user, chat_id, message_id, data)
+        finally:
+            self.tg.answer(cb.get("id"))
+
+    def dispatch_callback(self, user, chat_id, message_id, data):
+        uid = int(user["telegram_id"])
+        owner = self.is_owner(user)
+        parts = data.split(":")
+
+        def num(index, default=0):
+            try:
+                return int(parts[index])
+            except (IndexError, ValueError):
+                return default
+
+        if data == "noop":
+            return
+        if data == cb_home():
+            self.clear_pending(uid)
+            self.show_home(chat_id, user, message_id)
+        elif data == cb_new_conv():
+            self.clear_pending(uid)
+            self.new_conversation(user)
+            self.show_screen(chat_id,
+                             "🆕 گفت‌وگوی جدید شروع شد. پیامت را بنویس.",
+                             self.main_keyboard(user), message_id)
+        elif parts[0] == "convs":
+            self.show_conversations(chat_id, user, num(1), message_id)
+        elif parts[:2] == ["conv", "o"]:
+            self.show_conversation(chat_id, user, num(2), message_id)
+        elif parts[:2] == ["conv", "r"]:
+            self.ask_text(chat_id, user, "rename_conv:%d" % num(2),
+                          "✏️ نام جدید گفت‌وگو را بفرست:")
+        elif parts[:2] == ["conv", "d"]:
+            self.confirm_screen(chat_id, "🗑️ این گفت‌وگو و پیام‌هایش حذف شود؟",
+                                cb_conv_del_yes(num(2)), cb_convs(0), message_id)
+        elif parts[:2] == ["conv", "dy"]:
+            self.db.query("DELETE FROM chat_messages WHERE conversation_id=?"
+                          " AND user_id=?", [num(2), uid])
+            self.db.query("DELETE FROM chat_conversations WHERE id=?"
+                          " AND user_id=?", [num(2), uid])
+            if int(user.get("active_conversation_id") or 0) == num(2):
+                self.db.query("UPDATE chat_users SET active_conversation_id=0"
+                              " WHERE telegram_id=?", [uid])
+            self.show_conversations(chat_id, user, 0, message_id)
+        elif data == cb_stats():
+            self.show_phase3(chat_id, "آمار", message_id)
+        elif data == cb_profile():
+            self.show_phase3(chat_id, "پروفایل من", message_id)
+        elif data == cb_settings():
+            self.show_settings(chat_id, user, message_id)
+        elif data == cb_cancel():
+            self.clear_pending(uid)
+            self.show_home(chat_id, user, message_id)
+        elif data == cb_image_gen():
+            self.ask_text(chat_id, user, "image_prompt",
+                          "🎨 توضیح عکسی را که می‌خواهی بفرست:")
+        elif parts[0] == "selmodel":
+            if owner or int(user.get("allow_manual") or 0):
+                self.show_select_model(chat_id, user, num(1), message_id)
+        elif data == cb_select_auto():
+            self.db.query("UPDATE chat_users SET mode='auto' WHERE telegram_id=?",
+                          [uid])
+            user["mode"] = "auto"
+            self.show_select_model(chat_id, user, 0, message_id)
+        elif parts[0] == "sel" and len(parts) == 2:
+            if owner or int(user.get("allow_manual") or 0):
+                self.db.query("UPDATE chat_users SET mode='manual',"
+                              " selected_model_id=? WHERE telegram_id=?",
+                              [num(1), uid])
+                user["mode"] = "manual"
+                user["selected_model_id"] = num(1)
+                self.show_select_model(chat_id, user, 0, message_id)
+        elif parts[0] == "retry":
+            self.retry_request(user, chat_id, num(1))
+        elif parts[:2] == ["media", "go"]:
+            self.media_go(user, chat_id, num(2), message_id)
+        elif parts[:2] == ["media", "cancel"]:
+            self.db.query("UPDATE chat_requests SET status='cancelled'"
+                          " WHERE id=? AND user_id=?", [num(2), uid])
+            self.show_screen(chat_id, "✖️ لغو شد. پیام متنی‌ات را بنویس.",
+                             self.main_keyboard(user), message_id)
+        elif not owner:
+            self.show_home(chat_id, user, message_id)
+        elif parts[0] == "models":
+            self.show_models(chat_id, num(1), message_id)
+        elif parts[0] == "model" and len(parts) == 2:
+            self.show_model(chat_id, num(1), message_id)
+        elif parts[:2] == ["model", "t"]:
+            self.db.query("UPDATE chat_models SET enabled=1-enabled,"
+                          " cooldown_until=0 WHERE id=?", [num(2)])
+            self.show_model(chat_id, num(2), message_id)
+        elif parts[:2] == ["model", "up"]:
+            self.move_model(num(2), -1)
+            self.show_model(chat_id, num(2), message_id)
+        elif parts[:2] == ["model", "dn"]:
+            self.move_model(num(2), 1)
+            self.show_model(chat_id, num(2), message_id)
+        elif parts[:2] == ["model", "cap"] and parts[3] in CAP_COLUMNS:
+            col = CAP_COLUMNS[parts[3]]
+            self.db.query("UPDATE chat_models SET %s=1-%s WHERE id=?"
+                          % (col, col), [num(2)])
+            self.show_model(chat_id, num(2), message_id)
+        elif parts[:2] == ["model", "test"]:
+            self.tg.send(chat_id, "🧪 تست قابلیت‌ها شروع شد؛ کمی صبر کن…")
+            self.run_job(self.run_capability_test, chat_id, num(2), False)
+        elif parts[:2] == ["model", "igt"]:
+            self.confirm_screen(
+                chat_id,
+                "🎨 تست ساخت عکس یک عکس واقعی می‌سازد و ممکن است از سهمیه‌ات "
+                "کم کند. ادامه بدهم؟",
+                cb_model_ig_test_yes(num(2)), cb_model(num(2)), message_id)
+        elif parts[:2] == ["model", "igty"]:
+            self.tg.send(chat_id, "🎨 تست ساخت عکس شروع شد…")
+            self.run_job(self.run_capability_test, chat_id, num(2), True)
+        elif parts[:2] == ["model", "ren"]:
+            self.ask_text(chat_id, user, "edit_model_name:%d" % num(2),
+                          "✏️ نام نمایشی جدید مدل را بفرست:")
+        elif parts[:2] == ["model", "d"]:
+            self.confirm_screen(chat_id, "🗑️ این مدل حذف شود؟",
+                                cb_model_del_yes(num(2)), cb_model(num(2)),
+                                message_id)
+        elif parts[:2] == ["model", "dy"]:
+            self.db.query("DELETE FROM chat_models WHERE id=?", [num(2)])
+            self.show_models(chat_id, 0, message_id)
+        elif parts[0] == "providers":
+            self.show_providers(chat_id, num(1), message_id)
+        elif data == cb_provider_add():
+            self.ask_text(chat_id, user, "add_provider_name",
+                          "🏢 اسم ارائه‌دهنده را بفرست (مثلاً OpenRouter):")
+        elif parts[0] == "prov" and len(parts) == 2:
+            self.show_provider(chat_id, num(1), message_id)
+        elif parts[:2] == ["prov", "t"]:
+            self.db.query("UPDATE chat_providers SET enabled=1-enabled"
+                          " WHERE id=?", [num(2)])
+            self.show_provider(chat_id, num(2), message_id)
+        elif parts[:2] == ["prov", "base"]:
+            self.ask_text(chat_id, user, "edit_provider_base:%d" % num(2),
+                          "🔗 base_url جدید را بفرست:")
+        elif parts[:2] == ["prov", "key"]:
+            self.ask_text(chat_id, user, "edit_provider_key:%d" % num(2),
+                          "🔑 کلید API جدید را بفرست؛ پیامت بلافاصله حذف "
+                          "می‌شود:")
+        elif parts[:2] == ["prov", "models"]:
+            self.start_provider_models(chat_id, user, num(2), message_id)
+        elif parts[:2] == ["prov", "manual"]:
+            self.ask_text(chat_id, user, "add_model_manual:%d" % num(2),
+                          "✍️ <b>model_id</b> را بفرست:")
+        elif parts[:2] == ["prov", "d"]:
+            self.confirm_screen(
+                chat_id, "🗑️ ارائه‌دهنده و همه مدل‌هایش حذف شود؟",
+                cb_provider_del_yes(num(2)), cb_provider(num(2)), message_id)
+        elif parts[:2] == ["prov", "dy"]:
+            self.db.query("DELETE FROM chat_models WHERE provider_id=?", [num(2)])
+            self.db.query("DELETE FROM chat_providers WHERE id=?", [num(2)])
+            self.show_providers(chat_id, 0, message_id)
+        elif parts[:2] == ["pm", "t"]:
+            self.pm_toggle(user, chat_id, num(2), num(3), message_id)
+        elif parts[:2] == ["pm", "p"]:
+            pending = self.get_pending(uid)
+            if pending and pending["kind"] == "provider_models:%d" % num(2):
+                data_json = pending["data"]
+                data_json["page"] = num(3)
+                self.set_pending(uid, pending["kind"], data_json)
+                self.show_provider_models(chat_id, user, num(2), message_id)
+        elif parts[:2] == ["pm", "ok"]:
+            self.pm_confirm(user, chat_id, num(2), message_id)
+        elif parts[0] == "users":
+            self.show_users(chat_id, num(1), message_id)
+        elif data == cb_user_add():
+            self.ask_text(chat_id, user, "add_user",
+                          "👤 آیدی عددی تلگرام کاربر را بفرست:")
+        elif parts[0] == "user" and len(parts) == 2:
+            self.show_user(chat_id, num(1), message_id)
+        elif parts[:2] == ["user", "t"]:
+            self.db.query("UPDATE chat_users SET enabled=1-enabled"
+                          " WHERE telegram_id=? AND is_owner=0", [num(2)])
+            self.show_user(chat_id, num(2), message_id)
+        elif parts[:2] == ["user", "am"]:
+            self.db.query("UPDATE chat_users SET allow_manual=1-allow_manual"
+                          " WHERE telegram_id=?", [num(2)])
+            self.show_user(chat_id, num(2), message_id)
+        elif parts[:2] == ["user", "d"]:
+            self.confirm_screen(chat_id, "🗑️ این کاربر حذف شود؟",
+                                cb_user_del_yes(num(2)), cb_user(num(2)),
+                                message_id)
+        elif parts[:2] == ["user", "dy"]:
+            self.db.query("DELETE FROM chat_users WHERE telegram_id=?"
+                          " AND is_owner=0", [num(2)])
+            self.show_users(chat_id, 0, message_id)
+        else:
+            self.show_home(chat_id, user, message_id)
+
+    def pm_toggle(self, user, chat_id, provider_id, idx, message_id):
+        pending = self.get_pending(user["telegram_id"])
+        if not pending or pending["kind"] != "provider_models:%d" % provider_id:
+            self.show_provider(chat_id, provider_id, message_id)
+            return
+        data = pending["data"]
+        selected = set(data.get("selected") or [])
+        if idx in selected:
+            selected.discard(idx)
+        else:
+            selected.add(idx)
+        data["selected"] = sorted(selected)
+        self.set_pending(user["telegram_id"], pending["kind"], data)
+        self.show_provider_models(chat_id, user, provider_id, message_id)
+
+    def pm_confirm(self, user, chat_id, provider_id, message_id):
+        pending = self.get_pending(user["telegram_id"])
+        if not pending or pending["kind"] != "provider_models:%d" % provider_id:
+            self.show_provider(chat_id, provider_id, message_id)
+            return
+        data = pending["data"]
+        ids = data.get("models") or []
+        added = 0
+        for idx in sorted(data.get("selected") or []):
+            if 0 <= idx < len(ids) and self.add_model(provider_id, ids[idx]):
+                added += 1
+        self.clear_pending(user["telegram_id"])
+        self.show_screen(chat_id, "✅ %s مدل اضافه شد." % fa_digits(added),
+                         [[{"text": "🤖 مدل‌ها", "callback_data": cb_models(0)}],
+                          self.back_row(cb_provider(provider_id))], message_id)
+
+    def media_go(self, user, chat_id, request_id, message_id):
+        row = self.db.one("SELECT * FROM chat_requests WHERE id=? AND user_id=?",
+                          [int(request_id), int(user["telegram_id"])])
+        if not row:
+            self.show_home(chat_id, user, message_id)
+            return
+        payload = json.loads(row.get("payload") or "{}")
+        capability = MEDIA_CAP.get(payload.get("media_kind") or "")
+        capable, _ = candidate_order(self.all_models(), user,
+                                     capability=capability)
+        if not capable:
+            self.tg.send(chat_id, "❌ مدل پشتیبانی‌کننده‌ای پیدا نشد.")
+            return
+        payload["forced_model_id"] = int(capable[0]["id"])  # this message only
+        self.update_request(request_id, payload, "pending")
+        self.run_job(self.run_chat, user, chat_id, payload, request_id)
+
+    def retry_request(self, user, chat_id, request_id):
+        row = self.db.one("SELECT * FROM chat_requests WHERE id=? AND user_id=?",
+                          [int(request_id), int(user["telegram_id"])])
+        if not row:
+            self.tg.send(chat_id, "❌ این درخواست پیدا نشد.")
+            return
+        payload = json.loads(row.get("payload") or "{}")
+        if payload.get("kind") == "image_gen":
+            self.run_job(self.run_image_gen, user, chat_id,
+                         payload.get("prompt") or "", request_id)
+        else:
+            self.run_job(self.run_chat, user, chat_id, payload, request_id)
+
+    # ----- polling -----
+    def run(self):
+        print("chatbot starting; owner=%s" % self.cfg.owner_id)
+        try:
+            self.ensure_schema()
+            state = self.get_state()
+            last = int(state.get("last_update_id") or 0)
+            self.offset = last + 1 if last else 0
+            self.reclaim_primary("startup")
+        except Exception as e:
+            print("chatbot startup setup failed (will retry): %s" % e)
+        threading.Thread(target=self.heartbeat_loop, daemon=True).start()
+        backoff = 2
+        while True:
+            try:
+                updates = self.tg.call(
+                    "getUpdates",
+                    {"offset": self.offset, "timeout": 25,
+                     "allowed_updates": ["message", "callback_query"]},
+                    timeout=40) or []
+                backoff = 2
+                for update in updates:
+                    update_id = int(update.get("update_id", 0))
+                    self.offset = max(self.offset, update_id + 1)
+                    try:
+                        last = int(self.get_state().get("last_update_id") or 0)
+                    except Exception:
+                        last = 0
+                    if update_id <= last:
+                        continue
+                    try:
+                        self.handle_update(update)
+                    except Exception as e:
+                        print("chatbot update error: %s" % short_error(str(e)))
+                    try:
+                        self.set_state("last_update_id", update_id)
+                    except Exception:
+                        pass
+            except KeyboardInterrupt:
+                print("chatbot stopped")
+                return
+            except Exception as e:
+                if getattr(e, "status", None) == 409 or "409" in str(e):
+                    print("chatbot polling conflict 409; reclaiming in 10s")
+                    time.sleep(10)
+                    try:
+                        self.ensure_schema()
+                        self.reclaim_primary("409 conflict")
+                        backoff = 2
+                    except Exception as reclaim_error:
+                        print("chatbot reclaim failed: %s" % reclaim_error)
+                        time.sleep(backoff)
+                        backoff = min(backoff * 2, 60)
+                    continue
+                print("chatbot polling error: %s (retry in %ss)" % (e, backoff))
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+
+
+class StatusMessage:
+    """'model is answering' message with estimated progress; deleted at end."""
+
+    def __init__(self, tg, chat_id, model, verb="در حال پاسخ"):
+        self.tg = tg
+        self.chat_id = chat_id
+        self.model = model
+        self.verb = verb
+        self.started = time.time()
+        self.message_id = None
+        self._stop = threading.Event()
+        try:
+            sent = tg.send(chat_id, self._text(1))
+            self.message_id = (sent or {}).get("message_id")
+        except Exception:
+            pass
+        if self.message_id:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def _text(self, pct):
+        return "🤖 <b>%s</b> %s…\n%s %s٪" % (
+            esc(model_display(self.model)), self.verb,
+            progress_bar(pct), fa_digits(pct))
+
+    def set_model(self, model):
+        if int(model["id"]) != int(self.model["id"]):
+            self.model = model
+            self.started = time.time()
+            self._edit()
+
+    def _edit(self):
+        if not self.message_id:
+            return
+        pct = estimate_pct((time.time() - self.started) * 1000,
+                           self.model.get("avg_latency_ms"))
+        try:
+            self.tg.edit(self.chat_id, self.message_id, self._text(pct))
+        except Exception:
+            pass
+
+    def _loop(self):
+        while not self._stop.wait(3):
+            self._edit()
+
+    def delete(self):
+        self._stop.set()
+        if self.message_id:
+            self.tg.delete(self.chat_id, self.message_id)
+            self.message_id = None
+
+def main():
+    cfg = Config()
+    missing = cfg.missing()
+    if missing:
+        print("chatbot disabled; missing env: %s" % ", ".join(missing))
+        return 1
+    Bot(cfg).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

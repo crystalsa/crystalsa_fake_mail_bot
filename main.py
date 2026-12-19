@@ -22,6 +22,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -2264,6 +2265,42 @@ class Bot:
                 backoff = min(backoff * 2, 60)
 
 
+def _chatbot_supervisor():
+    """Run the separate AI chatbot (chatbot/main.py) beside the email bot.
+
+    Isolated in its own process: a chatbot crash/restart never takes the
+    email bot down. Disabled until CHATBOT_BOT_TOKEN is set in .env, so
+    deploying this code before the new bot exists changes nothing.
+    """
+    script = os.path.join(BASE_DIR, "chatbot", "main.py")
+    if not os.path.isfile(script):
+        print("chatbot: chatbot/main.py not found; chatbot disabled")
+        return
+    backoff = 5
+    while True:
+        try:
+            proc = subprocess.Popen([sys.executable, script], cwd=BASE_DIR)
+            rc = proc.wait()
+            print("chatbot process exited rc=%s; restarting in %ss"
+                  % (rc, backoff))
+        except Exception as e:
+            print("chatbot supervisor error: %s; retrying in %ss" % (e, backoff))
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 120)
+
+
+def start_chatbot_if_configured():
+    load_dotenv()
+    if not (os.environ.get("CHATBOT_BOT_TOKEN") or "").strip():
+        print("chatbot: CHATBOT_BOT_TOKEN not set; chatbot disabled "
+              "(email bot unaffected)")
+        return False
+    threading.Thread(target=_chatbot_supervisor, daemon=True,
+                     name="chatbot-supervisor").start()
+    print("chatbot: supervisor started beside email bot")
+    return True
+
+
 def main():
     cfg = Config()
     missing = cfg.missing()
@@ -2272,6 +2309,7 @@ def main():
               file=sys.stderr)
         print("راهنما: README.md و .env.example را ببین.", file=sys.stderr)
         return 2
+    start_chatbot_if_configured()
     Bot(cfg).run()
     return 0
 

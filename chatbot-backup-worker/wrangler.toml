@@ -1,0 +1,52 @@
+# crystalsa-chatbot-backup — backup AI chatbot on Cloudflare Workers.
+# Replace every REPLACE_ME placeholder before deploying.
+# Secrets are NOT set here; add them with:
+#   wrangler secret put CHATBOT_BOT_TOKEN
+#   wrangler secret put CHATBOT_ENCRYPTION_KEY   (optional but recommended;
+#     must match the primary's value, or omit on both sides)
+#   wrangler secret put CHATBOT_WEBHOOK_SECRET
+
+name = "crystalsa-chatbot-backup"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Your Cloudflare Account ID (dashboard -> Workers & Pages -> Account ID).
+# REPLACE_ME
+account_id = "REPLACE_ME_ACCOUNT_ID"
+
+# Check the primary heartbeat every minute (cron minimum is 1 minute).
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Telegram numeric id of the owner.
+# REPLACE_ME
+OWNER_ID = "REPLACE_ME_OWNER_TELEGRAM_ID"
+# Public URL of THIS backup Worker (from the first deploy output),
+# without a trailing slash. The cron needs it to set the Telegram webhook.
+# REPLACE_ME
+BACKUP_WORKER_URL = "https://crystalsa-chatbot-backup.REPLACE_ME_SUBDOMAIN.workers.dev"
+# Take over when the primary heartbeat is older than this many seconds.
+FAILOVER_AFTER_SECONDS = "90"
+
+# Same D1 database as the email bot / chatbot primary (chat_* tables).
+[[d1_databases]]
+binding = "DB"
+database_name = "crystalsa-mail"
+# Output of: wrangler d1 create crystalsa-mail
+# REPLACE_ME
+database_id = "REPLACE_ME_DATABASE_ID"
+
+# Queue for chat jobs: webhook enqueues, consumer processes (long model
+# fallback chains). Create it once with:
+#   wrangler queues create crystalsa-chatbot-jobs
+[[queues.producers]]
+binding = "CHAT_QUEUE"
+queue = "crystalsa-chatbot-jobs"
+
+[[queues.consumers]]
+queue = "crystalsa-chatbot-jobs"
+max_batch_size = 1
+max_batch_timeout = 5
+max_retries = 2
