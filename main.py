@@ -17,10 +17,12 @@ import datetime
 import hashlib
 import hmac
 import html
+import http.client
 from html.parser import HTMLParser
 import json
 import os
 import random
+import ssl
 import re
 import subprocess
 import sys
@@ -712,10 +714,12 @@ class Config:
         # appears in the URL) and expire after 30 days.
         self.view_base_url = (env.get("VIEW_BASE_URL") or
             "https://crystalsa-mail-bot-backup.crystalsa.workers.dev").strip().rstrip("/")
-        self.poll_seconds = max(10, int(env.get("POLL_SECONDS") or 30))
+        # Idle-CPU guard: Wispbyte free tier stops servers for high average
+        # CPU, so never poll faster than these floors even if .env says so.
+        self.poll_seconds = max(30, int(env.get("POLL_SECONDS") or 30))
         # Failover (primary side). INSTANCE_NAME only labels logs/messages.
         self.instance_name = (env.get("INSTANCE_NAME") or "wispbyte").strip()
-        self.heartbeat_seconds = max(5, int(env.get("HEARTBEAT_SECONDS") or 20))
+        self.heartbeat_seconds = max(30, int(env.get("HEARTBEAT_SECONDS") or 30))
         self.failover_after_seconds = max(
             30, int(env.get("FAILOVER_AFTER_SECONDS") or 90))
         raw_domains = (env.get("DOMAINS_JSON") or "{}").strip()
@@ -746,28 +750,111 @@ class ApiError(Exception):
         self.status = status
 
 
+# Thread-local keep-alive connections (same approach as chatbot/main.py):
+# every D1/Telegram call used to pay a fresh TCP+TLS handshake via urllib,
+# which dominated idle CPU on the tiny free-tier vCPU. Connections are
+# reused per thread and dropped on any error; a stale reused connection is
+# retried once on a fresh socket, a fresh-connection failure is raised as-is
+# so requests are never silently duplicated.
+_http_local = threading.local()
+_SSL_CONTEXT = None
+
+
+def _ssl_context():
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _pooled_connection(scheme, host, port, timeout):
+    pool = getattr(_http_local, "pool", None)
+    if pool is None:
+        pool = _http_local.pool = {}
+    key = (scheme, host, port)
+    conn = pool.get(key)
+    if conn is not None:
+        return conn, True
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                           context=_ssl_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    pool[key] = conn
+    return conn, False
+
+
+def _drop_connection(scheme, host, port):
+    pool = getattr(_http_local, "pool", None) or {}
+    conn = pool.pop((scheme, host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _http_raw(url, method, data, headers, timeout, redirects=3):
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme or "https"
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    hdrs = {"User-Agent": "crystalsa-email-telegram-bot/1.0",
+            "Accept-Encoding": "identity",
+            "Connection": "keep-alive"}
+    hdrs.update(headers or {})
+    if data is not None:
+        hdrs["Content-Length"] = str(len(data))
+    for attempt in (0, 1):
+        conn, reused = _pooled_connection(scheme, host, port, timeout)
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            else:
+                conn.timeout = timeout
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            location = resp.getheader("Location") if status in (301, 302, 303, 307, 308) else None
+            if resp.will_close:
+                _drop_connection(scheme, host, port)
+        except Exception:
+            _drop_connection(scheme, host, port)
+            if reused and attempt == 0:
+                continue
+            raise
+        if location and redirects > 0:
+            return _http_raw(urllib.parse.urljoin(url, location), method,
+                             data, headers, timeout, redirects - 1)
+        return status, raw
+    raise ApiError("unreachable")  # pragma: no cover
+
+
 def http_json(url, method="GET", body=None, headers=None, timeout=35):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", "crystalsa-email-telegram-bot/1.0")
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
+    hdrs = {"Content-Type": "application/json"}
+    hdrs.update(headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
-    except urllib.error.HTTPError as e:
+        status, raw = _http_raw(url, method, data, hdrs, timeout)
+    except ApiError:
+        raise
+    except Exception as e:
+        raise ApiError(str(e))
+    if status >= 400:
         detail = ""
         try:
-            payload = json.loads(e.read().decode("utf-8", errors="replace") or "{}")
+            payload = json.loads(raw.decode("utf-8", errors="replace") or "{}")
             errs = payload.get("errors") or []
             detail = "; ".join(str(x.get("message", x)) for x in errs) or \
                 str(payload.get("description") or "")
         except Exception:
             pass
-        raise ApiError(detail or ("HTTP %s" % e.code), status=e.code)
-    except Exception as e:
-        raise ApiError(str(e))
+        raise ApiError(detail or ("HTTP %s" % status), status=status)
+    return json.loads(raw.decode("utf-8", errors="replace") or "{}")
 
 
 class Telegram:
@@ -820,10 +907,10 @@ class Telegram:
                    content_type or "application/octet-stream")).encode("utf-8")
         body = head + (data or b"") + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
         url = TELEGRAM_API.format(token=self.token, method="sendDocument")
-        req = urllib.request.Request(url, data=body, method="POST", headers={
-            "Content-Type": "multipart/form-data; boundary=%s" % boundary})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        _status, raw = _http_raw(
+            url, "POST", body,
+            {"Content-Type": "multipart/form-data; boundary=%s" % boundary}, 60)
+        payload = json.loads(raw.decode("utf-8", "replace"))
         if not payload.get("ok"):
             raise ApiError(str(payload.get("description") or "Telegram API error"))
         return payload.get("result")
@@ -971,6 +1058,10 @@ class Bot:
         self.offset = 0
         self.state_lock = threading.Lock()
         self.last_seen_id = self._load_state()
+        # Schema ensures run once per process (they used to fire on every
+        # heartbeat/inbox cycle: several extra D1 calls a minute, forever).
+        self._ensured = set()
+        self._ensure_lock = threading.Lock()
 
     # ----- state (last_seen_id) -----
     def _load_state(self):
@@ -988,10 +1079,17 @@ class Bot:
             pass  # tolerate read-only filesystems (Wispbyte resets anyway)
 
     # ----- shared failover state (D1 bot_state) -----
+    def _ensure_once(self, name, fn):
+        with self._ensure_lock:
+            if name in self._ensured:
+                return
+            fn()  # only marked done on success, so failures retry next cycle
+            self._ensured.add(name)
+
     def ensure_bot_state_table(self):
-        self.cf.d1_query(
+        self._ensure_once("bot_state", lambda: self.cf.d1_query(
             "CREATE TABLE IF NOT EXISTS bot_state "
-            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"))
 
     def get_bot_state(self):
         rows = self.cf.d1_query("SELECT key, value FROM bot_state")
@@ -1004,14 +1102,17 @@ class Bot:
             [str(key), str(value)])
 
     def ensure_bot_messages_table(self):
-        self.cf.d1_query(
+        self._ensure_once("bot_messages", lambda: self.cf.d1_query(
             "CREATE TABLE IF NOT EXISTS bot_messages ("
             "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
             "email_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT '', "
-            "PRIMARY KEY (chat_id, message_id))")
+            "PRIMARY KEY (chat_id, message_id))"))
 
     def ensure_email_columns(self):
-        """Add is_read/is_starred if missing (idempotent, cheap)."""
+        self._ensure_once("email_columns", self._ensure_email_columns)
+
+    def _ensure_email_columns(self):
+        """Add is_read/is_starred if missing (once per process)."""
         try:
             cols = {str(r.get("name")) for r in
                     self.cf.d1_query("PRAGMA table_info(emails)")}
@@ -1024,6 +1125,9 @@ class Bot:
             print("ensure_email_columns failed: %s" % e)
 
     def ensure_addresses(self):
+        self._ensure_once("addresses", self._ensure_addresses)
+
+    def _ensure_addresses(self):
         """Address registry (catch-all mode: unlimited addresses).
 
         Cloudflare caps routing rules at 200 per domain, so addresses
@@ -2234,9 +2338,9 @@ class Bot:
             try:
                 updates = self.tg.call(
                     "getUpdates",
-                    {"offset": self.offset, "timeout": 25,
+                    {"offset": self.offset, "timeout": 30,
                      "allowed_updates": ["message", "callback_query"]},
-                    timeout=40) or []
+                    timeout=45) or []
                 backoff = 2
                 for update in updates:
                     self.offset = max(self.offset, int(update.get("update_id", 0)) + 1)
@@ -2276,11 +2380,14 @@ def _chatbot_supervisor():
     if not os.path.isfile(script):
         print("chatbot: chatbot/main.py not found; chatbot disabled")
         return
-    backoff = 5
+    backoff = 15
     while True:
+        started = time.time()
         try:
-            proc = subprocess.Popen([sys.executable, script], cwd=BASE_DIR)
+            proc = subprocess.Popen([sys.executable, "-B", script], cwd=BASE_DIR)
             rc = proc.wait()
+            if time.time() - started > 300:
+                backoff = 15  # healthy run: forget old crash backoff
             print("chatbot process exited rc=%s; restarting in %ss"
                   % (rc, backoff))
         except Exception as e:

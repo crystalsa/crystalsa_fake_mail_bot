@@ -535,7 +535,7 @@ class Config:
         self.cf_d1_database_id = (env.get("CF_D1_DATABASE_ID") or "").strip()
         self.encryption_key = (env.get("CHATBOT_ENCRYPTION_KEY") or "").strip()
         self.webhook_secret = (env.get("CHATBOT_WEBHOOK_SECRET") or "").strip()
-        self.heartbeat_seconds = 20
+        self.heartbeat_seconds = 30  # failover threshold is 90s stale
         self.failover_after_seconds = max(
             30, int(env.get("FAILOVER_AFTER_SECONDS") or 90))
 
@@ -1099,10 +1099,9 @@ class Bot:
 
     def _writer_loop(self):
         while True:
-            try:
-                label, fn = self._write_queue.get(timeout=0.25)
-            except queue.Empty:
-                label, fn = None, None
+            # Block until work arrives (was a 0.25s poll = 4 wakeups/sec
+            # forever). _persist_last_update enqueues a wake-up sentinel.
+            label, fn = self._write_queue.get()
             if fn is not None:
                 try:
                     self._run_write(label, fn)
@@ -1153,7 +1152,12 @@ class Bot:
         with self._cache_lock:
             if update_id > self._last_update_id:
                 self._last_update_id = int(update_id)
+                wake = not self._last_update_dirty
                 self._last_update_dirty = True
+            else:
+                wake = False
+        if wake:
+            self._write_queue.put((None, None))  # wake the writer thread
 
     def _invalidate_caches(self):
         with self._cache_lock:
@@ -2818,9 +2822,9 @@ class Bot:
             try:
                 updates = self.tg.call(
                     "getUpdates",
-                    {"offset": self.offset, "timeout": 25,
+                    {"offset": self.offset, "timeout": 30,
                      "allowed_updates": ["message", "callback_query"]},
-                    timeout=40) or []
+                    timeout=45) or []
                 backoff = 2
                 for update in updates:
                     update_id = int(update.get("update_id", 0))
@@ -2897,7 +2901,7 @@ class StatusMessage:
             pass
 
     def _loop(self):
-        while not self._stop.wait(3):
+        while not self._stop.wait(5):
             self._edit()
 
     def delete(self):

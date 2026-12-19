@@ -231,13 +231,67 @@ class TestFailover(unittest.TestCase):
     def test_failover_config_defaults_and_overrides(self):
         cfg = main.Config({})
         self.assertEqual(cfg.instance_name, "wispbyte")
-        self.assertEqual(cfg.heartbeat_seconds, 20)
+        self.assertEqual(cfg.heartbeat_seconds, 30)
+        self.assertEqual(cfg.poll_seconds, 30)
         self.assertEqual(cfg.failover_after_seconds, 90)
+        # Idle-CPU floors: an old .env cannot re-enable hot polling.
         cfg = main.Config({"INSTANCE_NAME": "srv2", "HEARTBEAT_SECONDS": "10",
+                           "POLL_SECONDS": "5",
                            "FAILOVER_AFTER_SECONDS": "120"})
         self.assertEqual(cfg.instance_name, "srv2")
-        self.assertEqual(cfg.heartbeat_seconds, 10)
+        self.assertEqual(cfg.heartbeat_seconds, 30)
+        self.assertEqual(cfg.poll_seconds, 30)
         self.assertEqual(cfg.failover_after_seconds, 120)
+
+    def test_schema_ensures_run_once_per_process(self):
+        bot = main.Bot.__new__(main.Bot)
+        import threading as _t
+        bot._ensured = set()
+        bot._ensure_lock = _t.Lock()
+        calls = []
+        class FakeCF:
+            def d1_query(self, sql, params=None):
+                calls.append(sql)
+                return []
+        bot.cf = FakeCF()
+        for _ in range(5):
+            bot.ensure_bot_state_table()
+            bot.ensure_bot_messages_table()
+        self.assertEqual(len(calls), 2)
+
+    def test_http_connection_reused(self):
+        import http.client as _hc
+        instances = []
+        class FakeResp:
+            status = 200
+            will_close = False
+            def read(self):
+                return b'{"ok": true, "result": {}}'
+            def getheader(self, name):
+                return None
+        class FakeConn:
+            sock = None
+            timeout = None
+            def __init__(self, host, port, timeout=None, context=None):
+                instances.append(self)
+            def request(self, method, path, body=None, headers=None):
+                pass
+            def getresponse(self):
+                return FakeResp()
+            def close(self):
+                pass
+        orig = main.http.client.HTTPSConnection
+        main.http.client.HTTPSConnection = FakeConn
+        main._http_local.pool = {}
+        try:
+            main.http_json("https://api.telegram.org/botX/getMe",
+                           method="POST", body={})
+            main.http_json("https://api.telegram.org/botX/sendMessage",
+                           method="POST", body={})
+        finally:
+            main.http.client.HTTPSConnection = orig
+            main._http_local.pool = {}
+        self.assertEqual(len(instances), 1)
 
 
 if __name__ == "__main__":
