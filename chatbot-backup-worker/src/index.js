@@ -19,6 +19,9 @@ const PENDING_TTL = 900; // 15 minutes
 const PROGRESS_DEADLINE_MS = 20000;
 const OVERALL_CAP_MS = 300000;
 const NONSTREAM_CAP_MS = 120000;
+const CAP_TEST_PROGRESS_MS = 60000;
+const CAP_TEST_OVERALL_MS = 120000;
+const CAP_TEST_MAX_TOKENS = 256;
 const MAX_ATTEMPTS = 10; // bound subrequests per job on the free plan
 const MAX_STATUS_EDITS = 30;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -108,6 +111,24 @@ export function classifyError(status, message = "", retryAfterSec = 0) {
   }
   if (msg.includes("empty")) return { kind: "empty", cooldownSec: 300 };
   return { kind: "server", cooldownSec: 300 };
+}
+
+/**
+ * Capability-probe outcome: "unknown" = transient (timeout/5xx/429/empty;
+ * keep the previous cap value), "no" = definitive rejection only.
+ */
+export function capabilityOutcome(status, message = "") {
+  const msg = String(message || "").toLowerCase();
+  if (status === 429 || status >= 500) return "unknown";
+  if (["timeout", "timed out", "rate limit", "quota", "empty response",
+       "network", "connection", "temporarily", "overloaded", "try again"]
+      .some((x) => msg.includes(x))) return "unknown";
+  if ([400, 401, 403, 404, 422].includes(status)) return "no";
+  if (["unsupported", "not supported", "model not found", "invalid api key",
+       "unauthorized", "authentication"].some((x) => msg.includes(x))) {
+    return "no";
+  }
+  return "unknown";
 }
 
 export function errorReasonFa(kind) {
@@ -1139,8 +1160,11 @@ async function readErrorBody(res) {
  * deadline; falls back to non-streaming when the provider rejects stream,
  * stream_options, or web_search_options. Returns {text, tokens}.
  */
-async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
+async function attemptChat(cfg, model, messages,
+    { useSearch = false, progressDeadlineMs = PROGRESS_DEADLINE_MS,
+      overallCapMs = OVERALL_CAP_MS, maxTokens = 0 } = {}) {
   const base = { model: model.model_id, messages };
+  if (maxTokens) base.max_tokens = maxTokens;
   let search = useSearch && Number(model.cap_search) === 1;
   let includeUsage = true;
 
@@ -1150,7 +1174,7 @@ async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
     if (search) body.web_search_options = {};
     let res;
     try {
-      res = await providerFetch(cfg, model, "/chat/completions", body, OVERALL_CAP_MS);
+      res = await providerFetch(cfg, model, "/chat/completions", body, overallCapMs);
     } catch (err) {
       throw new ProviderError(0, `network: ${err.message}`);
     }
@@ -1167,7 +1191,8 @@ async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
         continue;
       }
       if ([400, 404, 422].includes(res.status) && lower.includes("stream")) {
-        return attemptChatNonStream(cfg, model, messages, search);
+        return attemptChatNonStream(cfg, model, messages, search,
+          { maxTokens, timeoutMs: overallCapMs });
       }
       throw new ProviderError(res.status, message, parseRetryAfter(res));
     }
@@ -1180,7 +1205,7 @@ async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
     const started = Date.now();
     try {
       for (;;) {
-        if (Date.now() - started > OVERALL_CAP_MS) {
+        if (Date.now() - started > overallCapMs) {
           throw new ProviderError(0, "timeout: overall cap");
         }
         let timer;
@@ -1189,7 +1214,7 @@ async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
           new Promise((_, reject) => {
             timer = setTimeout(
               () => reject(new ProviderError(0, "timeout: no progress")),
-              PROGRESS_DEADLINE_MS);
+              progressDeadlineMs);
           }),
         ]).finally(() => clearTimeout(timer));
         if (chunk.done) break;
@@ -1217,12 +1242,14 @@ async function attemptChat(cfg, model, messages, { useSearch = false } = {}) {
   throw new ProviderError(0, "server: request variants exhausted");
 }
 
-async function attemptChatNonStream(cfg, model, messages, search) {
+async function attemptChatNonStream(cfg, model, messages, search,
+    { maxTokens = 0, timeoutMs = NONSTREAM_CAP_MS } = {}) {
   const body = { model: model.model_id, messages, stream: false };
+  if (maxTokens) body.max_tokens = maxTokens;
   if (search) body.web_search_options = {};
   let res;
   try {
-    res = await providerFetch(cfg, model, "/chat/completions", body, NONSTREAM_CAP_MS);
+    res = await providerFetch(cfg, model, "/chat/completions", body, timeoutMs);
   } catch (err) {
     throw new ProviderError(0, `network: ${err.message}`);
   }
@@ -1230,7 +1257,8 @@ async function attemptChatNonStream(cfg, model, messages, search) {
     const message = await readErrorBody(res);
     if (search && message.toLowerCase().includes("web_search")) {
       await dbRun(cfg.db, "UPDATE chat_models SET cap_search=0 WHERE id=?", model.id);
-      return attemptChatNonStream(cfg, model, messages, false);
+      return attemptChatNonStream(cfg, model, messages, false,
+        { maxTokens, timeoutMs });
     }
     throw new ProviderError(res.status, message, parseRetryAfter(res));
   }
@@ -1691,13 +1719,24 @@ function tinyWavBase64() {
 const TINY_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 
-async function capabilityProbe(cfg, model, content) {
+async function capabilityProbe(cfg, model, content, stream = false) {
   try {
-    await attemptChatNonStream(cfg, model,
-      [{ role: "user", content }], false);
-    return { ok: true, error: "" };
+    const messages = [{ role: "user", content }];
+    if (stream) {
+      await attemptChat(cfg, model, messages, {
+        progressDeadlineMs: CAP_TEST_PROGRESS_MS,
+        overallCapMs: CAP_TEST_OVERALL_MS,
+        maxTokens: CAP_TEST_MAX_TOKENS,
+      });
+    } else {
+      await attemptChatNonStream(cfg, model, messages, false, {
+        maxTokens: CAP_TEST_MAX_TOKENS, timeoutMs: CAP_TEST_PROGRESS_MS,
+      });
+    }
+    return { outcome: "yes", error: "" };
   } catch (err) {
-    return { ok: false, error: truncateText(err.message, 80) };
+    return { outcome: capabilityOutcome(err.status || 0, err.message),
+             error: truncateText(err.message, 80) };
   }
 }
 
@@ -1711,11 +1750,11 @@ async function runCapabilityTests(cfg, chatId, modelId, messageId) {
     `# 🧪 تست قابلیت‌های ${model.display_name}\n\nدر حال تست متن، عکس، فایل و صوت…`,
     kb([cancelRow()]), messageId);
   const probes = [
-    ["text", "متن", "فقط بگو: سلام"],
+    ["text", "متن", "فقط بگو: سلام", true],
     ["image", "عکس", [
       { type: "text", text: "این عکس چیست؟ کوتاه بگو." },
       { type: "image_url", image_url: { url: `data:image/png;base64,${TINY_PNG_B64}` } },
-    ]],
+    ], true],
     ["file", "فایل", [
       { type: "text", text: "محتوای فایل را کوتاه بگو." },
       { type: "file", file: { filename: "test.txt",
@@ -1727,13 +1766,20 @@ async function runCapabilityTests(cfg, chatId, modelId, messageId) {
     ]],
   ];
   const lines = [];
-  for (const [cap, label, content] of probes) {
-    const { ok, error } = await capabilityProbe(cfg, model, content);
-    await dbRun(cfg.db,
-      `UPDATE chat_models SET ${CAP_COLUMN[cap]}=? WHERE id=?`, ok ? 1 : 0, modelId);
-    lines.push(`${ok ? "✅" : "❌"} ${label}${ok ? "" : ` — ${error}`}`);
+  const icons = { yes: "✅", no: "❌", unknown: "⚠️" };
+  for (const [cap, label, content, stream] of probes) {
+    const { outcome, error } = await capabilityProbe(cfg, model, content, stream);
+    if (outcome !== "unknown") { // transient: keep previous cap value
+      await dbRun(cfg.db,
+        `UPDATE chat_models SET ${CAP_COLUMN[cap]}=? WHERE id=?`,
+        outcome === "yes" ? 1 : 0, modelId);
+    }
+    lines.push(`${icons[outcome]} ${label}` +
+      `${outcome === "unknown" ? " نامشخص/موقت" : ""}` +
+      `${error ? ` — ${error}` : ""}`);
   }
-  lines.push("", "جست‌وجو خودکار تست نمی‌شود؛ دستی فعالش کن. اگر نتیجه‌ای اشتباه بود، از صفحه مدل دستی اصلاحش کن.");
+  lines.push("", "⚠️ یعنی خطای موقت (کندی/شلوغی مدل)؛ مقدار قبلی آن قابلیت دست‌نخورده ماند و بعداً دوباره تست کن.",
+    "جست‌وجو خودکار تست نمی‌شود؛ دستی فعالش کن. اگر نتیجه‌ای اشتباه بود، از صفحه مدل دستی اصلاحش کن.");
   await showScreen(cfg, chatId,
     `# 🧪 نتیجه تست ${model.display_name}\n\n${lines.join("\n")}`,
     kb([[btn("🔙 صفحه مدل", CB.model(modelId)), ...homeRow()]]));
@@ -1759,9 +1805,12 @@ async function runImageGenTest(cfg, chatId, modelId) {
     await tgSend(cfg, chatId, `✅ ساخت عکس با «${model.display_name}» کار می‌کند.`,
       kb([[btn("🔙 صفحه مدل", CB.model(modelId))]]));
   } catch (err) {
-    await dbRun(cfg.db, "UPDATE chat_models SET cap_image_gen=0 WHERE id=?", modelId);
+    const outcome = capabilityOutcome(err.status || 0, err.message);
+    if (outcome !== "unknown") {
+      await dbRun(cfg.db, "UPDATE chat_models SET cap_image_gen=0 WHERE id=?", modelId);
+    }
     await tgSend(cfg, chatId,
-      `❌ ساخت عکس ناموفق بود: ${truncateText(err.message, 160)}`,
+      `${outcome === "unknown" ? "⚠️ ساخت عکس نامشخص/موقت" : "❌ ساخت عکس ناموفق بود"}: ${truncateText(err.message, 160)}`,
       kb([[btn("🔙 صفحه مدل", CB.model(modelId))]]));
   }
 }

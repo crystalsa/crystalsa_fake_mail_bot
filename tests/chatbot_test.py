@@ -515,5 +515,66 @@ class KeepAliveTest(unittest.TestCase):
 
 
 
+class CapabilityTestTest(unittest.TestCase):
+    def _bot(self, client):
+        bot = cb.Bot.__new__(cb.Bot)
+        bot.get_model = lambda mid: {"id": mid, "model_id": "m",
+                                     "display_name": "m"}
+        bot.provider_client = lambda model: client
+        updates, sent = [], []
+        bot.db = type("DB", (), {"query": lambda self, sql, params=None:
+                                 updates.append((sql, params))})()
+        bot.tg = type("TG", (), {"send": lambda self, chat_id, text, kb=None:
+                                 sent.append(text)})()
+        return bot, updates, sent
+
+    def test_stream_success_and_transient_and_unsupported(self):
+        calls = []
+
+        class Client:
+            def chat_stream(self, payload, progress_deadline=None,
+                            overall_cap=None):
+                calls.append((payload, progress_deadline, overall_cap))
+                content = payload["messages"][0]["content"]
+                if isinstance(content, str):
+                    return "سلام", 5
+                raise cb.ModelError("error code: 502", status=502)
+
+            def chat_nonstream(self, payload, timeout=None):
+                part = payload["messages"][0]["content"][1]["type"]
+                if part == "file":
+                    raise cb.ModelError(
+                        "Invalid or unsupported content block", status=400)
+                raise cb.ModelError("timeout")
+
+        bot, updates, sent = self._bot(Client())
+        bot.run_capability_test(1, 7)
+        # text+image streamed with 60s progress / 120s cap / 256 tokens
+        self.assertEqual(len(calls), 2)
+        for payload, progress, overall in calls:
+            self.assertEqual(payload["max_tokens"], 256)
+            self.assertEqual((progress, overall), (60, 120))
+        sqls = [u[0] for u in updates]
+        self.assertTrue(any("cap_text" in q for q in sqls))       # yes -> 1
+        self.assertFalse(any("cap_image" in q for q in sqls))     # 502 kept
+        self.assertTrue(any("cap_file" in q for q in sqls))       # no -> 0
+        self.assertFalse(any("cap_voice" in q for q in sqls))     # timeout kept
+        params = {q.split("SET ")[1].split("=")[0]: prm[0]
+                  for q, prm in updates}
+        self.assertEqual(params, {"cap_text": 1, "cap_file": 0})
+        self.assertIn("✅ متن", sent[0])
+        self.assertIn("⚠️ عکس نامشخص/موقت", sent[0])
+        self.assertIn("❌ فایل", sent[0])
+        self.assertIn("⚠️ صوت نامشخص/موقت", sent[0])
+
+    def test_capability_outcome_classification(self):
+        self.assertEqual(cb.capability_outcome(None, "timeout"), "unknown")
+        self.assertEqual(cb.capability_outcome(502, "bad gateway"), "unknown")
+        self.assertEqual(cb.capability_outcome(429, "rate limit"), "unknown")
+        self.assertEqual(cb.capability_outcome(400, "unsupported content"), "no")
+        self.assertEqual(cb.capability_outcome(404, "model not found"), "no")
+        self.assertEqual(cb.capability_outcome(401, "bad key"), "no")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -44,6 +44,9 @@ RICH_MAX_LEN = 28000
 PROGRESS_DEADLINE = 20          # s: first token, then no-progress gap
 OVERALL_CAP = 300               # s per model attempt (streaming)
 NONSTREAM_CAP = 120             # s per model attempt (non-streaming)
+CAP_TEST_PROGRESS = 60          # s no-progress gap in capability tests
+CAP_TEST_OVERALL = 120          # s total per capability probe
+CAP_TEST_MAX_TOKENS = 256       # room for reasoning before visible content
 PENDING_TTL = 15 * 60
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_FILE_TEXT_CHARS = 60000
@@ -343,6 +346,28 @@ def classify_error(status, message="", retry_after=None):
     if status is None and ("timeout" in msg or "timed out" in msg):
         return "timeout", 300, "پاسخ نداد"
     return "server", 300, "خطای سرور یا شبکه"
+
+
+def capability_outcome(status, message=""):
+    """-> "unknown" (transient; keep previous cap) or "no" (definitive).
+
+    Slow reasoning/free models often time out or 502 on a probe while the
+    capability itself works, so only clear rejections may clear a cap.
+    """
+    msg = str(message or "").lower()
+    if status == 429 or (status is not None and status >= 500):
+        return "unknown"
+    if any(x in msg for x in ("timeout", "timed out", "rate limit", "quota",
+                              "empty response", "network", "connection",
+                              "temporarily", "overloaded", "try again")):
+        return "unknown"
+    if status in (400, 401, 403, 404, 422):
+        return "no"
+    if any(x in msg for x in ("unsupported", "not supported",
+                              "model not found", "invalid api key",
+                              "unauthorized", "authentication")):
+        return "no"
+    return "unknown"
 
 
 def candidate_order(models, user, capability=None, now=None, forced_id=None):
@@ -890,11 +915,13 @@ class ProviderClient:
         usage = data.get("usage") or {}
         return content, int(usage.get("total_tokens") or 0), bool(choices)
 
-    def chat_stream(self, payload, on_progress=None):
+    def chat_stream(self, payload, on_progress=None,
+                    progress_deadline=PROGRESS_DEADLINE,
+                    overall_cap=OVERALL_CAP):
         """Collect a streamed completion.
 
-        20s deadline to first token and 20s no-progress gap afterwards;
-        300s overall cap. Returns (content, total_tokens).
+        Progress deadline to first token and for no-progress gaps;
+        overall cap bounds the attempt. Returns (content, total_tokens).
         """
         body = dict(payload)
         body["stream"] = True
@@ -904,7 +931,7 @@ class ProviderClient:
             path += "?" + parsed.query
         conn_cls = (http.client.HTTPSConnection if parsed.scheme == "https"
                     else http.client.HTTPConnection)
-        kwargs = {"timeout": PROGRESS_DEADLINE}
+        kwargs = {"timeout": progress_deadline}
         if parsed.scheme == "https":
             kwargs["context"] = ssl.create_default_context()
         conn = conn_cls(parsed.hostname, parsed.port, **kwargs)
@@ -925,10 +952,10 @@ class ProviderClient:
             buffer = b""
             while True:
                 now = time.time()
-                if now - started > OVERALL_CAP:
+                if now - started > overall_cap:
                     raise ModelError("timeout overall", got_tokens=got_tokens)
-                wait = min(PROGRESS_DEADLINE - (now - last_progress),
-                           OVERALL_CAP - (now - started))
+                wait = min(progress_deadline - (now - last_progress),
+                           overall_cap - (now - started))
                 if wait <= 0:
                     raise ModelError("timeout no progress",
                                      got_tokens=got_tokens)
@@ -2265,40 +2292,62 @@ class Bot:
         if not model:
             return
         client = self.provider_client(model)
-        results = []
+        results = []  # (label, "yes"|"no"|"unknown", detail)
 
-        def check(cap_key, messages, max_tokens=32):
+        def record(cap_key, outcome, detail=""):
+            if outcome != "unknown":  # transient: keep previous cap value
+                self.db.query("UPDATE chat_models SET %s=? WHERE id=?"
+                              % CAP_COLUMNS[cap_key],
+                              [1 if outcome == "yes" else 0, int(model_id)])
+            results.append((CAP_LABELS[cap_key], outcome, detail))
+
+        def check(cap_key, messages, stream=False):
+            payload = {"model": model["model_id"], "messages": messages,
+                       "max_tokens": CAP_TEST_MAX_TOKENS}
             try:
-                _, _, ok = client.chat_nonstream(
-                    {"model": model["model_id"], "messages": messages,
-                     "max_tokens": max_tokens}, timeout=45)
-                good = bool(ok)
-                detail = "" if good else "پاسخ خالی"
+                if stream:
+                    try:
+                        content, _ = client.chat_stream(
+                            payload, progress_deadline=CAP_TEST_PROGRESS,
+                            overall_cap=CAP_TEST_OVERALL)
+                    except ModelError as e:
+                        if e.status in (400, 404, 422) and not e.got_tokens \
+                                and "stream" in str(e).lower():
+                            content, _, _ = client.chat_nonstream(
+                                payload, timeout=CAP_TEST_OVERALL)
+                        else:
+                            raise
+                else:
+                    content, _, _ = client.chat_nonstream(
+                        payload, timeout=CAP_TEST_PROGRESS)
+                if content and content.strip():
+                    record(cap_key, "yes")
+                else:
+                    record(cap_key, "unknown", "پاسخ خالی")
             except ModelError as e:
-                good, detail = False, short_error(str(e), 80)
+                record(cap_key, capability_outcome(e.status, str(e)),
+                       short_error(str(e), 80))
             except Exception as e:
-                good, detail = False, short_error(str(e), 80)
-            self.db.query("UPDATE chat_models SET %s=? WHERE id=?"
-                          % CAP_COLUMNS[cap_key],
-                          [1 if good else 0, int(model_id)])
-            results.append((CAP_LABELS[cap_key], good, detail))
+                record(cap_key, "unknown", short_error(str(e), 80))
 
         if image_gen_only:
             try:
                 client.generate_image(model["model_id"],
                                       "a tiny red circle on white background")
-                good, detail = True, ""
+                record("ig", "yes")
+            except ModelError as e:
+                record("ig", capability_outcome(e.status, str(e)),
+                       short_error(str(e), 80))
             except Exception as e:
-                good, detail = False, short_error(str(e), 80)
-            self.db.query("UPDATE chat_models SET cap_image_gen=? WHERE id=?",
-                          [1 if good else 0, int(model_id)])
-            results.append((CAP_LABELS["ig"], good, detail))
+                record("ig", "unknown", short_error(str(e), 80))
         else:
-            check("tx", [{"role": "user", "content": "فقط بنویس: سلام"}], 16)
+            check("tx", [{"role": "user", "content": "فقط بنویس: سلام"}],
+                  stream=True)
             check("im", [{"role": "user", "content": [
                 {"type": "text", "text": "در این عکس چه می‌بینی؟ کوتاه بگو."},
                 {"type": "image_url", "image_url": {
-                    "url": "data:image/png;base64," + TINY_PNG_B64}}]}])
+                    "url": "data:image/png;base64," + TINY_PNG_B64}}]}],
+                  stream=True)
             file_b64 = base64.b64encode("سلام دنیا".encode()).decode()
             check("fi", [{"role": "user", "content": [
                 {"type": "text", "text": "متن این فایل چیست؟"},
@@ -2309,12 +2358,17 @@ class Bot:
                 {"type": "text", "text": "این صوت را گوش کن و کوتاه جواب بده."},
                 {"type": "input_audio", "input_audio": {
                     "data": tiny_wav_b64(), "format": "wav"}}]}])
-        lines = "\n".join("%s %s%s" % ("✅" if good else "❌", label,
-                                       (" — " + esc(detail)) if detail else "")
-                          for label, good, detail in results)
+        icons = {"yes": "✅", "no": "❌", "unknown": "⚠️"}
+        lines = "\n".join(
+            "%s %s%s%s" % (icons[outcome], label,
+                           " نامشخص/موقت" if outcome == "unknown" else "",
+                           (" — " + esc(detail)) if detail else "")
+            for label, outcome, detail in results)
         self.tg.send(chat_id,
-                     "🧪 نتیجه تست «%s»:\n%s\n\nجست‌وجو خودکار تست نمی‌شود؛ "
-                     "دستی روشن/خاموشش کن." % (esc(model_display(model)), lines),
+                     "🧪 نتیجه تست «%s»:\n%s\n\n⚠️ یعنی خطای موقت (کندی/شلوغی "
+                     "مدل)؛ مقدار قبلی آن قابلیت دست‌نخورده ماند و بعداً "
+                     "دوباره تست کن.\nجست‌وجو خودکار تست نمی‌شود؛ دستی "
+                     "روشن/خاموشش کن." % (esc(model_display(model)), lines),
                      [[{"text": "🤖 برگشت به مدل",
                         "callback_data": cb_model(model_id)}]])
 

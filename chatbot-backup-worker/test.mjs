@@ -1,11 +1,13 @@
 // Unit tests for the chatbot backup Worker. Run: node test.mjs
 import assert from "node:assert/strict";
 import {
-  CB, callbackBytes, chacha20, classifyError, createSseParser,
+  CB, callbackBytes, capabilityOutcome, chacha20, classifyError,
+  createSseParser,
   decryptSecret, encryptSecret, estimatePct, extractPdfText,
   failoverDecision, firstCandidate, isTextLike, markdownToClassic,
   markdownToRich, needsSummary, orderCandidates, pendingExpired,
-  progressBar, streamDeltaText, translateCallback, usageTokens, voiceFormat,
+  progressBar, sanitizeCronError, streamDeltaText, telegramSecretToken,
+  translateCallback, usageTokens, voiceFormat,
 } from "./src/index.js";
 
 let passed = 0;
@@ -268,6 +270,31 @@ await test("incoming shared callbacks dispatch correctly", () => {
   assert.equal(translateCallback("sel:auto"), "sela");
   assert.equal(translateCallback("media:go:11"), "msw:11");
   assert.equal(translateCallback("imggen"), "ig");
+});
+
+await test("telegram secret token is Telegram-safe for any configured secret", async () => {
+  const derived = await telegramSecretToken("p@ss w0rd!#$%^&*()+=[]{}|;:,.<>?/`~\"'");
+  assert.match(derived, /^[A-Za-z0-9_-]{1,256}$/);
+  assert.equal(derived, await telegramSecretToken("p@ss w0rd!#$%^&*()+=[]{}|;:,.<>?/`~\"'"));
+  assert.notEqual(derived, await telegramSecretToken("other-secret"));
+  assert.equal(await telegramSecretToken(""), "");
+});
+
+await test("cron error sanitizer strips tokens", () => {
+  const msg = sanitizeCronError(new Error(
+    "telegram setWebhook: bad token 123456789:AAEabcdefghijklmnopqrstuvwxyz0123 sk-abcdefghijklmnop"));
+  assert.ok(!msg.includes("AAEabcdefghijklmnopqrstuvwxyz0123"));
+  assert.ok(!msg.includes("sk-abcdefghijklmnop"));
+});
+
+await test("capability outcome: transient keeps cap, definitive clears", () => {
+  assert.equal(capabilityOutcome(0, "timeout: no progress"), "unknown");
+  assert.equal(capabilityOutcome(502, "bad gateway"), "unknown");
+  assert.equal(capabilityOutcome(429, "rate limit"), "unknown");
+  assert.equal(capabilityOutcome(0, "empty response"), "unknown");
+  assert.equal(capabilityOutcome(400, "Invalid or unsupported content block"), "no");
+  assert.equal(capabilityOutcome(404, "model not found"), "no");
+  assert.equal(capabilityOutcome(401, "invalid api key"), "no");
 });
 
 console.log(`\n${passed} tests passed (incl. parity)`);
