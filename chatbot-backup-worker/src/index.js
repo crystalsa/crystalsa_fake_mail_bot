@@ -964,11 +964,26 @@ async function ensureSchema(db) {
 }
 
 async function dbAll(db, sql, ...params) {
-  const { results } = await db.prepare(sql).bind(...params).all();
+  const { results } = await dbReadRetry(
+    () => db.prepare(sql).bind(...params).all());
   return results || [];
 }
+// Read retries: one transient D1 failure must not fail a whole update
+// (parity with primary D1.query; writes are never retried here).
+export async function dbReadRetry(fn, attempts = 3) {
+  let last;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); } catch (e) {
+      last = e;
+      if (i + 1 < attempts) {
+        await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+      }
+    }
+  }
+  throw last;
+}
 async function dbFirst(db, sql, ...params) {
-  return db.prepare(sql).bind(...params).first();
+  return dbReadRetry(() => db.prepare(sql).bind(...params).first());
 }
 async function dbRun(db, sql, ...params) {
   return db.prepare(sql).bind(...params).run();

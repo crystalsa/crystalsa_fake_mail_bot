@@ -4,6 +4,7 @@ import {
   acquireUserLock, answerKeyboard, capBlockText, capDecision, capLine,
   capRemaining, CB, callbackBytes, capabilityOutcome, chacha20, checkCaps,
   claimAnswerRequest, claimRequest, claimUpdate, clampFailoverThreshold,
+  dbReadRetry,
   clampPage, clampRetryAfter, classicAnswerChunks, classifyError,
   CONTINUE_INSTRUCTION, createSseParser,
   decryptSecret, encryptSecret, estimatePct, extractPdfText,
@@ -711,6 +712,23 @@ await test("checkCaps reads fresh caps+today usage", async () => {
   assert.equal(await checkCaps(cfg, 9), null);
   cfg.db._capsRow = null;
   assert.equal(await checkCaps(cfg, 9), null);
+});
+
+await test("dbReadRetry retries transient read failures", async () => {
+  let calls = 0;
+  const out = await dbReadRetry(async () => {
+    calls++;
+    if (calls < 3) throw new Error("d1 hiccup");
+    return "ok";
+  });
+  assert.equal(out, "ok");
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(dbReadRetry(async () => {
+    calls++;
+    throw new Error("down");
+  }));
+  assert.equal(calls, 3);
 });
 
 console.log(`\n${passed} tests passed (incl. parity)`);

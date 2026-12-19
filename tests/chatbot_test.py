@@ -1768,5 +1768,49 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("atexit.register(_terminate_chatbot_child)", source)
 
 
+class D1ReadRetryTest(unittest.TestCase):
+    """2026-12-19: first message after phase-3 deploy got «خطای داخلی»
+    with no request row and last_seen_at untouched — the cold get_user
+    SELECT hit a transient D1 failure and the whole update was lost.
+    Reads retry; writes never do (duplicate INSERT risk)."""
+
+    def _d1(self, failures):
+        cfg = cb.Config(env={"CHATBOT_BOT_TOKEN": "tok", "OWNER_ID": "42",
+                             "CF_API_TOKEN": "x", "CF_ACCOUNT_ID": "a",
+                             "CF_D1_DATABASE_ID": "d"})
+        calls = []
+        orig = cb.http_json
+
+        def fake_http_json(url, method="GET", body=None, headers=None,
+                           timeout=35):
+            calls.append(body["sql"])
+            if len(calls) <= failures:
+                raise cb.ApiError("boom", status=503)
+            return {"success": True,
+                    "result": [{"results": [{"telegram_id": 42}]}]}
+
+        cb.http_json = fake_http_json
+        self.addCleanup(setattr, cb, "http_json", orig)
+        return cb.D1(cfg), calls
+
+    def test_select_retries_transient_failure(self):
+        d1, calls = self._d1(failures=2)
+        row = d1.one("SELECT * FROM chat_users WHERE telegram_id=?", [42])
+        self.assertEqual(row["telegram_id"], 42)
+        self.assertEqual(len(calls), 3)
+
+    def test_insert_never_retried(self):
+        d1, calls = self._d1(failures=5)
+        with self.assertRaises(cb.ApiError):
+            d1.query("INSERT INTO chat_requests (user_id) VALUES (?)", [42])
+        self.assertEqual(len(calls), 1)
+
+    def test_select_gives_up_after_three(self):
+        d1, calls = self._d1(failures=5)
+        with self.assertRaises(cb.ApiError):
+            d1.query("SELECT 1")
+        self.assertEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -30,6 +30,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1170,9 +1171,26 @@ class D1:
     def query(self, sql, params=None):
         path = "/accounts/%s/d1/database/%s/query" % (
             self.cfg.cf_account_id, self.cfg.cf_d1_database_id)
-        data = http_json(CLOUDFLARE_API + path, method="POST",
-                         body={"sql": sql, "params": params or []},
-                         headers=self.headers, timeout=35)
+        # Read-only statements are retried on transient transport/API
+        # failures: a single D1 hiccup on the cold get_user query used to
+        # fail the whole update with «خطای داخلی» and lose the message
+        # (2026-12-19, first message after phase-3 deploy). Writes are
+        # never retried here — a retry could duplicate a non-idempotent
+        # INSERT; the background writer already retries its own writes.
+        head = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        attempts = 3 if head in ("SELECT", "PRAGMA", "WITH") else 1
+        for attempt in range(attempts):
+            try:
+                data = http_json(CLOUDFLARE_API + path, method="POST",
+                                 body={"sql": sql, "params": params or []},
+                                 headers=self.headers, timeout=35)
+                break
+            except ApiError as e:
+                transient = e.status is None or e.status == 429 \
+                    or e.status >= 500
+                if not transient or attempt == attempts - 1:
+                    raise
+                time.sleep(0.4 * (attempt + 1))
         if not data.get("success", True):
             errs = data.get("errors") or []
             raise ApiError("; ".join(str(x.get("message", x)) for x in errs)
@@ -2727,6 +2745,18 @@ class Bot:
                     fn(*args)
                 except Exception as e:
                     print("chatbot job error: %s" % short_error(str(e)))
+                    traceback.print_exc()
+                    # Never fail silently in a background job either.
+                    try:
+                        chat_id = args[1] if len(args) > 1 else None
+                        if isinstance(chat_id, int):
+                            self.tg.send(
+                                chat_id,
+                                "⚠️ یک خطای داخلی پیش آمد و درخواستت انجام "
+                                "نشد. دوباره تلاش کن؛ اگر تکرار شد به مالک "
+                                "ربات خبر بده.")
+                    except Exception:
+                        pass
         threading.Thread(target=target, daemon=True).start()
 
     def _profile_system_message(self, user):
@@ -4607,6 +4637,7 @@ class Bot:
                         self.handle_update(update)
                     except Exception as e:
                         print("chatbot update error: %s" % short_error(str(e)))
+                        traceback.print_exc()
                         # Never fail silently: tell the user something
                         # went wrong (no internals), best-effort.
                         try:
