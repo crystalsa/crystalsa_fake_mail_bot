@@ -8,7 +8,9 @@ import {
   parseEmail, randomLocalPart, renderViewPage, viewUrl, ruleAddress, validAddress,
   validLocalPart, emailKeyboard, sanitizeFilename, blockRemoteImages,
   truncateText, wispbyteDaysLeft, extractOtpCode, senderKey,
-  parsePendingCustomName, formatStatsRich,
+  parsePendingCustomName, formatStatsRich, normalizeAiBaseUrl,
+  aiContentText, orderAiModels, formatAiModelsRich, formatAiAnswerRich,
+  buildEmailAiContext,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -254,21 +256,24 @@ test("emailKeyboard star/attachment rows", async () => {
   const cfg = { botToken: "TESTTOKEN", backupWorkerUrl: "https://example.workers.dev" };
   const plain = await emailKeyboard(cfg, 5, false, false);
   assert.deepEqual(plain.map((r) => r[0].text),
-    ["🌐 مشاهده در مرورگر", "⭐ ستاره‌دار کن", "🚫 مسدود کردن فرستنده", "⬅️ بازگشت"]);
-  assert.equal(plain[1][0].callback_data, "star:5");
+    ["🌐 مشاهده در مرورگر", "🌐 ترجمه به فارسی", "⭐ ستاره‌دار کن",
+     "🚫 مسدود کردن فرستنده", "⬅️ بازگشت"]);
+  assert.equal(plain[1][0].callback_data, "tr:5");
+  assert.equal(plain[2][0].callback_data, "star:5");
   const full = await emailKeyboard(cfg, 5, true, true);
   assert.deepEqual(full.map((r) => r[0].text),
-    ["🌐 مشاهده در مرورگر", "☆ حذف ستاره", "🚫 مسدود کردن فرستنده",
-     "📎 دانلود پیوست‌ها", "⬅️ بازگشت"]);
-  assert.equal(full[3][0].callback_data, "att:5");
+    ["🌐 مشاهده در مرورگر", "🌐 ترجمه به فارسی", "☆ حذف ستاره",
+     "🚫 مسدود کردن فرستنده", "📎 دانلود پیوست‌ها", "⬅️ بازگشت"]);
+  assert.equal(full[4][0].callback_data, "att:5");
   const rich = await emailKeyboard(cfg, 5, false, false, "123456",
     "shop@crystalsa.ir", true);
   assert.deepEqual(rich.map((r) => r[0].text),
-    ["🌐 مشاهده در مرورگر", "📋 کپی کد تایید", "📋 کپی آدرس من",
+    ["🌐 مشاهده در مرورگر", "🌐 ترجمه به فارسی", "📋 کپی کد تایید",
+     "📋 کپی آدرس من",
      "⭐ ستاره‌دار کن", "✅ رفع مسدودی فرستنده", "⬅️ بازگشت"]);
-  assert.equal(rich[1][0].copy_text.text, "123456");
-  assert.equal(rich[2][0].copy_text.text, "shop@crystalsa.ir");
-  assert.equal(rich[4][0].callback_data, "blk:5");
+  assert.equal(rich[2][0].copy_text.text, "123456");
+  assert.equal(rich[3][0].copy_text.text, "shop@crystalsa.ir");
+  assert.equal(rich[5][0].callback_data, "blk:5");
   assert.equal(sanitizeFilename("../../etc/passwd"), ".._.._etc_passwd");
   assert.equal(sanitizeFilename("a\\b.pdf"), "a_b.pdf");
   assert.equal(sanitizeFilename(""), "attachment");
@@ -439,4 +444,50 @@ test("formatStatsRich builds tables with Persian digits", () => {
   assert.match(html, /۱۳/);
   assert.match(html, /crystalsa\.ir/);
   assert.match(html, /a@example\.com/);
+});
+
+test("AI callbacks decode", () => {
+  assert.deepEqual(decodeCallback("ai"), { action: "ai", args: [] });
+  assert.deepEqual(decodeCallback("aiadd"), { action: "aiadd", args: [] });
+  assert.deepEqual(decodeCallback("aimodel:3"), { action: "ai_model", args: [3] });
+  assert.deepEqual(decodeCallback("aidflt:3"), { action: "ai_default", args: [3] });
+  assert.deepEqual(decodeCallback("aitest:3"), { action: "ai_test", args: [3] });
+  assert.deepEqual(decodeCallback("aidel:3"), { action: "ai_delete_ask", args: [3] });
+  assert.deepEqual(decodeCallback("aidely:3"), { action: "ai_delete_yes", args: [3] });
+  assert.deepEqual(decodeCallback("tr:42"), { action: "translate", args: [42] });
+  for (const bad of ["ai:1", "aiadd:2", "aimodel:0", "aimodel:x", "aidflt:",
+                     "aitest:-1", "aidel:0", "aidely:x", "tr:0", "tr:", "tr:x"]) {
+    assert.equal(decodeCallback(bad).action, "unknown", bad);
+  }
+});
+
+test("AI pure helpers", () => {
+  assert.equal(normalizeAiBaseUrl("https://api.example.com/v1/"),
+    "https://api.example.com/v1");
+  assert.equal(normalizeAiBaseUrl(" https://api.example.com/v1/// "),
+    "https://api.example.com/v1");
+  assert.equal(normalizeAiBaseUrl("http://api.example.com/v1"), "");
+  assert.equal(normalizeAiBaseUrl("api.example.com"), "");
+  assert.equal(normalizeAiBaseUrl(""), "");
+  assert.equal(aiContentText(" سلام "), "سلام");
+  assert.equal(aiContentText([{ text: "س" }, { text: "لام" }, {}]), "سلام");
+  assert.equal(aiContentText(null), "");
+  const ordered = orderAiModels([
+    { id: 2, is_default: 0 }, { id: 1, is_default: 0 }, { id: 3, is_default: 1 }]);
+  assert.deepEqual(ordered.map((m) => m.id), [3, 1, 2]);
+  const rich = formatAiModelsRich([
+    { id: 1, name: "DeepSeek", model_id: "ds-v3", is_default: 1 }]);
+  assert.match(rich, /<h2>🤖 هوش مصنوعی<\/h2>/);
+  assert.match(rich, /⭐/);
+  assert.match(rich, /DeepSeek/);
+  assert.match(formatAiModelsRich([]), /هنوز مدلی اضافه نشده/);
+  assert.match(formatAiAnswerRich("🌐 ترجمه", "متن <b>تست</b>"),
+    /&lt;b&gt;/);
+  const ctx = buildEmailAiContext(
+    { subject: "S", sender: "a@x.ir", recipient: "b@x.ir",
+      received_at: "2026-12-22T00:00:00Z" },
+    { subject: "S", sender: "a@x.ir", recipient: "b@x.ir",
+      text: "x".repeat(20000) });
+  assert.ok(ctx.includes("موضوع: S"));
+  assert.ok(ctx.length < 12500);
 });

@@ -478,7 +478,8 @@ def merge_inbox_addresses(rule_addresses, recipient_rows):
 
 CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP = \
     "home", "create", "list", "inbox", "cancel", "noop"
-CB_SEARCH, CB_STARRED, CB_STATS = "search", "starred", "stats"
+CB_SEARCH, CB_STARRED, CB_STATS, CB_AI, CB_AI_ADD = \
+    "search", "starred", "stats", "ai", "aiadd"
 EXPIRY_HOURS = (0, 1, 24, 720)
 CB_WISP_OK = "wisp_ok"
 WISPBYTE_PANEL_URL = "https://wispbyte.com/client"
@@ -529,7 +530,8 @@ def decode_callback(data):
         parts = str(data or "").split(":")
         head = parts[0]
         if head in (CB_HOME, CB_CREATE, CB_LIST, CB_INBOX, CB_CANCEL, CB_NOOP,
-                    CB_SEARCH, CB_STARRED, CB_STATS, CB_WISP_OK) \
+                    CB_SEARCH, CB_STARRED, CB_STATS, CB_AI, CB_AI_ADD,
+                    CB_WISP_OK) \
                 and len(parts) == 1:
             return head, ()
         if head == "lp" and len(parts) == 2 and int(parts[1]) >= 1:
@@ -572,6 +574,9 @@ def decode_callback(data):
                 return "address_inbox", (parts[2].strip().lower(), page)
         if head == "del" and len(parts) == 2:
             return "delete_email", (int(parts[1]),)
+        if head in ("aimodel", "aidflt", "aitest", "aidel", "aidely", "tr") \
+                and len(parts) == 2 and int(parts[1]) >= 1:
+            return head, (int(parts[1]),)
     except Exception:
         pass
     return "unknown", ()
@@ -986,7 +991,8 @@ def main_keyboard():
         [{"text": "🗑️ ایمیل‌های من (حذف)", "callback_data": CB_LIST}],
         [{"text": "🔎 جست‌وجو", "callback_data": CB_SEARCH},
          {"text": "⭐ ستاره‌دارها", "callback_data": CB_STARRED}],
-        [{"text": "📊 آمار", "callback_data": CB_STATS}],
+        [{"text": "📊 آمار", "callback_data": CB_STATS},
+         {"text": "🤖 هوش مصنوعی", "callback_data": CB_AI}],
     ]
 
 
@@ -1741,6 +1747,8 @@ class Bot:
         if recipient:
             rows.append([{"text": "📋 کپی آدرس من",
                           "copy_text": {"text": recipient}}])
+        rows.append([{"text": "🌐 ترجمه به فارسی",
+                      "callback_data": "tr:%d" % int(email_id)}])
         rows.append([{"text": "☆ حذف ستاره" if starred else "⭐ ستاره‌دار کن",
                       "callback_data": cb_star(email_id)},
                      {"text": "✅ رفع مسدودی فرستنده" if blocked
@@ -1811,7 +1819,9 @@ class Bot:
             text += "\n\n🔢 کد تایید: <code>%s</code>" % otp
         keyboard = [[{"text": "👁️ مشاهده محتوا", "callback_data": cb_view(row["id"])}],
                     [{"text": "🌐 مشاهده در مرورگر",
-                      "url": view_url(self.cfg, row["id"])}]]
+                      "url": view_url(self.cfg, row["id"])},
+                     {"text": "🌐 ترجمه به فارسی",
+                      "callback_data": "tr:%d" % int(row["id"])}]]
         if otp:
             keyboard.append([{"text": "📋 کپی کد تایید",
                               "copy_text": {"text": otp}}])
@@ -2056,6 +2066,288 @@ class Bot:
             self.tg.edit(chat_id, message_id, "\n".join(lines),
                          back_keyboard())
 
+
+    # ----- AI models (owner-added, OpenAI-compatible) -----
+    def ensure_ai_models(self):
+        self.cf.d1_query(
+            "CREATE TABLE IF NOT EXISTS ai_models ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
+            "base_url TEXT NOT NULL, model_id TEXT NOT NULL, "
+            "api_key TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL DEFAULT '')")
+
+    def ai_models(self):
+        self.ensure_ai_models()
+        return self.cf.d1_query(
+            "SELECT id, name, base_url, model_id, api_key, is_default "
+            "FROM ai_models ORDER BY is_default DESC, id ASC LIMIT 20")
+
+    def ai_call(self, system, user):
+        """-> (answer, model_name) or raise ApiError. Default model
+        first, then the rest; 60s per model."""
+        models = self.ai_models()
+        if not models:
+            raise ApiError("no_model")
+        last_error = None
+        for m in models:
+            try:
+                req = urllib.request.Request(
+                    str(m["base_url"]).rstrip("/") + "/chat/completions",
+                    data=json.dumps({
+                        "model": m["model_id"], "temperature": 0.3,
+                        "messages": [{"role": "system", "content": system},
+                                     {"role": "user", "content": user}],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json",
+                             "Authorization": "Bearer " + str(m["api_key"])},
+                    method="POST")
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                content = ((data.get("choices") or [{}])[0]
+                           .get("message") or {}).get("content")
+                if isinstance(content, list):
+                    content = "".join(
+                        str(part.get("text") or "") for part in content
+                        if isinstance(part, dict))
+                content = str(content or "").strip()
+                if content:
+                    return content, str(m.get("name") or m.get("model_id"))
+                last_error = ApiError("empty_answer")
+            except Exception as e:
+                last_error = e
+        raise ApiError(str(last_error or "ai_failed")[:200])
+
+    def show_ai(self, chat_id, message_id=None):
+        try:
+            models = self.ai_models()
+        except Exception as e:
+            self.tg.send(chat_id, "⚠️ خواندن مدل‌ها ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)[:200]), back_keyboard())
+            return
+        rows = [[{"text": ("⭐ " if m.get("is_default") else "🤖 ")
+                           + _clip(str(m.get("name") or ""), 30),
+                  "callback_data": "aimodel:%d" % int(m["id"])}]
+                for m in models]
+        rows.append([{"text": "➕ افزودن مدل", "callback_data": CB_AI_ADD}])
+        rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_HOME}])
+        if models:
+            items = "".join(
+                "<li>%s <b>%s</b> — <code>%s</code></li>"
+                % ("⭐" if m.get("is_default") else "🤖",
+                   html_escape(str(m.get("name") or "")),
+                   html_escape(str(m.get("model_id") or "")))
+                for m in models)
+            rich = ("<h2>🤖 هوش مصنوعی</h2><p>مدل‌های اضافه‌شده "
+                    "(⭐ یعنی پیش‌فرض):</p><ul>%s</ul>"
+                    "<footer>زیر هر ایمیل دکمه ترجمه هست و با ریپلای "
+                    "روی ایمیل می‌توانی درباره‌اش سؤال بپرسی.</footer>"
+                    % items)
+            classic = "🤖 <b>هوش مصنوعی</b>\nمدلی را انتخاب کن یا مدل تازه اضافه کن."
+        else:
+            rich = ("<h2>🤖 هوش مصنوعی</h2><p>هنوز مدلی اضافه نشده است.</p>"
+                    "<p>با دکمه «➕ افزودن مدل» یک مدل سازگار با OpenAI "
+                    "اضافه کن: نام، آدرس پایه (base_url)، شناسه مدل "
+                    "(model_id) و کلید API.</p>")
+            classic = "🤖 <b>هوش مصنوعی</b>\nهنوز مدلی اضافه نشده است."
+        try:
+            self.tg.send_rich(chat_id, rich, rows)
+        except Exception:
+            if message_id:
+                self.tg.edit(chat_id, message_id, classic, rows)
+            else:
+                self.tg.send(chat_id, classic, rows)
+
+    def show_ai_model(self, chat_id, message_id, model_id):
+        models = [m for m in self.ai_models() if int(m["id"]) == int(model_id)]
+        if not models:
+            self.tg.send(chat_id, "⚠️ این مدل پیدا نشد.", back_keyboard())
+            return
+        m = models[0]
+        rows = [[{"text": "⭐ پیش‌فرض کن",
+                  "callback_data": "aidflt:%d" % int(m["id"])},
+                 {"text": "🧪 تست مدل",
+                  "callback_data": "aitest:%d" % int(m["id"])}],
+                [{"text": "🗑️ حذف مدل",
+                  "callback_data": "aidel:%d" % int(m["id"])}],
+                [{"text": "⬅️ بازگشت", "callback_data": CB_AI}]]
+        rich = ("<h2>🤖 %s</h2><table>"
+                "<tr><td>آدرس پایه</td><td><code>%s</code></td></tr>"
+                "<tr><td>شناسه مدل</td><td><code>%s</code></td></tr>"
+                "<tr><td>پیش‌فرض</td><td>%s</td></tr></table>"
+                % (html_escape(str(m.get("name") or "")),
+                   html_escape(str(m.get("base_url") or "")),
+                   html_escape(str(m.get("model_id") or "")),
+                   "⭐ بله" if m.get("is_default") else "نه"))
+        try:
+            self.tg.send_rich(chat_id, rich, rows)
+        except Exception:
+            self.tg.edit(chat_id, message_id,
+                         "🤖 <b>%s</b>\n<code>%s</code>\n<code>%s</code>"
+                         % (html_escape(str(m.get("name") or "")),
+                            html_escape(str(m.get("base_url") or "")),
+                            html_escape(str(m.get("model_id") or ""))), rows)
+
+    def ai_add_step(self, chat_id, pending, text):
+        """Handle one step of the add-model flow. Returns True if handled."""
+        try:
+            draft = json.loads(self.get_bot_state().get("ai_draft") or "{}")
+        except Exception:
+            draft = {}
+        if pending == "ai_name":
+            if not text:
+                self.set_pending("ai_name")
+                self.tg.send(chat_id, "⚠️ نام مدل را بفرست:", back_keyboard())
+                return True
+            draft = {"name": text[:60]}
+            self.set_bot_state("ai_draft", json.dumps(draft))
+            self.set_pending("ai_base")
+            self.tg.send(chat_id,
+                         "آدرس پایه (base_url) را بفرست:\n"
+                         "مثال: <code>https://api.example.com/v1</code>",
+                         back_keyboard())
+            return True
+        if pending == "ai_base":
+            base = text.strip().rstrip("/")
+            if not base.startswith("https://"):
+                self.set_pending("ai_base")
+                self.tg.send(chat_id,
+                             "⚠️ آدرس باید با <code>https://</code> شروع شود. "
+                             "دوباره بفرست:", back_keyboard())
+                return True
+            draft["base_url"] = base
+            self.set_bot_state("ai_draft", json.dumps(draft))
+            self.set_pending("ai_model")
+            self.tg.send(chat_id, "شناسه مدل (model_id) را بفرست:",
+                         back_keyboard())
+            return True
+        if pending == "ai_model":
+            if not text:
+                self.set_pending("ai_model")
+                self.tg.send(chat_id, "⚠️ شناسه مدل را بفرست:", back_keyboard())
+                return True
+            draft["model_id"] = text[:200]
+            self.set_bot_state("ai_draft", json.dumps(draft))
+            self.set_pending("ai_key")
+            self.tg.send(chat_id,
+                         "کلید API را بفرست:\n"
+                         "فقط داخل همین ربات ذخیره می‌شود و هیچ‌جا نمایش "
+                         "داده نمی‌شود.", back_keyboard())
+            return True
+        if pending == "ai_key":
+            if not text or not draft.get("base_url") or not draft.get("model_id"):
+                self.tg.send(chat_id,
+                             "⚠️ افزودن مدل کامل نشد؛ از منوی 🤖 دوباره شروع کن.",
+                             back_keyboard())
+                return True
+            try:
+                self.ensure_ai_models()
+                existing = self.cf.d1_query(
+                    "SELECT COUNT(*) AS c FROM ai_models")
+                is_first = not existing or int(existing[0].get("c") or 0) == 0
+                self.cf.d1_query(
+                    "INSERT INTO ai_models (name, base_url, model_id, "
+                    "api_key, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    [draft.get("name") or draft["model_id"], draft["base_url"],
+                     draft["model_id"], text.strip(), 1 if is_first else 0,
+                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+                self.set_bot_state("ai_draft", "")
+                self.tg.send(chat_id,
+                             "✅ مدل <b>%s</b> اضافه شد.%s\n"
+                             "حالا زیر هر ایمیل دکمه ترجمه هست و با ریپلای "
+                             "روی ایمیل می‌توانی سؤال بپرسی. 🤖"
+                             % (html_escape(draft.get("name") or ""),
+                                " ⭐ پیش‌فرض شد." if is_first else ""),
+                             back_keyboard())
+            except Exception as e:
+                self.tg.send(chat_id,
+                             "⚠️ ذخیره مدل ناموفق بود:\n<code>%s</code>"
+                             % html_escape(str(e)[:200]), back_keyboard())
+            return True
+        return False
+
+    def email_context(self, email_id):
+        rows_db = self.cf.d1_query(
+            "SELECT id, received_at, sender, recipient, subject, raw_text "
+            "FROM emails WHERE id = ?", [int(email_id)])
+        if not rows_db:
+            return None, None
+        row = rows_db[0]
+        parsed = parse_email(row.get("raw_text") or "")
+        body = (parsed["text"] or "")[:12000]
+        context = ("موضوع: %s\nاز: %s\nبه: %s\nتاریخ: %s\n\n%s"
+                   % (parsed["subject"] or row.get("subject") or "",
+                      parsed["sender"] or row.get("sender") or "",
+                      parsed["recipient"] or row.get("recipient") or "",
+                      row.get("received_at") or "", body))
+        return row, context
+
+    def send_ai_answer(self, chat_id, title, answer, email_id):
+        rich = "<h2>%s</h2>%s" % (html_escape(title),
+                                  plain_text_to_rich(answer))
+        if len(rich) <= RICH_MAX_LEN:
+            try:
+                sent = self.tg.send_rich(chat_id, rich, back_keyboard())
+                self.record_bot_message(chat_id, sent, email_id)
+                return
+            except Exception:
+                pass
+        chunks = chunk_text("<b>%s</b>\n\n%s"
+                            % (html_escape(title), html_escape(answer)))
+        for i, chunk in enumerate(chunks[:10]):
+            kb = back_keyboard() if i == min(len(chunks), 10) - 1 else None
+            sent = self.tg.send(chat_id, chunk, kb)
+            self.record_bot_message(chat_id, sent, email_id)
+
+    def ai_no_model(self, chat_id):
+        self.tg.send(chat_id,
+                     "🤖 هنوز مدلی اضافه نشده است.\n"
+                     "از منوی اصلی «🤖 هوش مصنوعی» ← «➕ افزودن مدل» "
+                     "یک مدل اضافه کن.", back_keyboard())
+
+    def translate_email(self, chat_id, email_id):
+        row, context = self.email_context(email_id)
+        if row is None:
+            self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد.", back_keyboard())
+            return
+        self.tg.send(chat_id, "⏳ در حال ترجمه…")
+        try:
+            answer, _name = self.ai_call(
+                "تو مترجم حرفه‌ای هستی. ایمیل زیر را کامل و دقیق به فارسی "
+                "ترجمه کن. لینک‌ها، کدها، اعداد و آدرس‌های ایمیل را دست‌نخورده "
+                "نگه دار. فقط ترجمه را بنویس، بدون توضیح اضافه.",
+                context)
+        except ApiError as e:
+            if str(e) == "no_model":
+                self.ai_no_model(chat_id)
+            else:
+                self.tg.send(chat_id,
+                             "⚠️ ترجمه ناموفق بود:\n<code>%s</code>"
+                             % html_escape(str(e)[:200]), back_keyboard())
+            return
+        self.send_ai_answer(chat_id, "🌐 ترجمه ایمیل", answer, email_id)
+
+    def ask_about_email(self, chat_id, email_id, question):
+        row, context = self.email_context(email_id)
+        if row is None:
+            self.tg.send(chat_id, "⚠️ این ایمیل پیدا نشد.", back_keyboard())
+            return
+        self.tg.send(chat_id, "⏳ در حال فکر کردن…")
+        try:
+            answer, _name = self.ai_call(
+                "تو دستیار ایمیل هستی. به فارسی و کوتاه جواب بده و فقط بر "
+                "اساس متن ایمیل زیر پاسخ بده. اگر جواب در ایمیل نیست، "
+                "صریح بگو در ایمیل نیست.",
+                "ایمیل:\n%s\n\nسؤال کاربر: %s" % (context, question[:2000]))
+        except ApiError as e:
+            if str(e) == "no_model":
+                self.ai_no_model(chat_id)
+            else:
+                self.tg.send(chat_id,
+                             "⚠️ جواب گرفتن ناموفق بود:\n<code>%s</code>"
+                             % html_escape(str(e)[:200]), back_keyboard())
+            return
+        self.send_ai_answer(chat_id, "🤖 جواب", answer, email_id)
+
     def check_expired_addresses(self, state):
         """Hourly: delete expired addresses and tell the owner."""
         try:
@@ -2195,6 +2487,9 @@ class Bot:
                              back_keyboard())
             return
         pending = self.take_pending()
+        if pending.startswith("ai_"):
+            self.ai_add_step(chat_id, pending, text)
+            return
         if pending == "search":
             self.run_search(chat_id, text)
             return
@@ -2205,6 +2500,28 @@ class Bot:
                 index = -1
             if 0 <= index < len(self.cfg.domains):
                 self.create_custom_email(chat_id, index, text)
+                return
+        reply = msg.get("reply_to_message") or {}
+        if reply.get("message_id") and not text.startswith("/"):
+            email_id = None
+            try:
+                self.ensure_bot_messages_table()
+                rows_db = self.cf.d1_query(
+                    "SELECT email_id FROM bot_messages "
+                    "WHERE chat_id = ? AND message_id = ?",
+                    [int(chat_id), int(reply["message_id"])])
+                if rows_db:
+                    email_id = int(rows_db[0]["email_id"])
+            except Exception:
+                pass
+            if email_id:
+                self.ask_about_email(chat_id, email_id, text)
+                return
+            if (reply.get("from") or {}).get("is_bot"):
+                self.tg.send(chat_id,
+                             "🤖 برای سؤال درباره ایمیل، روی پیام همان ایمیل "
+                             "(اعلان یا متن ایمیل) ریپلای کن.",
+                             back_keyboard())
                 return
         self.show_home(chat_id)
 
@@ -2251,6 +2568,80 @@ class Bot:
             self.mark_all_read(chat_id, message_id, args[0])
         elif action == CB_STATS:
             self.show_stats(chat_id, message_id)
+        elif action == CB_AI:
+            self.show_ai(chat_id, message_id)
+        elif action == CB_AI_ADD:
+            self.set_bot_state("ai_draft", "{}")
+            self.set_pending("ai_name")
+            self.tg.send(chat_id,
+                         "➕ افزودن مدل هوش مصنوعی\nنام مدل را بفرست "
+                         "(مثلاً: <code>MegaSeek</code>):", back_keyboard())
+        elif action == "aimodel":
+            self.show_ai_model(chat_id, message_id, args[0])
+        elif action == "aidflt":
+            try:
+                self.ensure_ai_models()
+                self.cf.d1_query("UPDATE ai_models SET is_default = 0")
+                self.cf.d1_query(
+                    "UPDATE ai_models SET is_default = 1 WHERE id = ?",
+                    [args[0]])
+                self.tg.send(chat_id, "⭐ مدل پیش‌فرض شد.", back_keyboard())
+            except Exception as e:
+                self.tg.send(chat_id, "⚠️ ناموفق بود:\n<code>%s</code>"
+                             % html_escape(str(e)[:200]), back_keyboard())
+        elif action == "aitest":
+            models = [m for m in self.ai_models()
+                      if int(m["id"]) == int(args[0])]
+            if not models:
+                self.tg.send(chat_id, "⚠️ این مدل پیدا نشد.", back_keyboard())
+            else:
+                self.tg.send(chat_id, "🧪 در حال تست مدل…")
+                m = models[0]
+                try:
+                    req = urllib.request.Request(
+                        str(m["base_url"]).rstrip("/") + "/chat/completions",
+                        data=json.dumps({
+                            "model": m["model_id"], "temperature": 0,
+                            "messages": [{"role": "user",
+                                          "content": "فقط بگو: سلام"}],
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json",
+                                 "Authorization": "Bearer " + str(m["api_key"])},
+                        method="POST")
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    content = ((data.get("choices") or [{}])[0]
+                               .get("message") or {}).get("content") or ""
+                    self.tg.send(chat_id,
+                                 "✅ مدل جواب داد:\n%s"
+                                 % html_escape(str(content)[:300]),
+                                 back_keyboard())
+                except Exception as e:
+                    self.tg.send(chat_id,
+                                 "⚠️ تست ناموفق بود:\n<code>%s</code>"
+                                 % html_escape(str(e)[:200]), back_keyboard())
+        elif action == "aidel":
+            keyboard = [[{"text": "✅ بله، حذف شود",
+                          "callback_data": "aidely:%d" % args[0]},
+                         {"text": "❌ نه", "callback_data": CB_AI}]]
+            self.tg.edit(chat_id, message_id,
+                         "🗑️ این مدل حذف شود؟", keyboard)
+        elif action == "aidely":
+            try:
+                self.ensure_ai_models()
+                self.cf.d1_query("DELETE FROM ai_models WHERE id = ?",
+                                 [args[0]])
+                self.cf.d1_query(
+                    "UPDATE ai_models SET is_default = 1 WHERE id = "
+                    "(SELECT MIN(id) FROM ai_models) AND NOT EXISTS "
+                    "(SELECT 1 FROM ai_models WHERE is_default = 1)")
+                self.tg.edit(chat_id, message_id, "✅ مدل حذف شد.",
+                             back_keyboard())
+            except Exception as e:
+                self.tg.send(chat_id, "⚠️ حذف ناموفق بود:\n<code>%s</code>"
+                             % html_escape(str(e)[:200]), back_keyboard())
+        elif action == "tr":
+            self.translate_email(chat_id, args[0])
         elif action == "create_custom":
             self.ask_custom_name(chat_id, message_id, args[0])
         elif action == CB_SEARCH:

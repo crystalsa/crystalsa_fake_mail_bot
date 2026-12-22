@@ -251,7 +251,7 @@ export function humanSize(n) {
 // instance keep working on the other.
 export const CB = { HOME: "home", CREATE: "create", LIST: "list", INBOX: "inbox",
   CANCEL: "cancel", NOOP: "noop", SEARCH: "search", STARRED: "starred",
-  STATS: "stats" };
+  STATS: "stats", AI: "ai", AI_ADD: "aiadd" };
 export const cbDomain = (i) => `d:${Number(i)}`;
 export const cbView = (id) => `v:${Number(id)}`;
 export const cbDeleteAsk = (address) => `x:${String(address).trim().toLowerCase()}`;
@@ -410,7 +410,8 @@ export function decodeCallback(data) {
     const parts = String(data ?? "").split(":");
     const head = parts[0];
     if ([CB.HOME, CB.CREATE, CB.LIST, CB.INBOX, CB.CANCEL, CB.NOOP,
-         CB.SEARCH, CB.STARRED, CB.STATS, "wisp_ok"].includes(head) && parts.length === 1) {
+         CB.SEARCH, CB.STARRED, CB.STATS, CB.AI, CB.AI_ADD,
+         "wisp_ok"].includes(head) && parts.length === 1) {
       return { action: head, args: [] };
     }
     if (head === "d" && parts.length === 2 && /^\d+$/.test(parts[1])) {
@@ -460,6 +461,13 @@ export function decodeCallback(data) {
         /^\d+$/.test(parts[1]) && EXPIRY_HOURS.includes(Number(parts[2]))) {
       return { action: head === "exp" ? "expiry_random" : "expiry_custom",
                args: [Number(parts[1]), Number(parts[2])] };
+    }
+    if (["aimodel", "aidflt", "aitest", "aidel", "aidely", "tr"].includes(head) &&
+        parts.length === 2 && /^\d+$/.test(parts[1]) && Number(parts[1]) >= 1) {
+      const actions = { aimodel: "ai_model", aidflt: "ai_default",
+        aitest: "ai_test", aidel: "ai_delete_ask",
+        aidely: "ai_delete_yes", tr: "translate" };
+      return { action: actions[head], args: [Number(parts[1])] };
     }
     if ((head === "bulkdel" || head === "bulkdely" || head === "readall") &&
         parts.length === 2 && validAddress(parts[1])) {
@@ -1000,7 +1008,8 @@ function mainKeyboard() {
     [{ text: "🗑️ ایمیل‌های من (حذف)", callback_data: CB.LIST }],
     [{ text: "🔎 جست‌وجو", callback_data: CB.SEARCH },
      { text: "⭐ ستاره‌دارها", callback_data: CB.STARRED }],
-    [{ text: "📊 آمار", callback_data: CB.STATS }],
+    [{ text: "📊 آمار", callback_data: CB.STATS },
+     { text: "🤖 هوش مصنوعی", callback_data: CB.AI }],
   ];
 }
 
@@ -1523,6 +1532,472 @@ async function showStats(env, cfg, chatId, messageId) {
   }
 }
 
+// ------------------------------------------------------------- AI models
+// Owner-added OpenAI-compatible models (shared D1 table with the
+// primary). API keys live only in ai_models.api_key: never shown in
+// messages, logs or errors. Rich Message first, classic fallback.
+
+export function normalizeAiBaseUrl(value) {
+  const v = String(value ?? "").trim().replace(/\/+$/, "");
+  return /^https:\/\/[^\s]+$/i.test(v) ? v : "";
+}
+
+/** choices[0].message.content as text (string or array of parts). */
+export function aiContentText(content) {
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content.map((part) =>
+      typeof part === "string" ? part : String(part?.text ?? ""))
+      .join("").trim();
+  }
+  return "";
+}
+
+/** Default model first, then the rest by id (fallback order). */
+export function orderAiModels(models) {
+  return [...(models || [])].sort((a, b) =>
+    (Number(b.is_default || 0) - Number(a.is_default || 0)) ||
+    (Number(a.id) - Number(b.id)));
+}
+
+export function formatAiModelsRich(models) {
+  let html = "<h2>🤖 هوش مصنوعی</h2>";
+  if (!(models || []).length) {
+    html += "<p>هنوز مدلی اضافه نشده است.</p>" +
+      "<p>با دکمه «➕ افزودن مدل» یک مدل سازگار با OpenAI اضافه کن " +
+      "(نام، آدرس پایه، شناسه مدل و کلید API). بعد زیر هر ایمیل دکمه " +
+      "«🌐 ترجمه به فارسی» کار می‌کند و با ریپلای روی ایمیل می‌توانی " +
+      "درباره‌اش سؤال بپرسی.</p>";
+    return html;
+  }
+  html += "<p>مدل‌های اضافه‌شده (⭐ یعنی پیش‌فرض؛ در خطا بقیه به ترتیب امتحان می‌شوند):</p><ul>" +
+    models.map((m) =>
+      `<li>${Number(m.is_default) === 1 ? "⭐ " : ""}<b>${htmlEscape(m.name || "")}</b> ` +
+      `<code>${htmlEscape(m.model_id || "")}</code></li>`).join("") + "</ul>";
+  return html;
+}
+
+export function formatAiAnswerRich(title, text) {
+  const rich = `<h2>${htmlEscape(title)}</h2>` + plainTextToRich(text);
+  return rich.length <= RICH_MAX_LEN ? rich : "";
+}
+
+/** Email context for the model; body capped at 12000 chars. */
+export function buildEmailAiContext(row, parsed) {
+  const subject = parsed?.subject || row?.subject || "(بدون موضوع)";
+  const sender = parsed?.sender || row?.sender || "";
+  const recipient = parsed?.recipient || row?.recipient || "";
+  const body = String(parsed?.text || "").slice(0, 12000);
+  return `موضوع: ${subject}\nاز: ${sender}\nبه: ${recipient}\n` +
+    `تاریخ: ${row?.received_at || ""}\n\n${body}`;
+}
+
+let aiModelsReady = null;
+export function ensureAiModels(env) {
+  if (!aiModelsReady) {
+    aiModelsReady = env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS ai_models (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, base_url TEXT, " +
+      "model_id TEXT, api_key TEXT, " +
+      "is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT)"
+    ).run().catch((err) => { aiModelsReady = null; throw err; });
+  }
+  return aiModelsReady;
+}
+
+async function listAiModels(env, withKey = false) {
+  await ensureAiModels(env);
+  const cols = withKey ? "*" :
+    "id, name, base_url, model_id, is_default, created_at";
+  const { results } = await env.DB.prepare(
+    `SELECT ${cols} FROM ai_models ORDER BY is_default DESC, id ASC`).all();
+  return results || [];
+}
+
+function aiErrorText(err, model) {
+  let msg = String(err?.message || err || "خطای نامشخص");
+  const key = String(model?.api_key || "");
+  if (key) msg = msg.split(key).join("•••");
+  return truncateText(msg, 200);
+}
+
+async function callAiModel(model, messages) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60000);
+  try {
+    const resp = await fetch(`${normalizeAiBaseUrl(model.base_url)}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${model.api_key || ""}`,
+      },
+      body: JSON.stringify({
+        model: model.model_id, messages, temperature: 0.3,
+      }),
+      signal: controller.signal,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = data?.error?.message || data?.message || "";
+      throw new Error(`HTTP ${resp.status}${detail ? ": " + detail : ""}`);
+    }
+    const text = aiContentText(data?.choices?.[0]?.message?.content);
+    if (!text) throw new Error("پاسخ خالی از مدل");
+    return text;
+  } catch (err) {
+    if (err?.name === "AbortError") throw new Error("تایم‌اوت ۶۰ ثانیه‌ای مدل");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Default model first; on error/timeout the rest in order. */
+async function callAi(env, messages) {
+  const models = orderAiModels(await listAiModels(env, true));
+  if (!models.length) throw new Error("NO_AI_MODEL");
+  const errors = [];
+  for (const model of models) {
+    try {
+      const text = await callAiModel(model, messages);
+      return { text, modelName: model.name || "" };
+    } catch (err) {
+      errors.push(`${model.name || "مدل"}: ${aiErrorText(err, model)}`);
+    }
+  }
+  throw new Error(errors.join("\n"));
+}
+
+function aiKeyboard(models) {
+  const rows = (models || []).map((m) => [{
+    text: `🤖 ${truncateText(m.name || "", 40)}${Number(m.is_default) === 1 ? " ⭐" : ""}`,
+    callback_data: `aimodel:${Number(m.id)}`,
+  }]);
+  rows.push([{ text: "➕ افزودن مدل", callback_data: CB.AI_ADD }]);
+  rows.push([{ text: "⬅️ بازگشت", callback_data: CB.HOME }]);
+  return rows;
+}
+
+async function showAi(env, cfg, chatId, messageId) {
+  let models;
+  try {
+    models = await listAiModels(env);
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ خواندن مدل‌ها ناموفق بود:\n<code>${htmlEscape(aiErrorText(err))}</code>`,
+      backKeyboard());
+    return;
+  }
+  const keyboard = aiKeyboard(models);
+  try {
+    await tgSendRich(cfg, chatId, formatAiModelsRich(models), keyboard);
+  } catch (_) {
+    const text = models.length
+      ? "🤖 <b>هوش مصنوعی</b>\n\n" + models.map((m) =>
+          `${Number(m.is_default) === 1 ? "⭐ " : "• "}<b>${htmlEscape(m.name || "")}</b> ` +
+          `<code>${htmlEscape(m.model_id || "")}</code>`).join("\n")
+      : "🤖 <b>هوش مصنوعی</b>\n\nهنوز مدلی اضافه نشده است. " +
+        "با دکمه «➕ افزودن مدل» یک مدل سازگار با OpenAI اضافه کن.";
+    if (messageId) await tgEdit(cfg, chatId, messageId, text, keyboard);
+    else await tgSend(cfg, chatId, text, keyboard);
+  }
+}
+
+async function showAiModel(env, cfg, chatId, modelId) {
+  await ensureAiModels(env);
+  const m = await env.DB.prepare(
+    "SELECT id, name, base_url, model_id, is_default FROM ai_models WHERE id = ?")
+    .bind(Number(modelId)).first();
+  if (!m) {
+    await tgSend(cfg, chatId, "⚠️ این مدل پیدا نشد.", backKeyboard());
+    return;
+  }
+  const keyboard = [
+    [{ text: "⭐ پیش‌فرض کن", callback_data: `aidflt:${Number(m.id)}` }],
+    [{ text: "🧪 تست مدل", callback_data: `aitest:${Number(m.id)}` }],
+    [{ text: "🗑️ حذف مدل", callback_data: `aidel:${Number(m.id)}` }],
+    [{ text: "⬅️ بازگشت", callback_data: CB.AI }],
+  ];
+  const rich = `<h2>🤖 ${htmlEscape(m.name || "")}${Number(m.is_default) === 1 ? " ⭐" : ""}</h2>` +
+    `<p>آدرس پایه:<br><code>${htmlEscape(m.base_url || "")}</code></p>` +
+    `<p>شناسه مدل:<br><code>${htmlEscape(m.model_id || "")}</code></p>`;
+  try {
+    await tgSendRich(cfg, chatId, rich, keyboard);
+  } catch (_) {
+    await tgSend(cfg, chatId,
+      `🤖 <b>${htmlEscape(m.name || "")}</b>${Number(m.is_default) === 1 ? " ⭐" : ""}\n\n` +
+      `آدرس پایه:\n<code>${htmlEscape(m.base_url || "")}</code>\n\n` +
+      `شناسه مدل:\n<code>${htmlEscape(m.model_id || "")}</code>`, keyboard);
+  }
+}
+
+async function promptAiAdd(env, cfg, chatId, messageId) {
+  await ensureBotState(env);
+  await setBotState(env, "ai_draft", "");
+  await setPending(env, "ai_name");
+  const text = "🤖 افزودن مدل هوش مصنوعی (قدم ۱ از ۴)\n\n" +
+    "یک نام برای مدل بفرست؛ مثلاً: <code>DeepSeek</code>";
+  const keyboard = [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]];
+  if (messageId) await tgEdit(cfg, chatId, messageId, text, keyboard);
+  else await tgSend(cfg, chatId, text, keyboard);
+}
+
+async function handleAiPending(env, cfg, chatId, pending, text) {
+  const keyboard = [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]];
+  await ensureBotState(env);
+  let draft = {};
+  try { draft = JSON.parse(String((await getStateValue(env, "ai_draft")) || "{}")); }
+  catch (_) { draft = {}; }
+  if (pending === "ai_name") {
+    if (!text) {
+      await setPending(env, "ai_name");
+      await tgSend(cfg, chatId, "⚠️ نام نمی‌تواند خالی باشد. دوباره بفرست:", keyboard);
+      return;
+    }
+    draft = { name: truncateText(text, 60).replace(/…$/, "") };
+    await setBotState(env, "ai_draft", JSON.stringify(draft));
+    await setPending(env, "ai_base");
+    await tgSend(cfg, chatId,
+      "🤖 قدم ۲ از ۴\n\nآدرس پایه (base_url) را بفرست؛ باید با " +
+      "<code>https://</code> شروع شود، مثلاً:\n" +
+      "<code>https://api.example.com/v1</code>", keyboard);
+    return;
+  }
+  if (pending === "ai_base") {
+    const baseUrl = normalizeAiBaseUrl(text);
+    if (!baseUrl) {
+      await setPending(env, "ai_base");
+      await tgSend(cfg, chatId,
+        "⚠️ آدرس پایه معتبر نیست؛ باید با <code>https://</code> شروع شود. دوباره بفرست:",
+        keyboard);
+      return;
+    }
+    draft.base_url = baseUrl;
+    await setBotState(env, "ai_draft", JSON.stringify(draft));
+    await setPending(env, "ai_model");
+    await tgSend(cfg, chatId,
+      "🤖 قدم ۳ از ۴\n\nشناسه مدل (model_id) را بفرست:", keyboard);
+    return;
+  }
+  if (pending === "ai_model") {
+    if (!text) {
+      await setPending(env, "ai_model");
+      await tgSend(cfg, chatId, "⚠️ شناسه مدل نمی‌تواند خالی باشد. دوباره بفرست:", keyboard);
+      return;
+    }
+    draft.model_id = truncateText(text, 200).replace(/…$/, "");
+    await setBotState(env, "ai_draft", JSON.stringify(draft));
+    await setPending(env, "ai_key");
+    await tgSend(cfg, chatId,
+      "🤖 قدم ۴ از ۴\n\nکلید API را بفرست. کلید فقط در دیتابیس ربات " +
+      "ذخیره می‌شود و هیچ‌جا نمایش داده نمی‌شود.", keyboard);
+    return;
+  }
+  if (pending === "ai_key") {
+    if (!text || !draft.name || !draft.base_url || !draft.model_id) {
+      await setBotState(env, "ai_draft", "");
+      await tgSend(cfg, chatId,
+        "⚠️ اطلاعات مدل کامل نیست؛ از منوی 🤖 دوباره شروع کن.", backKeyboard());
+      return;
+    }
+    await ensureAiModels(env);
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM ai_models").first();
+    const isDefault = Number(countRow?.c || 0) === 0 ? 1 : 0;
+    await env.DB.prepare(
+      "INSERT INTO ai_models (name, base_url, model_id, api_key, is_default, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(draft.name, draft.base_url, draft.model_id, text,
+        isDefault, new Date().toISOString()).run();
+    await setBotState(env, "ai_draft", "");
+    await tgSend(cfg, chatId,
+      `✅ مدل «${htmlEscape(draft.name)}» اضافه شد.` +
+      (isDefault ? "\n⭐ این مدل پیش‌فرض شد." : ""),
+      [[{ text: "🤖 هوش مصنوعی", callback_data: CB.AI }],
+       [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]]);
+  }
+}
+
+async function setAiDefault(env, cfg, chatId, modelId) {
+  await ensureAiModels(env);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE ai_models SET is_default = 0"),
+    env.DB.prepare("UPDATE ai_models SET is_default = 1 WHERE id = ?")
+      .bind(Number(modelId)),
+  ]);
+  await tgSend(cfg, chatId, "⭐ مدل پیش‌فرض شد.", backKeyboard());
+  await showAiModel(env, cfg, chatId, modelId);
+}
+
+async function testAiModel(env, cfg, chatId, modelId) {
+  await ensureAiModels(env);
+  const m = await env.DB.prepare("SELECT * FROM ai_models WHERE id = ?")
+    .bind(Number(modelId)).first();
+  if (!m) {
+    await tgSend(cfg, chatId, "⚠️ این مدل پیدا نشد.", backKeyboard());
+    return;
+  }
+  await tgSend(cfg, chatId, "⏳ در حال تست مدل…");
+  try {
+    const text = await callAiModel(m, [
+      { role: "user", content: "فقط بنویس: سلام" },
+    ]);
+    await tgSend(cfg, chatId,
+      `✅ مدل «${htmlEscape(m.name || "")}» کار می‌کند.\n` +
+      `پاسخ تست: ${htmlEscape(truncateText(text, 200))}`,
+      [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]]);
+  } catch (err) {
+    await tgSend(cfg, chatId,
+      `⚠️ تست مدل «${htmlEscape(m.name || "")}» ناموفق بود:\n` +
+      `<code>${htmlEscape(aiErrorText(err, m))}</code>`,
+      [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]]);
+  }
+}
+
+async function askDeleteAiModel(env, cfg, chatId, messageId, modelId) {
+  await ensureAiModels(env);
+  const m = await env.DB.prepare(
+    "SELECT id, name FROM ai_models WHERE id = ?").bind(Number(modelId)).first();
+  if (!m) {
+    await tgSend(cfg, chatId, "⚠️ این مدل پیدا نشد.", backKeyboard());
+    return;
+  }
+  const keyboard = [[
+    { text: "✅ بله، حذف شود", callback_data: `aidely:${Number(m.id)}` },
+    { text: "❌ نه", callback_data: CB.AI },
+  ]];
+  const text = `🗑️ مدل «${htmlEscape(m.name || "")}» حذف شود؟`;
+  if (messageId) await tgEdit(cfg, chatId, messageId, text, keyboard);
+  else await tgSend(cfg, chatId, text, keyboard);
+}
+
+async function deleteAiModel(env, cfg, chatId, modelId) {
+  await ensureAiModels(env);
+  const m = await env.DB.prepare(
+    "SELECT id, name, is_default FROM ai_models WHERE id = ?")
+    .bind(Number(modelId)).first();
+  if (!m) {
+    await tgSend(cfg, chatId, "⚠️ این مدل پیدا نشد.", backKeyboard());
+    return;
+  }
+  await env.DB.prepare("DELETE FROM ai_models WHERE id = ?")
+    .bind(Number(modelId)).run();
+  if (Number(m.is_default) === 1) {
+    const next = await env.DB.prepare(
+      "SELECT id FROM ai_models ORDER BY id ASC LIMIT 1").first();
+    if (next) {
+      await env.DB.prepare("UPDATE ai_models SET is_default = 1 WHERE id = ?")
+        .bind(Number(next.id)).run();
+    }
+  }
+  await tgSend(cfg, chatId,
+    `✅ مدل «${htmlEscape(m.name || "")}» حذف شد.`,
+    [[{ text: "🤖 هوش مصنوعی", callback_data: CB.AI }],
+     [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]]);
+}
+
+async function loadEmailRow(env, emailId) {
+  return env.DB.prepare(
+    "SELECT id, received_at, sender, recipient, subject, raw_text " +
+    "FROM emails WHERE id = ?").bind(Number(emailId)).first();
+}
+
+async function sendAiAnswer(env, cfg, chatId, emailId, title, text) {
+  const keyboard = [
+    [{ text: "🌐 ترجمه به فارسی", callback_data: `tr:${Number(emailId)}` }],
+    [{ text: "⬅️ بازگشت", callback_data: CB.HOME }],
+  ];
+  const rich = formatAiAnswerRich(title, text);
+  if (rich) {
+    try {
+      const sent = await tgSendRich(cfg, chatId, rich, keyboard);
+      await recordBotMessage(env, chatId, sent, emailId);
+      return;
+    } catch (_) { /* classic fallback below */ }
+  }
+  const chunks = chunkText(`<b>${htmlEscape(title)}</b>\n\n${htmlEscape(text)}`)
+    .slice(0, 10);
+  for (let i = 0; i < chunks.length; i++) {
+    const sent = await tgSend(cfg, chatId, chunks[i],
+      i === chunks.length - 1 ? keyboard : undefined);
+    await recordBotMessage(env, chatId, sent, emailId);
+  }
+}
+
+async function noAiModelGuidance(cfg, chatId) {
+  await tgSend(cfg, chatId,
+    "🤖 هنوز مدلی اضافه نشده است.\nاز منوی «🤖 هوش مصنوعی» یک مدل اضافه کن تا ترجمه و پاسخ به سؤال کار کند.",
+    [[{ text: "🤖 هوش مصنوعی", callback_data: CB.AI }],
+     [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]]);
+}
+
+async function translateEmail(env, cfg, chatId, emailId) {
+  const row = await loadEmailRow(env, emailId).catch(() => null);
+  if (!row) {
+    await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
+      backKeyboard());
+    return;
+  }
+  if (!(await listAiModels(env)).length) {
+    await noAiModelGuidance(cfg, chatId);
+    return;
+  }
+  await tgSend(cfg, chatId, "⏳ در حال ترجمه…");
+  const parsed = parseEmail(row.raw_text || "");
+  try {
+    const { text } = await callAi(env, [
+      { role: "system", content:
+        "تو مترجم ایمیل هستی. ایمیل زیر را کامل و روان به فارسی ترجمه کن. " +
+        "لینک‌ها، کدها، آدرس‌های ایمیل و اعداد را دقیقاً همان‌طور نگه دار. " +
+        "فقط ترجمه را بنویس و توضیح اضافه نده." },
+      { role: "user", content: buildEmailAiContext(row, parsed) },
+    ]);
+    await sendAiAnswer(env, cfg, chatId, emailId, "🌐 ترجمه فارسی ایمیل", text);
+  } catch (err) {
+    if (String(err?.message) === "NO_AI_MODEL") {
+      await noAiModelGuidance(cfg, chatId);
+      return;
+    }
+    await tgSend(cfg, chatId,
+      `⚠️ ترجمه ناموفق بود:\n<code>${htmlEscape(aiErrorText(err))}</code>`,
+      backKeyboard());
+  }
+}
+
+async function answerEmailQuestion(env, cfg, chatId, emailId, question) {
+  const row = await loadEmailRow(env, emailId).catch(() => null);
+  if (!row) {
+    await tgSend(cfg, chatId, "⚠️ این ایمیل پیدا نشد (ممکن است پاک شده باشد).",
+      backKeyboard());
+    return;
+  }
+  if (!(await listAiModels(env)).length) {
+    await noAiModelGuidance(cfg, chatId);
+    return;
+  }
+  await tgSend(cfg, chatId, "⏳ در حال فکر کردن…");
+  const parsed = parseEmail(row.raw_text || "");
+  try {
+    const { text } = await callAi(env, [
+      { role: "system", content:
+        "به فارسی جواب بده و فقط بر اساس متن ایمیل زیر پاسخ بده. " +
+        "اگر پاسخ در ایمیل نیست، صریح بگو در ایمیل نیست و حدس نزن." },
+      { role: "user", content:
+        `ایمیل:\n${buildEmailAiContext(row, parsed)}\n\nسؤال من: ${question}` },
+    ]);
+    await sendAiAnswer(env, cfg, chatId, emailId, "🤖 پاسخ هوش مصنوعی", text);
+  } catch (err) {
+    if (String(err?.message) === "NO_AI_MODEL") {
+      await noAiModelGuidance(cfg, chatId);
+      return;
+    }
+    await tgSend(cfg, chatId,
+      `⚠️ پاسخ‌گویی ناموفق بود:\n<code>${htmlEscape(aiErrorText(err))}</code>`,
+      backKeyboard());
+  }
+}
+
+
 async function promptSearch(env, cfg, chatId, messageId) {
   await setPending(env, "search");
   await tgEdit(cfg, chatId, messageId,
@@ -1711,7 +2186,8 @@ async function notifyNewEmail(env, cfg, row) {
     (otp ? `🔢 کد تایید: <code>${otp}</code>\n` : "") +
     `\n${htmlEscape(truncateText(parsed.preview, 200))}`;
   const keyboard = [[{ text: "👁️ مشاهده محتوا", callback_data: cbView(row.id) }],
-    [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, row.id) }]];
+    [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, row.id) }],
+    [{ text: "🌐 ترجمه به فارسی", callback_data: `tr:${Number(row.id)}` }]];
   if (otp) {
     keyboard.push([{ text: "📋 کپی کد تایید", copy_text: { text: otp } }]);
   }
@@ -1954,11 +2430,41 @@ async function handleUpdate(env, cfg, update) {
             await handleCustomName(env, cfg, chatId, Number(custom[1]), text);
             return;
           }
+          if (["ai_name", "ai_base", "ai_model", "ai_key"].includes(pending)) {
+            await handleAiPending(env, cfg, chatId, pending, text);
+            return;
+          }
         } else if (pending) {
           await clearPending(env).catch(() => {}); // stale pending
         }
       } catch (err) {
         console.error("pending input handling failed:", err.message || err);
+      }
+    }
+    // Question about an email by replying to its bot message (notice /
+    // view / translation / answer). «حذف» and active pending handled above.
+    const replyMsg = msg.reply_to_message;
+    if (text && replyMsg?.message_id && !text.startsWith("/")) {
+      let mapped = null;
+      try {
+        await ensureBotMessages(env);
+        mapped = await env.DB.prepare(
+          "SELECT email_id FROM bot_messages " +
+          "WHERE chat_id = ? AND message_id = ?")
+          .bind(Number(chatId), Number(replyMsg.message_id)).first();
+      } catch (err) {
+        console.error("reply-question lookup failed:", err.message || err);
+      }
+      if (mapped?.email_id) {
+        await answerEmailQuestion(env, cfg, chatId, mapped.email_id, text);
+        return;
+      }
+      if (replyMsg.from?.is_bot) {
+        await tgSend(cfg, chatId,
+          "🤖 برای سؤال درباره یک ایمیل، روی پیام همان ایمیل (اعلان، " +
+          "نمایش یا ترجمه‌اش) ریپلای کن و سؤالت را بنویس.",
+          backKeyboard());
+        return;
       }
     }
     await showHome(cfg, chatId);
@@ -1976,6 +2482,7 @@ async function handleUpdate(env, cfg, update) {
       if (action === CB.HOME || action === CB.CANCEL) {
         await clearPending(env).catch(() => {});
         await clearPendingCustomName(env).catch(() => {});
+        await setBotState(env, "ai_draft", "").catch(() => {});
         await showHome(cfg, chatId, messageId);
       }
       else if (action === CB.CREATE) {
@@ -1987,6 +2494,14 @@ async function handleUpdate(env, cfg, update) {
       else if (action === "expiry_random") await createEmail(env, cfg, chatId, args[0], args[1]);
       else if (action === "expiry_custom") await createCustomEmail(env, cfg, chatId, args[0], args[1]);
       else if (action === CB.STATS) await showStats(env, cfg, chatId, messageId);
+      else if (action === CB.AI) await showAi(env, cfg, chatId, messageId);
+      else if (action === CB.AI_ADD) await promptAiAdd(env, cfg, chatId, messageId);
+      else if (action === "ai_model") await showAiModel(env, cfg, chatId, args[0]);
+      else if (action === "ai_default") await setAiDefault(env, cfg, chatId, args[0]);
+      else if (action === "ai_test") await testAiModel(env, cfg, chatId, args[0]);
+      else if (action === "ai_delete_ask") await askDeleteAiModel(env, cfg, chatId, messageId, args[0]);
+      else if (action === "ai_delete_yes") await deleteAiModel(env, cfg, chatId, args[0]);
+      else if (action === "translate") await translateEmail(env, cfg, chatId, args[0]);
       else if (action === "bulk_delete_ask") await askBulkDelete(env, cfg, chatId, messageId, args[0]);
       else if (action === "bulk_delete_yes") await doBulkDelete(env, cfg, chatId, messageId, args[0]);
       else if (action === "read_all") await readAll(env, cfg, chatId, messageId, args[0]);
@@ -2226,6 +2741,7 @@ export async function emailKeyboard(cfg, emailId, starred = false,
     hasAttachments = false, otp = "", recipient = "", blocked = false) {
   const rows = [
     [{ text: "🌐 مشاهده در مرورگر", url: await viewUrl(cfg, emailId) }],
+    [{ text: "🌐 ترجمه به فارسی", callback_data: `tr:${Number(emailId)}` }],
   ];
   if (otp) {
     rows.push([{ text: "📋 کپی کد تایید", copy_text: { text: String(otp) } }]);
