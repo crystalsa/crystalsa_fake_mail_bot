@@ -469,6 +469,12 @@ export function decodeCallback(data) {
         aidely: "ai_delete_yes", tr: "translate" };
       return { action: actions[head], args: [Number(parts[1])] };
     }
+    if (head === "aipick" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { action: "ai_pick", args: [Number(parts[1])] };
+    }
+    if (head === "aiman" && parts.length === 1) {
+      return { action: "ai_manual", args: [] };
+    }
     if ((head === "bulkdel" || head === "bulkdely" || head === "readall") &&
         parts.length === 2 && validAddress(parts[1])) {
       return { action: head === "bulkdel" ? "bulk_delete_ask"
@@ -1734,35 +1740,72 @@ async function showAiModel(env, cfg, chatId, modelId) {
 async function promptAiAdd(env, cfg, chatId, messageId) {
   await ensureBotState(env);
   await setBotState(env, "ai_draft", "");
-  await setPending(env, "ai_name");
-  const text = "🤖 افزودن مدل هوش مصنوعی (قدم ۱ از ۴)\n\n" +
-    "یک نام برای مدل بفرست؛ مثلاً: <code>DeepSeek</code>";
+  await setPending(env, "ai_base");
+  const text = "🤖 افزودن مدل هوش مصنوعی (قدم ۱ از ۲)\n\n" +
+    "آدرس پایه (base_url) را بفرست؛ باید با <code>https://</code> " +
+    "شروع شود، مثلاً:\n<code>https://api.example.com/v1</code>";
   const keyboard = [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]];
   if (messageId) await tgEdit(cfg, chatId, messageId, text, keyboard);
   else await tgSend(cfg, chatId, text, keyboard);
 }
 
+export function parseAiModelIds(data) {
+  const list = Array.isArray(data?.data) ? data.data : [];
+  const ids = [];
+  for (const item of list) {
+    const id = String(item?.id || "").trim();
+    if (id && !ids.includes(id)) ids.push(id);
+    if (ids.length >= 30) break;
+  }
+  return ids;
+}
+
+async function fetchAiModelIds(baseUrl, apiKey) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const resp = await fetch(`${baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return parseAiModelIds(await resp.json());
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function saveAiModel(env, cfg, chatId, draft, modelId) {
+  await ensureAiModels(env);
+  const countRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM ai_models").first();
+  const isDefault = Number(countRow?.c || 0) === 0 ? 1 : 0;
+  const name = truncateText(modelId, 60).replace(/…$/, "");
+  await env.DB.prepare(
+    "INSERT INTO ai_models (name, base_url, model_id, api_key, is_default, created_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(name, draft.base_url, modelId, draft.api_key,
+      isDefault, new Date().toISOString()).run();
+  await setBotState(env, "ai_draft", "");
+  await tgSend(cfg, chatId,
+    `✅ مدل «${htmlEscape(name)}» اضافه شد.` +
+    (isDefault ? "\n⭐ این مدل پیش‌فرض شد." : ""),
+    [[{ text: "🤖 هوش مصنوعی", callback_data: CB.AI }],
+     [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]]);
+}
+
+async function loadAiDraft(env) {
+  try {
+    return JSON.parse(String((await getStateValue(env, "ai_draft")) || "{}"));
+  } catch (_) {
+    return {};
+  }
+}
+
 async function handleAiPending(env, cfg, chatId, pending, text) {
   const keyboard = [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]];
   await ensureBotState(env);
-  let draft = {};
-  try { draft = JSON.parse(String((await getStateValue(env, "ai_draft")) || "{}")); }
-  catch (_) { draft = {}; }
-  if (pending === "ai_name") {
-    if (!text) {
-      await setPending(env, "ai_name");
-      await tgSend(cfg, chatId, "⚠️ نام نمی‌تواند خالی باشد. دوباره بفرست:", keyboard);
-      return;
-    }
-    draft = { name: truncateText(text, 60).replace(/…$/, "") };
-    await setBotState(env, "ai_draft", JSON.stringify(draft));
-    await setPending(env, "ai_base");
-    await tgSend(cfg, chatId,
-      "🤖 قدم ۲ از ۴\n\nآدرس پایه (base_url) را بفرست؛ باید با " +
-      "<code>https://</code> شروع شود، مثلاً:\n" +
-      "<code>https://api.example.com/v1</code>", keyboard);
-    return;
-  }
+  const draft = await loadAiDraft(env);
   if (pending === "ai_base") {
     const baseUrl = normalizeAiBaseUrl(text);
     if (!baseUrl) {
@@ -1772,11 +1815,45 @@ async function handleAiPending(env, cfg, chatId, pending, text) {
         keyboard);
       return;
     }
-    draft.base_url = baseUrl;
-    await setBotState(env, "ai_draft", JSON.stringify(draft));
-    await setPending(env, "ai_model");
+    await setBotState(env, "ai_draft", JSON.stringify({ base_url: baseUrl }));
+    await setPending(env, "ai_key");
     await tgSend(cfg, chatId,
-      "🤖 قدم ۳ از ۴\n\nشناسه مدل (model_id) را بفرست:", keyboard);
+      "🤖 قدم ۲ از ۲\n\nکلید API را بفرست. بعدش خودم فهرست مدل‌ها را " +
+      "از سرویس می‌گیرم تا انتخاب کنی. کلید هیچ‌جا نمایش داده نمی‌شود.",
+      keyboard);
+    return;
+  }
+  if (pending === "ai_key") {
+    if (!text || !draft.base_url) {
+      await setBotState(env, "ai_draft", "");
+      await tgSend(cfg, chatId,
+        "⚠️ اطلاعات مدل کامل نیست؛ از منوی 🤖 دوباره شروع کن.", backKeyboard());
+      return;
+    }
+    draft.api_key = text;
+    await tgSend(cfg, chatId, "⏳ در حال گرفتن فهرست مدل‌ها…");
+    let ids = [];
+    try {
+      ids = await fetchAiModelIds(draft.base_url, draft.api_key);
+    } catch (_) {
+      ids = [];
+    }
+    if (!ids.length) {
+      await setBotState(env, "ai_draft", JSON.stringify(draft));
+      await setPending(env, "ai_model");
+      await tgSend(cfg, chatId,
+        "⚠️ فهرست مدل‌ها از سرویس گرفته نشد.\n" +
+        "شناسه مدل (model_id) را دستی بفرست:", keyboard);
+      return;
+    }
+    draft.models = ids;
+    await setBotState(env, "ai_draft", JSON.stringify(draft));
+    const rows = ids.map((id, i) => [{
+      text: `🤖 ${truncateText(id, 40)}`, callback_data: `aipick:${i}` }]);
+    rows.push([{ text: "✏️ وارد کردن دستی", callback_data: "aiman" }]);
+    rows.push([{ text: "⬅️ بازگشت", callback_data: CB.AI }]);
+    await tgSend(cfg, chatId,
+      `🤖 ${ids.length} مدل پیدا شد؛ یکی را انتخاب کن:`, rows);
     return;
   }
   if (pending === "ai_model") {
@@ -1785,37 +1862,43 @@ async function handleAiPending(env, cfg, chatId, pending, text) {
       await tgSend(cfg, chatId, "⚠️ شناسه مدل نمی‌تواند خالی باشد. دوباره بفرست:", keyboard);
       return;
     }
-    draft.model_id = truncateText(text, 200).replace(/…$/, "");
-    await setBotState(env, "ai_draft", JSON.stringify(draft));
-    await setPending(env, "ai_key");
-    await tgSend(cfg, chatId,
-      "🤖 قدم ۴ از ۴\n\nکلید API را بفرست. کلید فقط در دیتابیس ربات " +
-      "ذخیره می‌شود و هیچ‌جا نمایش داده نمی‌شود.", keyboard);
-    return;
-  }
-  if (pending === "ai_key") {
-    if (!text || !draft.name || !draft.base_url || !draft.model_id) {
+    if (!draft.base_url || !draft.api_key) {
       await setBotState(env, "ai_draft", "");
       await tgSend(cfg, chatId,
         "⚠️ اطلاعات مدل کامل نیست؛ از منوی 🤖 دوباره شروع کن.", backKeyboard());
       return;
     }
-    await ensureAiModels(env);
-    const countRow = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM ai_models").first();
-    const isDefault = Number(countRow?.c || 0) === 0 ? 1 : 0;
-    await env.DB.prepare(
-      "INSERT INTO ai_models (name, base_url, model_id, api_key, is_default, created_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(draft.name, draft.base_url, draft.model_id, text,
-        isDefault, new Date().toISOString()).run();
+    await saveAiModel(env, cfg, chatId, draft,
+      truncateText(text, 200).replace(/…$/, ""));
+  }
+}
+
+async function pickAiModel(env, cfg, chatId, index) {
+  await ensureBotState(env);
+  const draft = await loadAiDraft(env);
+  const modelId = Array.isArray(draft.models) ? draft.models[index] : "";
+  if (!modelId || !draft.base_url || !draft.api_key) {
     await setBotState(env, "ai_draft", "");
     await tgSend(cfg, chatId,
-      `✅ مدل «${htmlEscape(draft.name)}» اضافه شد.` +
-      (isDefault ? "\n⭐ این مدل پیش‌فرض شد." : ""),
-      [[{ text: "🤖 هوش مصنوعی", callback_data: CB.AI }],
-       [{ text: "⬅️ بازگشت", callback_data: CB.HOME }]]);
+      "⚠️ این انتخاب دیگر معتبر نیست؛ از منوی 🤖 دوباره شروع کن.",
+      backKeyboard());
+    return;
   }
+  await saveAiModel(env, cfg, chatId, draft, String(modelId));
+}
+
+async function manualAiModel(env, cfg, chatId) {
+  await ensureBotState(env);
+  const draft = await loadAiDraft(env);
+  if (!draft.base_url || !draft.api_key) {
+    await setBotState(env, "ai_draft", "");
+    await tgSend(cfg, chatId,
+      "⚠️ اطلاعات مدل کامل نیست؛ از منوی 🤖 دوباره شروع کن.", backKeyboard());
+    return;
+  }
+  await setPending(env, "ai_model");
+  await tgSend(cfg, chatId, "✏️ شناسه مدل (model_id) را بفرست:",
+    [[{ text: "⬅️ بازگشت", callback_data: CB.AI }]]);
 }
 
 async function setAiDefault(env, cfg, chatId, modelId) {
@@ -2430,7 +2513,7 @@ async function handleUpdate(env, cfg, update) {
             await handleCustomName(env, cfg, chatId, Number(custom[1]), text);
             return;
           }
-          if (["ai_name", "ai_base", "ai_model", "ai_key"].includes(pending)) {
+          if (["ai_base", "ai_key", "ai_model"].includes(pending)) {
             await handleAiPending(env, cfg, chatId, pending, text);
             return;
           }
@@ -2497,6 +2580,8 @@ async function handleUpdate(env, cfg, update) {
       else if (action === CB.AI) await showAi(env, cfg, chatId, messageId);
       else if (action === CB.AI_ADD) await promptAiAdd(env, cfg, chatId, messageId);
       else if (action === "ai_model") await showAiModel(env, cfg, chatId, args[0]);
+      else if (action === "ai_pick") await pickAiModel(env, cfg, chatId, args[0]);
+      else if (action === "ai_manual") await manualAiModel(env, cfg, chatId);
       else if (action === "ai_default") await setAiDefault(env, cfg, chatId, args[0]);
       else if (action === "ai_test") await testAiModel(env, cfg, chatId, args[0]);
       else if (action === "ai_delete_ask") await askDeleteAiModel(env, cfg, chatId, messageId, args[0]);

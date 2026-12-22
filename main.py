@@ -577,6 +577,10 @@ def decode_callback(data):
         if head in ("aimodel", "aidflt", "aitest", "aidel", "aidely", "tr") \
                 and len(parts) == 2 and int(parts[1]) >= 1:
             return head, (int(parts[1]),)
+        if head == "aipick" and len(parts) == 2 and int(parts[1]) >= 0:
+            return "aipick", (int(parts[1]),)
+        if head == "aiman" and len(parts) == 1:
+            return "aiman", ()
     except Exception:
         pass
     return "unknown", ()
@@ -2187,25 +2191,37 @@ class Bot:
                             html_escape(str(m.get("base_url") or "")),
                             html_escape(str(m.get("model_id") or ""))), rows)
 
+    def ai_save_model(self, chat_id, draft, model_id):
+        try:
+            self.ensure_ai_models()
+            existing = self.cf.d1_query("SELECT COUNT(*) AS c FROM ai_models")
+            is_first = not existing or int(existing[0].get("c") or 0) == 0
+            self.cf.d1_query(
+                "INSERT INTO ai_models (name, base_url, model_id, "
+                "api_key, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [_clip(model_id, 60), draft["base_url"], model_id,
+                 draft["api_key"], 1 if is_first else 0,
+                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
+            self.set_bot_state("ai_draft", "")
+            self.tg.send(chat_id,
+                         "✅ مدل <b>%s</b> اضافه شد.%s\n"
+                         "حالا زیر هر ایمیل دکمه ترجمه هست و با ریپلای "
+                         "روی ایمیل می‌توانی سؤال بپرسی. 🤖"
+                         % (html_escape(_clip(model_id, 60)),
+                            " ⭐ پیش‌فرض شد." if is_first else ""),
+                         back_keyboard())
+        except Exception as e:
+            self.tg.send(chat_id,
+                         "⚠️ ذخیره مدل ناموفق بود:\n<code>%s</code>"
+                         % html_escape(str(e)[:200]), back_keyboard())
+
     def ai_add_step(self, chat_id, pending, text):
-        """Handle one step of the add-model flow. Returns True if handled."""
+        """Add-model flow: base_url, then API key, then load the model
+        list from {base}/models; manual model_id if that fails."""
         try:
             draft = json.loads(self.get_bot_state().get("ai_draft") or "{}")
         except Exception:
             draft = {}
-        if pending == "ai_name":
-            if not text:
-                self.set_pending("ai_name")
-                self.tg.send(chat_id, "⚠️ نام مدل را بفرست:", back_keyboard())
-                return True
-            draft = {"name": text[:60]}
-            self.set_bot_state("ai_draft", json.dumps(draft))
-            self.set_pending("ai_base")
-            self.tg.send(chat_id,
-                         "آدرس پایه (base_url) را بفرست:\n"
-                         "مثال: <code>https://api.example.com/v1</code>",
-                         back_keyboard())
-            return True
         if pending == "ai_base":
             base = text.strip().rstrip("/")
             if not base.startswith("https://"):
@@ -2214,18 +2230,7 @@ class Bot:
                              "⚠️ آدرس باید با <code>https://</code> شروع شود. "
                              "دوباره بفرست:", back_keyboard())
                 return True
-            draft["base_url"] = base
-            self.set_bot_state("ai_draft", json.dumps(draft))
-            self.set_pending("ai_model")
-            self.tg.send(chat_id, "شناسه مدل (model_id) را بفرست:",
-                         back_keyboard())
-            return True
-        if pending == "ai_model":
-            if not text:
-                self.set_pending("ai_model")
-                self.tg.send(chat_id, "⚠️ شناسه مدل را بفرست:", back_keyboard())
-                return True
-            draft["model_id"] = text[:200]
+            draft = {"base_url": base}
             self.set_bot_state("ai_draft", json.dumps(draft))
             self.set_pending("ai_key")
             self.tg.send(chat_id,
@@ -2234,34 +2239,57 @@ class Bot:
                          "داده نمی‌شود.", back_keyboard())
             return True
         if pending == "ai_key":
-            if not text or not draft.get("base_url") or not draft.get("model_id"):
+            if not text or not draft.get("base_url"):
                 self.tg.send(chat_id,
                              "⚠️ افزودن مدل کامل نشد؛ از منوی 🤖 دوباره شروع کن.",
                              back_keyboard())
                 return True
+            draft["api_key"] = text.strip()
+            self.tg.send(chat_id, "⏳ در حال گرفتن فهرست مدل‌ها…")
+            model_ids = []
             try:
-                self.ensure_ai_models()
-                existing = self.cf.d1_query(
-                    "SELECT COUNT(*) AS c FROM ai_models")
-                is_first = not existing or int(existing[0].get("c") or 0) == 0
-                self.cf.d1_query(
-                    "INSERT INTO ai_models (name, base_url, model_id, "
-                    "api_key, is_default, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    [draft.get("name") or draft["model_id"], draft["base_url"],
-                     draft["model_id"], text.strip(), 1 if is_first else 0,
-                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())])
-                self.set_bot_state("ai_draft", "")
+                req = urllib.request.Request(
+                    draft["base_url"] + "/models",
+                    headers={"Authorization": "Bearer " + draft["api_key"]},
+                    method="GET")
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                for item in (data.get("data") or []):
+                    mid = str((item or {}).get("id") or "").strip()
+                    if mid and mid not in model_ids:
+                        model_ids.append(mid)
+            except Exception:
+                model_ids = []
+            if model_ids:
+                draft["models"] = model_ids[:30]
+                self.set_bot_state("ai_draft", json.dumps(draft))
+                rows = [[{"text": "🤖 " + _clip(mid, 40),
+                          "callback_data": "aipick:%d" % i}]
+                        for i, mid in enumerate(draft["models"])]
+                rows.append([{"text": "✏️ وارد کردن دستی",
+                              "callback_data": "aiman"}])
+                rows.append([{"text": "⬅️ بازگشت", "callback_data": CB_AI}])
+                note = ""
+                if len(model_ids) > 30:
+                    note = "\n(فقط ۳۰ مدل اول نشان داده شده؛ بقیه را دستی وارد کن.)"
                 self.tg.send(chat_id,
-                             "✅ مدل <b>%s</b> اضافه شد.%s\n"
-                             "حالا زیر هر ایمیل دکمه ترجمه هست و با ریپلای "
-                             "روی ایمیل می‌توانی سؤال بپرسی. 🤖"
-                             % (html_escape(draft.get("name") or ""),
-                                " ⭐ پیش‌فرض شد." if is_first else ""),
+                             "✅ %s مدل پیدا شد. یکی را انتخاب کن:%s"
+                             % (fa_digits(len(model_ids)), note), rows)
+            else:
+                self.set_bot_state("ai_draft", json.dumps(draft))
+                self.set_pending("ai_model")
+                self.tg.send(chat_id,
+                             "⚠️ فهرست مدل‌ها لود نشد.\n"
+                             "شناسه مدل (model_id) را دستی بفرست:",
                              back_keyboard())
-            except Exception as e:
+            return True
+        if pending == "ai_model":
+            if not text or not draft.get("base_url") or not draft.get("api_key"):
                 self.tg.send(chat_id,
-                             "⚠️ ذخیره مدل ناموفق بود:\n<code>%s</code>"
-                             % html_escape(str(e)[:200]), back_keyboard())
+                             "⚠️ افزودن مدل کامل نشد؛ از منوی 🤖 دوباره شروع کن.",
+                             back_keyboard())
+                return True
+            self.ai_save_model(chat_id, draft, text.strip()[:200])
             return True
         return False
 
@@ -2572,10 +2600,28 @@ class Bot:
             self.show_ai(chat_id, message_id)
         elif action == CB_AI_ADD:
             self.set_bot_state("ai_draft", "{}")
-            self.set_pending("ai_name")
+            self.set_pending("ai_base")
             self.tg.send(chat_id,
-                         "➕ افزودن مدل هوش مصنوعی\nنام مدل را بفرست "
-                         "(مثلاً: <code>MegaSeek</code>):", back_keyboard())
+                         "➕ افزودن مدل هوش مصنوعی\n"
+                         "اول آدرس پایه (base_url) را بفرست:\n"
+                         "مثال: <code>https://api.example.com/v1</code>",
+                         back_keyboard())
+        elif action == "aipick":
+            try:
+                draft = json.loads(self.get_bot_state().get("ai_draft") or "{}")
+            except Exception:
+                draft = {}
+            models = draft.get("models") or []
+            if 0 <= args[0] < len(models) and draft.get("api_key"):
+                self.ai_save_model(chat_id, draft, str(models[args[0]]))
+            else:
+                self.tg.send(chat_id,
+                             "⚠️ انتخاب مدل کامل نشد؛ از منوی 🤖 دوباره شروع کن.",
+                             back_keyboard())
+        elif action == "aiman":
+            self.set_pending("ai_model")
+            self.tg.send(chat_id, "شناسه مدل (model_id) را دستی بفرست:",
+                         back_keyboard())
         elif action == "aimodel":
             self.show_ai_model(chat_id, message_id, args[0])
         elif action == "aidflt":

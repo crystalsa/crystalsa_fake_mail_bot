@@ -10,7 +10,7 @@ import {
   truncateText, wispbyteDaysLeft, extractOtpCode, senderKey,
   parsePendingCustomName, formatStatsRich, normalizeAiBaseUrl,
   aiContentText, orderAiModels, formatAiModelsRich, formatAiAnswerRich,
-  buildEmailAiContext,
+  buildEmailAiContext, parseAiModelIds,
 } from "./src/index.js";
 
 const b64 = (s) => Buffer.from(s, "utf-8").toString("base64");
@@ -455,8 +455,12 @@ test("AI callbacks decode", () => {
   assert.deepEqual(decodeCallback("aidel:3"), { action: "ai_delete_ask", args: [3] });
   assert.deepEqual(decodeCallback("aidely:3"), { action: "ai_delete_yes", args: [3] });
   assert.deepEqual(decodeCallback("tr:42"), { action: "translate", args: [42] });
+  assert.deepEqual(decodeCallback("aipick:0"), { action: "ai_pick", args: [0] });
+  assert.deepEqual(decodeCallback("aipick:29"), { action: "ai_pick", args: [29] });
+  assert.deepEqual(decodeCallback("aiman"), { action: "ai_manual", args: [] });
   for (const bad of ["ai:1", "aiadd:2", "aimodel:0", "aimodel:x", "aidflt:",
-                     "aitest:-1", "aidel:0", "aidely:x", "tr:0", "tr:", "tr:x"]) {
+                     "aitest:-1", "aidel:0", "aidely:x", "tr:0", "tr:", "tr:x",
+                     "aipick:-1", "aipick:x", "aipick:", "aiman:1"]) {
     assert.equal(decodeCallback(bad).action, "unknown", bad);
   }
 });
@@ -490,4 +494,13 @@ test("AI pure helpers", () => {
       text: "x".repeat(20000) });
   assert.ok(ctx.includes("موضوع: S"));
   assert.ok(ctx.length < 12500);
+});
+
+test("parseAiModelIds caps at 30 and dedupes", () => {
+  assert.deepEqual(parseAiModelIds({ data: [{ id: "a" }, { id: " b " },
+    { id: "a" }, {}, { id: "" }] }), ["a", "b"]);
+  assert.deepEqual(parseAiModelIds({}), []);
+  assert.deepEqual(parseAiModelIds(null), []);
+  const many = { data: Array.from({ length: 40 }, (_, i) => ({ id: "m" + i })) };
+  assert.equal(parseAiModelIds(many).length, 30);
 });
