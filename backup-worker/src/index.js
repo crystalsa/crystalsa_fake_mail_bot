@@ -1635,6 +1635,7 @@ async function callAiModel(model, messages) {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        "user-agent": "crystalsa-email-telegram-bot/1.0",
         authorization: `Bearer ${model.api_key || ""}`,
       },
       body: JSON.stringify({
@@ -1765,7 +1766,8 @@ async function fetchAiModelIds(baseUrl, apiKey) {
   const timer = setTimeout(() => controller.abort(), 30000);
   try {
     const resp = await fetch(`${baseUrl}/models`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: { Authorization: `Bearer ${apiKey}`,
+        "user-agent": "crystalsa-email-telegram-bot/1.0" },
       signal: controller.signal,
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);

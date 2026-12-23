@@ -2103,6 +2103,7 @@ class Bot:
                                      {"role": "user", "content": user}],
                     }).encode("utf-8"),
                     headers={"Content-Type": "application/json",
+                             "User-Agent": "crystalsa-email-telegram-bot/1.0",
                              "Authorization": "Bearer " + str(m["api_key"])},
                     method="POST")
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -2250,7 +2251,8 @@ class Bot:
             try:
                 req = urllib.request.Request(
                     draft["base_url"] + "/models",
-                    headers={"Authorization": "Bearer " + draft["api_key"]},
+                    headers={"Authorization": "Bearer " + draft["api_key"],
+                             "User-Agent": "crystalsa-email-telegram-bot/1.0"},
                     method="GET")
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
@@ -2652,6 +2654,7 @@ class Bot:
                                           "content": "فقط بگو: سلام"}],
                         }).encode("utf-8"),
                         headers={"Content-Type": "application/json",
+                                 "User-Agent": "crystalsa-email-telegram-bot/1.0",
                                  "Authorization": "Bearer " + str(m["api_key"])},
                         method="POST")
                     with urllib.request.urlopen(req, timeout=60) as resp:
