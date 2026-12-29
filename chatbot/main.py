@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-crystalsa AI chatbot — primary (Wispbyte) side.
+your-name AI chatbot — primary (Wispbyte) side.
 
 Separate Telegram bot/process beside the email bot. Python stdlib only.
 State lives in the shared Cloudflare D1 database (chat_* tables) so the
@@ -971,7 +971,7 @@ def _http_raw(url, method, data, headers, timeout, redirects=3):
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
-    hdrs = {"User-Agent": "crystalsa-chatbot/1.0",
+    hdrs = {"User-Agent": "your-name-chatbot/1.0",
             "Accept-Encoding": "identity",
             "Connection": "keep-alive"}
     hdrs.update(headers or {})
@@ -1248,7 +1248,7 @@ class ProviderClient:
     def _headers(self):
         return {"Authorization": "Bearer " + self.api_key,
                 "Content-Type": "application/json",
-                "User-Agent": "crystalsa-chatbot/1.0"}
+                "User-Agent": "your-name-chatbot/1.0"}
 
     def _json_call(self, method, path, body=None, timeout=30):
         data = json.dumps(body).encode("utf-8") if body is not None else None

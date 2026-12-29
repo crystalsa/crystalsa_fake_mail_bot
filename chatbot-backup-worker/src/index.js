@@ -1,4 +1,4 @@
-// crystalsa-chatbot-backup — Cloudflare Worker backup for the AI chatbot.
+// chatbot-backup — Cloudflare Worker backup for the AI chatbot.
 //
 // Primary: chatbot/main.py on Wispbyte (long polling), beside the email bot.
 // This backup stays idle while the primary heartbeat (chat_state in the

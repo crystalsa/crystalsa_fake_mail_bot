@@ -10,21 +10,21 @@ import main  # noqa: E402  (import must not need env vars nor start polling)
 
 PLAIN = (
     "From: Alice <alice@example.com>\r\n"
-    "To: swift-falcon-123@crystalsa.ir\r\n"
+    "To: swift-falcon-123@example.com\r\n"
     "Subject: Hello there\r\n"
     "Content-Type: text/plain; charset=utf-8\r\n\r\n"
     "This is the body.\r\nSecond line.\r\n"
 )
 
 HTML_ONLY = (
-    "From: bob@example.com\r\nTo: x@crystalsa.ir\r\nSubject: HTML mail\r\n"
+    "From: bob@example.com\r\nTo: x@example.com\r\nSubject: HTML mail\r\n"
     "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
     "<html><body><p>First&nbsp;paragraph</p><p>Second<br>line</p>"
     "<script>alert(1)</script></body></html>\r\n"
 )
 
 ATTACHMENT = (
-    "From: carol@example.com\r\nTo: x@crystalsa.ir\r\nSubject: With file\r\n"
+    "From: carol@example.com\r\nTo: x@example.com\r\nSubject: With file\r\n"
     "MIME-Version: 1.0\r\n"
     'Content-Type: multipart/mixed; boundary="BOUND"\r\n\r\n'
     "--BOUND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee attached.\r\n"
@@ -41,7 +41,7 @@ def persian_raw():
     subject_b64 = base64.b64encode("سلام دنیا".encode("utf-8")).decode()
     body_b64 = base64.b64encode("این یک ایمیل آزمایشی است.".encode("utf-8")).decode()
     return (
-        "From: sender@example.com\r\nTo: x@crystalsa.indevs.in\r\n"
+        "From: sender@example.com\r\nTo: x@mail.example.com\r\n"
         "Subject: =?utf-8?b?%s?=\r\nMIME-Version: 1.0\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Transfer-Encoding: base64\r\n\r\n%s\r\n" % (subject_b64, body_b64)
@@ -114,22 +114,22 @@ class TestCallbacks(unittest.TestCase):
     def test_roundtrip(self):
         self.assertEqual(main.decode_callback(main.cb_domain(1)), ("domain", (1,)))
         self.assertEqual(main.decode_callback(main.cb_view(42)), ("view", (42,)))
-        self.assertEqual(main.decode_callback(main.cb_delete_ask("Shop@Crystalsa.IR")),
-                         ("delete_ask", ("shop@crystalsa.ir",)))
+        self.assertEqual(main.decode_callback(main.cb_delete_ask("Shop@example.com")),
+                         ("delete_ask", ("shop@example.com",)))
         self.assertEqual(main.decode_callback(main.cb_delete_yes("a@b.ir")),
                          ("delete_yes", ("a@b.ir",)))
         self.assertEqual(main.decode_callback("home"), ("home", ()))
-        self.assertEqual(main.decode_callback(main.cb_address("Swift.Falcon42@Crystalsa.IR")),
-                         ("address_inbox", ("swift.falcon42@crystalsa.ir", 1)))
+        self.assertEqual(main.decode_callback(main.cb_address("Swift.Falcon42@example.com")),
+                         ("address_inbox", ("swift.falcon42@example.com", 1)))
         self.assertEqual(
-            main.decode_callback(main.cb_address_page(3, "Swift.Falcon42@Crystalsa.IR")),
-            ("address_inbox", ("swift.falcon42@crystalsa.ir", 3)))
+            main.decode_callback(main.cb_address_page(3, "Swift.Falcon42@example.com")),
+            ("address_inbox", ("swift.falcon42@example.com", 3)))
         self.assertEqual(main.decode_callback(main.cb_delete_email(7)),
                          ("delete_email", (7,)))
         self.assertEqual(main.decode_callback("noop"), ("noop", ()))
 
     def test_callback_size_limit(self):
-        long_addr = "a" * 30 + "@crystalsa.indevs.in"
+        long_addr = "a" * 30 + "@mail.example.com"
         for data in (main.cb_delete_ask(long_addr), main.cb_delete_yes(long_addr),
                      main.cb_domain(9), main.cb_view(999999999)):
             self.assertTrue(main.callback_ok(data), data)
@@ -146,21 +146,21 @@ class TestCallbacks(unittest.TestCase):
 class TestInboxAddresses(unittest.TestCase):
     def test_merge_union_counts_and_sort(self):
         entries = main.merge_inbox_addresses(
-            ["zeta@crystalsa.ir", "alpha@crystalsa.ir", "busy@crystalsa.ir"],
-            [{"recipient": "busy@crystalsa.ir", "c": 3, "m": 10},
-             {"recipient": "deleted@crystalsa.ir", "c": 1, "m": 20},
-             {"recipient": "old@crystalsa.ir", "c": 5, "m": 5},
+            ["zeta@example.com", "alpha@example.com", "busy@example.com"],
+            [{"recipient": "busy@example.com", "c": 3, "m": 10},
+             {"recipient": "deleted@example.com", "c": 1, "m": 20},
+             {"recipient": "old@example.com", "c": 5, "m": 5},
              {"recipient": "not an address", "c": 9, "m": 99}])
         self.assertEqual(
             [(e["address"], e["count"]) for e in entries],
-            [("deleted@crystalsa.ir", 1),   # deleted rule, newest mail first
-             ("busy@crystalsa.ir", 3),
-             ("old@crystalsa.ir", 5),
-             ("alpha@crystalsa.ir", 0),     # zero-mail, alphabetical
-             ("zeta@crystalsa.ir", 0)])
+            [("deleted@example.com", 1),   # deleted rule, newest mail first
+             ("busy@example.com", 3),
+             ("old@example.com", 5),
+             ("alpha@example.com", 0),     # zero-mail, alphabetical
+             ("zeta@example.com", 0)])
 
     def test_valid_address(self):
-        self.assertTrue(main.valid_address("a.b-1@crystalsa.indevs.in"))
+        self.assertTrue(main.valid_address("a.b-1@mail.example.com"))
         for bad in ("", "no-at", "a b@x.ir", "a@x ir", "'a@x.ir", None):
             self.assertFalse(main.valid_address(bad), bad)
 
@@ -170,11 +170,11 @@ class TestConfigAndRules(unittest.TestCase):
         cfg = main.Config({
             "BOT_TOKEN": "x", "OWNER_ID": "123", "CF_API_TOKEN": "y",
             "CF_ACCOUNT_ID": "a", "CF_D1_DATABASE_ID": "d",
-            "DOMAINS_JSON": '{"crystalsa.ir": "zone1", "crystalsa.indevs.in": "zone2"}',
+            "DOMAINS_JSON": '{"example.com": "zone1", "mail.example.com": "zone2"}',
         })
         self.assertEqual(cfg.domains,
-                         [("crystalsa.ir", "zone1"), ("crystalsa.indevs.in", "zone2")])
-        self.assertEqual(cfg.worker_name, "crystalsa-mail-bridge")
+                         [("example.com", "zone1"), ("mail.example.com", "zone2")])
+        self.assertEqual(cfg.worker_name, "mail-bridge")
         self.assertEqual(cfg.missing(), [])
 
     def test_config_missing_and_bad_json(self):
@@ -183,15 +183,15 @@ class TestConfigAndRules(unittest.TestCase):
         self.assertIn("DOMAINS_JSON", cfg.missing())
 
     def test_rule_helpers(self):
-        rule = {"name": "tg-bot:swift-falcon-123@crystalsa.ir",
+        rule = {"name": "tg-bot:swift-falcon-123@example.com",
                 "matchers": [{"type": "literal", "field": "to",
-                              "value": "swift-falcon-123@crystalsa.ir"}],
-                "actions": [{"type": "worker", "value": ["crystalsa-mail-bridge"]}]}
-        self.assertTrue(main.is_bot_rule(rule, "crystalsa-mail-bridge"))
-        self.assertEqual(main.rule_address(rule), "swift-falcon-123@crystalsa.ir")
+                              "value": "swift-falcon-123@example.com"}],
+                "actions": [{"type": "worker", "value": ["mail-bridge"]}]}
+        self.assertTrue(main.is_bot_rule(rule, "mail-bridge"))
+        self.assertEqual(main.rule_address(rule), "swift-falcon-123@example.com")
         other = {"name": "manual", "matchers": [], "actions": [
             {"type": "forward", "value": ["someone@example.com"]}]}
-        self.assertFalse(main.is_bot_rule(other, "crystalsa-mail-bridge"))
+        self.assertFalse(main.is_bot_rule(other, "mail-bridge"))
 
 
 class TestFailover(unittest.TestCase):

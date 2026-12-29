@@ -1,7 +1,7 @@
-# crystalsa-mail-bridge — Cloudflare Worker configuration
+# mail-bridge — Cloudflare Worker configuration
 # Replace every REPLACE_ME placeholder before deploying. Do NOT put tokens here.
 
-name = "crystalsa-mail-bridge"
+name = "mail-bridge"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
@@ -18,7 +18,7 @@ FORWARD_TO = "REPLACE_ME_YOUR_VERIFIED_GMAIL@example.com"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "crystalsa-mail"
-# Output of: wrangler d1 create crystalsa-mail
+database_name = "mail-db"
+# Output of: wrangler d1 create mail-db
 # REPLACE_ME
 database_id = "REPLACE_ME_DATABASE_ID"

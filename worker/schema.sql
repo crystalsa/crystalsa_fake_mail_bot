@@ -1,5 +1,5 @@
--- crystalsa-mail-bridge — D1 schema
--- Run once:  wrangler d1 execute crystalsa-mail --remote --file=./schema.sql
+-- mail-bridge — D1 schema
+-- Run once:  wrangler d1 execute mail-db --remote --file=./schema.sql
 
 CREATE TABLE IF NOT EXISTS emails (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

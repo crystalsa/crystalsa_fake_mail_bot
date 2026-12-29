@@ -20,14 +20,14 @@ test("callback decode matches main.py format", () => {
   assert.deepEqual(decodeCallback("create"), { action: "create", args: [] });
   assert.deepEqual(decodeCallback("d:1"), { action: "domain", args: [1] });
   assert.deepEqual(decodeCallback("v:42"), { action: "view", args: [42] });
-  assert.deepEqual(decodeCallback("x:shop@crystalsa.ir"),
-    { action: "delete_ask", args: ["shop@crystalsa.ir"] });
-  assert.deepEqual(decodeCallback("y:Shop@Crystalsa.IR"),
-    { action: "delete_yes", args: ["shop@crystalsa.ir"] });
-  assert.deepEqual(decodeCallback(cbAddress("Swift.Falcon42@Crystalsa.IR")),
-    { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir", 1] });
-  assert.deepEqual(decodeCallback(cbAddressPage(3, "Swift.Falcon42@Crystalsa.IR")),
-    { action: "address_inbox", args: ["swift.falcon42@crystalsa.ir", 3] });
+  assert.deepEqual(decodeCallback("x:shop@example.com"),
+    { action: "delete_ask", args: ["shop@example.com"] });
+  assert.deepEqual(decodeCallback("y:Shop@example.com"),
+    { action: "delete_yes", args: ["shop@example.com"] });
+  assert.deepEqual(decodeCallback(cbAddress("Swift.Falcon42@example.com")),
+    { action: "address_inbox", args: ["swift.falcon42@example.com", 1] });
+  assert.deepEqual(decodeCallback(cbAddressPage(3, "Swift.Falcon42@example.com")),
+    { action: "address_inbox", args: ["swift.falcon42@example.com", 3] });
   assert.deepEqual(decodeCallback(cbDeleteEmail(7)), { action: "delete_email", args: [7] });
   assert.deepEqual(decodeCallback("search"), { action: "search", args: [] });
   assert.deepEqual(decodeCallback("starred"), { action: "starred", args: [] });
@@ -84,7 +84,7 @@ test("merge last notified", () => {
 test("parse plain and Persian base64 email", () => {
   const raw = [
     "From: sender@example.com",
-    "To: x@crystalsa.indevs.in",
+    "To: x@mail.example.com",
     `Subject: =?utf-8?b?${b64("سلام دنیا")}?=`,
     "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=utf-8",
@@ -100,7 +100,7 @@ test("parse plain and Persian base64 email", () => {
 
 test("parse quoted-printable and html fallback", () => {
   const qp = [
-    "From: a@example.com", "To: x@crystalsa.ir", "Subject: QP",
+    "From: a@example.com", "To: x@example.com", "Subject: QP",
     "Content-Type: text/plain; charset=utf-8",
     "Content-Transfer-Encoding: quoted-printable", "",
     "=D8=B3=D9=84=D8=A7=D9=85", // سلام
@@ -108,7 +108,7 @@ test("parse quoted-printable and html fallback", () => {
   assert.ok(parseEmail(qp).text.includes("سلام"));
 
   const htmlOnly = [
-    "From: b@example.com", "To: x@crystalsa.ir", "Subject: HTML",
+    "From: b@example.com", "To: x@example.com", "Subject: HTML",
     "Content-Type: text/html; charset=utf-8", "",
     "<html><body><p>First&nbsp;paragraph</p><script>alert(1)</script></body></html>",
   ].join("\r\n");
@@ -119,7 +119,7 @@ test("parse quoted-printable and html fallback", () => {
 
 test("parse attachment listing and formatEmail", () => {
   const raw = [
-    "From: carol@example.com", "To: x@crystalsa.ir", "Subject: With file",
+    "From: carol@example.com", "To: x@example.com", "Subject: With file",
     "MIME-Version: 1.0",
     'Content-Type: multipart/mixed; boundary="BOUND"', "",
     "--BOUND", "Content-Type: text/plain; charset=utf-8", "", "See attached.",
@@ -138,7 +138,7 @@ test("parse attachment listing and formatEmail", () => {
   assert.equal(new TextDecoder().decode(p.attachments[0].data), "hello world");
   const formatted = formatEmail({
     subject: "With file", sender: "carol@example.com",
-    recipient: "x@crystalsa.ir", received_at: "2026-01-01", raw_text: raw,
+    recipient: "x@example.com", received_at: "2026-01-01", raw_text: raw,
   });
   assert.ok(formatted.includes("report.pdf"));
   assert.ok(formatted.includes("11 B"));
@@ -148,14 +148,14 @@ test("encoded words and rule helpers", () => {
   assert.equal(decodeEncodedWords("=?utf-8?q?=D8=B3=D9=84=D8=A7=D9=85?="), "سلام");
   assert.equal(decodeEncodedWords(`=?utf-8?b?${b64("سلام دنیا")} ?=`), "سلام دنیا");
   const rule = {
-    name: "tg-bot:swift-falcon-123@crystalsa.ir",
-    matchers: [{ type: "literal", field: "to", value: "swift-falcon-123@crystalsa.ir" }],
-    actions: [{ type: "worker", value: ["crystalsa-mail-bridge"] }],
+    name: "tg-bot:swift-falcon-123@example.com",
+    matchers: [{ type: "literal", field: "to", value: "swift-falcon-123@example.com" }],
+    actions: [{ type: "worker", value: ["mail-bridge"] }],
   };
-  assert.equal(isBotRule(rule, "crystalsa-mail-bridge"), true);
-  assert.equal(ruleAddress(rule), "swift-falcon-123@crystalsa.ir");
+  assert.equal(isBotRule(rule, "mail-bridge"), true);
+  assert.equal(ruleAddress(rule), "swift-falcon-123@example.com");
   assert.equal(isBotRule({ name: "manual", actions: [{ type: "forward", value: ["a@b.c"] }] },
-    "crystalsa-mail-bridge"), false);
+    "mail-bridge"), false);
 });
 
 test("empty and garbage never throw", () => {
@@ -165,21 +165,21 @@ test("empty and garbage never throw", () => {
 
 test("inbox address merge: union, counts, deleted recipient, sort", () => {
   const entries = mergeInboxAddresses(
-    ["zeta@crystalsa.ir", "alpha@crystalsa.ir", "busy@crystalsa.ir"],
-    [{ recipient: "busy@crystalsa.ir", c: 3, m: 10, u: 2 },
-     { recipient: "deleted@crystalsa.ir", c: 1, m: 20 },
-     { recipient: "old@crystalsa.ir", c: 5, m: 5 },
+    ["zeta@example.com", "alpha@example.com", "busy@example.com"],
+    [{ recipient: "busy@example.com", c: 3, m: 10, u: 2 },
+     { recipient: "deleted@example.com", c: 1, m: 20 },
+     { recipient: "old@example.com", c: 5, m: 5 },
      { recipient: "not an address", c: 9, m: 99 }]);
   assert.deepEqual(entries.map((e) => [e.address, e.count]), [
-    ["deleted@crystalsa.ir", 1],
-    ["busy@crystalsa.ir", 3],
-    ["old@crystalsa.ir", 5],
-    ["alpha@crystalsa.ir", 0],
-    ["zeta@crystalsa.ir", 0],
+    ["deleted@example.com", 1],
+    ["busy@example.com", 3],
+    ["old@example.com", 5],
+    ["alpha@example.com", 0],
+    ["zeta@example.com", 0],
   ]);
-  assert.equal(entries.find((e) => e.address === "busy@crystalsa.ir").unread, 2);
-  assert.equal(entries.find((e) => e.address === "alpha@crystalsa.ir").unread, 0);
-  assert.equal(validAddress("a.b-1@crystalsa.indevs.in"), true);
+  assert.equal(entries.find((e) => e.address === "busy@example.com").unread, 2);
+  assert.equal(entries.find((e) => e.address === "alpha@example.com").unread, 0);
+  assert.equal(validAddress("a.b-1@mail.example.com"), true);
   for (const bad of ["", "no-at", "a b@x.ir", "a@x ir", "'a@x.ir", null]) {
     assert.equal(validAddress(bad), false, String(bad));
   }
@@ -266,13 +266,13 @@ test("emailKeyboard star/attachment rows", async () => {
      "🚫 مسدود کردن فرستنده", "📎 دانلود پیوست‌ها", "⬅️ بازگشت"]);
   assert.equal(full[4][0].callback_data, "att:5");
   const rich = await emailKeyboard(cfg, 5, false, false, "123456",
-    "shop@crystalsa.ir", true);
+    "shop@example.com", true);
   assert.deepEqual(rich.map((r) => r[0].text),
     ["🌐 مشاهده در مرورگر", "🌐 ترجمه به فارسی", "📋 کپی کد تایید",
      "📋 کپی آدرس من",
      "⭐ ستاره‌دار کن", "✅ رفع مسدودی فرستنده", "⬅️ بازگشت"]);
   assert.equal(rich[2][0].copy_text.text, "123456");
-  assert.equal(rich[3][0].copy_text.text, "shop@crystalsa.ir");
+  assert.equal(rich[3][0].copy_text.text, "shop@example.com");
   assert.equal(rich[5][0].callback_data, "blk:5");
   assert.equal(sanitizeFilename("../../etc/passwd"), ".._.._etc_passwd");
   assert.equal(sanitizeFilename("a\\b.pdf"), "a_b.pdf");
@@ -346,8 +346,8 @@ test("expiry, bulk, read-all and stats callbacks", () => {
   assert.deepEqual(decodeCallback("expc:1:24"),
     { action: "expiry_custom", args: [1, 24] });
   assert.equal(decodeCallback("exp:0:5").action, "unknown");
-  assert.deepEqual(decodeCallback("bulkdel:Shop@Crystalsa.IR"),
-    { action: "bulk_delete_ask", args: ["shop@crystalsa.ir"] });
+  assert.deepEqual(decodeCallback("bulkdel:Shop@example.com"),
+    { action: "bulk_delete_ask", args: ["shop@example.com"] });
   assert.deepEqual(decodeCallback("bulkdely:a@b.ir"),
     { action: "bulk_delete_yes", args: ["a@b.ir"] });
   assert.deepEqual(decodeCallback("readall:a@b.ir"),
@@ -436,13 +436,13 @@ test("formatStatsRich builds tables with Persian digits", () => {
   const html = formatStatsRich({
     total: 13, unread: 2, starred: 1, addresses: 3,
     today: 4, week: 5, month: 6,
-    domains: [{ d: "crystalsa.ir", c: 7 }],
+    domains: [{ d: "example.com", c: 7 }],
     senders: [{ sender: "a@example.com", c: 3 }],
   });
   assert.match(html, /<h2>📊 آمار ربات ایمیل<\/h2>/);
   assert.match(html, /<table>/);
   assert.match(html, /۱۳/);
-  assert.match(html, /crystalsa\.ir/);
+  assert.match(html, /example\.com/);
   assert.match(html, /a@example\.com/);
 });
 

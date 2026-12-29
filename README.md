@@ -1,6 +1,6 @@
 # ربات تلگرامی ایمیل دامنه‌های شخصی 📧
 
-رباتی برای ساخت آدرس ایمیل روی دامنه‌های خودت (`crystalsa.ir` و `crystalsa.indevs.in`)،
+رباتی برای ساخت آدرس ایمیل روی دامنه‌های خودت (`example.com` و `mail.example.com`)،
 دریافت ایمیل‌های ورودی در تلگرام و خواندن محتوای آن‌ها — بدون هیچ سرور پولی.
 
 - **ساخت ایمیل** با یک دکمه (انتخاب دامنه ← آدرس تصادفی آماده و قابل کپی)
@@ -36,7 +36,7 @@
  فرستنده ──► Cloudflare Email Routing (MX دامنه)
                     │  قانون (Rule) هر آدرس: action = Worker
                     ▼
-        Worker: crystalsa-mail-bridge  (worker/src/index.js)
+        Worker: mail-bridge  (worker/src/index.js)
                     │  متن خام ایمیل (تا ~۱٫۵ مگابایت)
                     ▼
               دیتابیس D1: جدول emails
@@ -74,14 +74,14 @@
 ## پیش‌نیازها
 
 1. حساب [Cloudflare](https://dash.cloudflare.com) و دامنه‌های اضافه‌شده به آن
-   (`crystalsa.ir` و `crystalsa.indevs.in` باید در کلادفلر باشند و نیم‌سرورهایشان روی کلادفلر تنظیم شده باشد).
+   (`example.com` و `mail.example.com` باید در کلادفلر باشند و نیم‌سرورهایشان روی کلادفلر تنظیم شده باشد).
 2. یک جیمیل برای دریافت نسخه فورواردشده و تأیید مقصد در Email Routing.
 3. ربات تلگرام از [@BotFather](https://t.me/BotFather) و آیدی عددی خودت از [@userinfobot](https://t.me/userinfobot).
 4. فقط اگر سرور اصلی می‌خواهی: حساب [GitHub](https://github.com) و حساب [Wispbyte](https://wispbyte.com) (یا هر هاست پایتون دیگر). بدون سرور، این مورد لازم نیست.
 5. روی کامپیوترت (فقط برای یک‌بار راه‌اندازی Worker): Node.js و ابزار Wrangler:
    `npm install -g wrangler` سپس `wrangler login`
 
-> ⚠️ درباره `crystalsa.loc.cc`: این دامنه فعلاً به کلادفلر واگذار نشده (رکوردی در DNS ندارد)
+> ⚠️ درباره `example.org`: این دامنه فعلاً به کلادفلر واگذار نشده (رکوردی در DNS ندارد)
 > و تا وقتی نیم‌سرورهایش روی کلادفلر تنظیم و در حساب کلادفلرت اضافه نشود، **ایمیل نمی‌گیرد**.
 > هر وقت آماده شد، مراحل بخش الف را برایش هم انجام بده و به `DOMAINS_JSON` اضافه‌اش کن؛
 > نیازی به تغییر کد نیست.
@@ -91,7 +91,7 @@
 ## الف) راه‌اندازی کلادفلر (یک‌بار)
 
 ### ۱. فعال‌کردن Email Routing برای هر دامنه
-برای هر دامنه (`crystalsa.ir` و `crystalsa.indevs.in`) در داشبورد کلادفلر:
+برای هر دامنه (`example.com` و `mail.example.com`) در داشبورد کلادفلر:
 1. دامنه را انتخاب کن ← منوی **Email** ← **Email Routing**.
 2. **Get started / Enable Email Routing** را بزن. کلادفلر رکوردهای لازم
    (MX و SPF و DKIM) را خودش پیشنهاد می‌دهد؛ **Add records and enable** را تأیید کن.
@@ -101,10 +101,10 @@
 
 ### ۲. ساخت دیتابیس D1 و اجرای schema
 ```bash
-wrangler d1 create crystalsa-mail
+wrangler d1 create mail-db
 # خروجی شامل database_id است؛ آن را نگه دار.
 cd worker
-wrangler d1 execute crystalsa-mail --remote --file=./schema.sql
+wrangler d1 execute mail-db --remote --file=./schema.sql
 ```
 
 ### ۳. انتشار Worker
@@ -117,14 +117,14 @@ wrangler d1 execute crystalsa-mail --remote --file=./schema.sql
 cd worker
 wrangler deploy
 ```
-نام Worker باید `crystalsa-mail-bridge` بماند (یا اگر عوضش کردی، متغیر `WORKER_NAME` ربات را هم همان کن).
+نام Worker باید `mail-bridge` بماند (یا اگر عوضش کردی، متغیر `WORKER_NAME` ربات را هم همان کن).
 
 ### ۴. ساخت توکن API محدود کلادفلر (مهم: Global API Key نده!)
 داشبورد کلادفلر ← پروفایل ← **API Tokens** ← **Create Token** ← **Create Custom Token**:
 - **Permissions:**
   - `Zone` ← `Email Routing Rules` ← `Edit`
   - `Account` ← `D1` ← `Edit`
-- **Zone Resources:** `Include` ← `Specific zone` ← فقط `crystalsa.ir` و `crystalsa.indevs.in`
+- **Zone Resources:** `Include` ← `Specific zone` ← فقط `example.com` و `mail.example.com`
 - **Account Resources:** حساب خودت
 - توکن ساخته‌شده را فقط در متغیرهای محیطی Wispbyte بگذار (بخش ج). هرگز در کد یا گیت‌هاب نگذارش.
 
@@ -134,11 +134,11 @@ wrangler deploy
 
 ## ب) گذاشتن پروژه در گیت‌هاب
 
-1. در گیت‌هاب یک ریپوی **Private** جدید بساز (مثلاً `crystalsa-email-telegram-bot`).
+1. در گیت‌هاب یک ریپوی **Private** جدید بساز (مثلاً `email-telegram-bot`).
    - Private توصیه می‌شود؛ هرچند در کد هیچ رازی نیست، دلیلی برای عمومی‌کردنش وجود ندارد.
 2. فایل‌های این پوشه را آپلود/پوش کن:
    ```bash
-   git init && git add . && git commit -m "crystalsa email telegram bot"
+   git init && git add . && git commit -m "your-name email telegram bot"
    git branch -M main
    git remote add origin https://github.com/<نام‌کاربری>/<نام‌ریپو>.git
    git push -u origin main
@@ -162,8 +162,8 @@ wrangler deploy
    | `CF_API_TOKEN` | توکن محدود کلادفلر از بخش الف-۴ |
    | `CF_ACCOUNT_ID` | Account ID کلادفلر |
    | `CF_D1_DATABASE_ID` | شناسه دیتابیس D1 |
-   | `DOMAINS_JSON` | `{"crystalsa.ir":"ZONE_ID_1","crystalsa.indevs.in":"ZONE_ID_2"}` |
-   | `WORKER_NAME` | `crystalsa-mail-bridge` |
+   | `DOMAINS_JSON` | `{"example.com":"ZONE_ID_1","mail.example.com":"ZONE_ID_2"}` |
+   | `WORKER_NAME` | `mail-bridge` |
    | `POLL_SECONDS` | `30` (اختیاری؛ فاصله بررسی صندوق ورودی) |
 
 5. سرور را **Start** کن و لاگ را ببین؛ باید بنویسد `bot starting; domains=[...]`.
@@ -245,7 +245,7 @@ wrangler deploy
    ```bash
    wrangler deploy
    ```
-4. آدرس خروجی (مثل `https://crystalsa-mail-backup-bot.<subdomain>.workers.dev`)
+4. آدرس خروجی (مثل `https://mail-backup-bot.<subdomain>.workers.dev`)
    را در متغیر `BACKUP_WORKER_URL` داخل `wrangler.toml` بگذار و یک بار دیگر
    `wrangler deploy` کن. این آدرس لازم است چون cron آدرس خودش را نمی‌داند و
    برای تنظیم webhook تلگرام به آن نیاز دارد.
@@ -260,7 +260,7 @@ wrangler deploy
 | `OWNER_ID` | Var | آیدی عددی تلگرام مالک |
 | `CF_ACCOUNT_ID` | Var | Account ID کلادفلر |
 | `DOMAINS_JSON` | Var | همان نگاشت دامنه ← Zone ID ربات اصلی |
-| `WORKER_NAME` | Var | `crystalsa-mail-bridge` (نام Email Worker) |
+| `WORKER_NAME` | Var | `mail-bridge` (نام Email Worker) |
 | `BACKUP_WORKER_URL` | Var | آدرس عمومی همین Worker پشتیبان، بدون `/` در انتها |
 | `FAILOVER_AFTER_SECONDS` | Var | `90` (آستانه تشخیص قطعی سرور اصلی) |
 
@@ -355,7 +355,7 @@ node --test backup-worker/test.mjs
 فعال‌سازی: در BotFather ربات جدید بساز و در `.env` سرور Wispbyte مقدار
 `CHATBOT_BOT_TOKEN` را اضافه کن (و در صورت تمایل `CHATBOT_ENCRYPTION_KEY` و
 `CHATBOT_WEBHOOK_SECRET`). همان مقادیر باید در Secretهای Worker پشتیبان
-(`crystalsa-chatbot-backup`) هم باشند. تا وقتی توکن تنظیم نشده، چت‌بات خاموش
+(`chatbot-backup`) هم باشند. تا وقتی توکن تنظیم نشده، چت‌بات خاموش
 است و ربات ایمیل بدون تغییر کار می‌کند. توکن‌ها را هرگز در چت یا گیت‌هاب نگذار.
 
 تست چت‌بات:

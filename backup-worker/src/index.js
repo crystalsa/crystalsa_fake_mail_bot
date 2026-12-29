@@ -1,4 +1,4 @@
-// crystalsa-mail-backup-bot — Cloudflare Worker backup for the email bot.
+// mail-backup-bot — Cloudflare Worker backup for the email bot.
 //
 // Primary bot: main.py on Wispbyte (Telegram long polling).
 // This backup stays idle while the primary heartbeat (D1 bot_state) is
@@ -695,7 +695,7 @@ function getConfig(env) {
     cfApiToken: env.CF_API_TOKEN || "",
     cfAccountId: env.CF_ACCOUNT_ID || "",
     domains,
-    workerName: env.WORKER_NAME || "crystalsa-mail-bridge",
+    workerName: env.WORKER_NAME || "mail-bridge",
     webhookSecret: env.WEBHOOK_SECRET || "",
     backupWorkerUrl: String(env.BACKUP_WORKER_URL || "").replace(/\/+$/, ""),
     failoverAfterSeconds: Math.max(30, Number(env.FAILOVER_AFTER_SECONDS || 90)),
@@ -1635,7 +1635,7 @@ async function callAiModel(model, messages) {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "user-agent": "crystalsa-email-telegram-bot/1.0",
+        "user-agent": "email-telegram-bot/1.0",
         authorization: `Bearer ${model.api_key || ""}`,
       },
       body: JSON.stringify({
@@ -1767,7 +1767,7 @@ async function fetchAiModelIds(baseUrl, apiKey) {
   try {
     const resp = await fetch(`${baseUrl}/models`, {
       headers: { Authorization: `Bearer ${apiKey}`,
-        "user-agent": "crystalsa-email-telegram-bot/1.0" },
+        "user-agent": "email-telegram-bot/1.0" },
       signal: controller.signal,
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -2681,13 +2681,16 @@ function tehranDate(nowSeconds) {
   }).format(new Date(nowSeconds * 1000));
 }
 
+const WISPBYTE_PANEL_URL = "https://wispbyte.com/client";
+const WISPBYTE_LINK_LINE = `\n🔗 لینک پنل: ${WISPBYTE_PANEL_URL}`;
 const WISPBYTE_REMINDERS = {
   2: "⏰ یادآوری Wispbyte\nدو روز تا خوابیدن سرور اصلی مانده است.\n" +
-     "برای روشن ماندنش یک بار وارد پنل شو 👇",
+     "برای روشن ماندنش یک بار وارد پنل شو 👇" + WISPBYTE_LINK_LINE,
   1: "⚠️ یادآوری Wispbyte\nیک روز تا خوابیدن سرور اصلی مانده است.\n" +
-     "امروز یا فردا حتماً وارد پنل شو 👇",
+     "امروز یا فردا حتماً وارد پنل شو 👇" + WISPBYTE_LINK_LINE,
   0: "🚨 یادآوری Wispbyte\nامروز آخرین روز است؛ اگر وارد پنل نشوی سرور " +
-     "اصلی می‌خوابد و ربات روی پشتیبان می‌رود.\nهمین حالا وارد پنل شو 👇",
+     "اصلی می‌خوابد و ربات روی پشتیبان می‌رود.\nهمین حالا وارد پنل شو 👇" +
+     WISPBYTE_LINK_LINE,
 };
 
 async function maybeSendWispbyteReminder(env, cfg, state) {
@@ -2697,10 +2700,16 @@ async function maybeSendWispbyteReminder(env, cfg, state) {
   if (daysLeft === null || !(daysLeft in WISPBYTE_REMINDERS)) return;
   const today = tehranDate(now);
   if (state.wispbyte_last_reminder === today) return;
-  await tgSend(cfg, cfg.ownerId, WISPBYTE_REMINDERS[daysLeft], [
-    [{ text: "🌐 ورود به پنل Wispbyte", url: "https://wispbyte.com/client" }],
+  const keyboard = [
+    [{ text: "🌐 ورود به پنل Wispbyte", url: WISPBYTE_PANEL_URL }],
     [{ text: "✅ وارد پنل شدم", callback_data: "wisp_ok" }],
-  ]);
+  ];
+  try {
+    await tgSendRich(cfg, cfg.ownerId,
+      plainTextToRich(WISPBYTE_REMINDERS[daysLeft]), keyboard);
+  } catch (_) {
+    await tgSend(cfg, cfg.ownerId, WISPBYTE_REMINDERS[daysLeft], keyboard);
+  }
   await setBotState(env, "wispbyte_last_reminder", today);
 }
 
@@ -3074,7 +3083,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/") {
       // Health check only — never exposes mail, state or configuration.
       return new Response(
-        JSON.stringify({ ok: true, service: "crystalsa-mail-backup-bot" }),
+        JSON.stringify({ ok: true, service: "mail-backup-bot" }),
         { headers: { "content-type": "application/json; charset=utf-8" } });
     }
     if (request.method === "GET" && url.pathname.startsWith("/view/")) {

@@ -1,4 +1,4 @@
-// crystalsa-mail-bridge — Cloudflare Email Worker
+// mail-bridge — Cloudflare Email Worker
 // Receives mail via Email Routing, stores it in D1, optionally forwards a copy.
 // No dependencies. Secrets: none in code; FORWARD_TO is a plain var in wrangler.toml.
 
@@ -76,7 +76,7 @@ export default {
     try {
       const { text, size, truncated } = await readRawCapped(message.raw, MAX_RAW_BYTES);
       const note = truncated
-        ? "\n\n[crystalsa-mail-bridge: پیام بزرگ‌تر از سقف ذخیره‌سازی بود و متن ذخیره‌شده در D1 بریده شده است؛ نسخه کامل در صورت تنظیم FORWARD_TO به جیمیل ارسال می‌شود.]\n"
+        ? "\n\n[mail-bridge: پیام بزرگ‌تر از سقف ذخیره‌سازی بود و متن ذخیره‌شده در D1 بریده شده است؛ نسخه کامل در صورت تنظیم FORWARD_TO به جیمیل ارسال می‌شود.]\n"
         : "";
       await env.DB.prepare(
         `INSERT INTO emails (received_at, sender, recipient, subject, message_id, raw_size, raw_text)
@@ -107,7 +107,7 @@ export default {
   async fetch(request, env, ctx) {
     // Health check only — never exposes stored mail or configuration.
     return new Response(
-      JSON.stringify({ ok: true, service: "crystalsa-mail-bridge" }),
+      JSON.stringify({ ok: true, service: "mail-bridge" }),
       { headers: { "content-type": "application/json; charset=utf-8" } }
     );
   },

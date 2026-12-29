@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-crystalsa-email-telegram-bot
+email-telegram-bot
 ربات تلگرامی مدیریت ایمیل‌های دامنه‌های شخصی روی Cloudflare Email Routing.
 
 - فقط کتابخانه استاندارد پایتون (بدون نیاز به pip install) — مناسب Wispbyte.
@@ -718,12 +718,12 @@ class Config:
         self.cf_api_token = (env.get("CF_API_TOKEN") or "").strip()
         self.cf_account_id = (env.get("CF_ACCOUNT_ID") or "").strip()
         self.cf_d1_database_id = (env.get("CF_D1_DATABASE_ID") or "").strip()
-        self.worker_name = (env.get("WORKER_NAME") or "crystalsa-mail-bridge").strip()
+        self.worker_name = (env.get("WORKER_NAME") or "mail-bridge").strip()
         # Browser view page lives on the backup Worker; links are HMAC-signed
         # with the bot token (both sides have it, the token itself never
         # appears in the URL) and expire after 30 days.
         self.view_base_url = (env.get("VIEW_BASE_URL") or
-            "https://crystalsa-mail-bot-backup.crystalsa.workers.dev").strip().rstrip("/")
+            "https://mail-bot-backup.YOUR_SUBDOMAIN.workers.dev").strip().rstrip("/")
         # Idle-CPU guard: Wispbyte free tier stops servers for high average
         # CPU, so never poll faster than these floors even if .env says so.
         self.poll_seconds = max(30, int(env.get("POLL_SECONDS") or 30))
@@ -812,7 +812,7 @@ def _http_raw(url, method, data, headers, timeout, redirects=3):
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
-    hdrs = {"User-Agent": "crystalsa-email-telegram-bot/1.0",
+    hdrs = {"User-Agent": "email-telegram-bot/1.0",
             "Accept-Encoding": "identity",
             "Connection": "keep-alive"}
     hdrs.update(headers or {})
@@ -2103,7 +2103,7 @@ class Bot:
                                      {"role": "user", "content": user}],
                     }).encode("utf-8"),
                     headers={"Content-Type": "application/json",
-                             "User-Agent": "crystalsa-email-telegram-bot/1.0",
+                             "User-Agent": "email-telegram-bot/1.0",
                              "Authorization": "Bearer " + str(m["api_key"])},
                     method="POST")
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -2252,7 +2252,7 @@ class Bot:
                 req = urllib.request.Request(
                     draft["base_url"] + "/models",
                     headers={"Authorization": "Bearer " + draft["api_key"],
-                             "User-Agent": "crystalsa-email-telegram-bot/1.0"},
+                             "User-Agent": "email-telegram-bot/1.0"},
                     method="GET")
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
@@ -2416,24 +2416,30 @@ class Bot:
             today = tehran_date_str()
             if state.get("wispbyte_last_reminder") == today:
                 return
+            link_line = "\n🔗 لینک پنل: %s" % WISPBYTE_PANEL_URL
             texts = {
                 2: ("⏰ یادآوری Wispbyte\n"
                     "دو روز تا خوابیدن سرور اصلی مانده است.\n"
-                    "برای روشن ماندنش یک بار وارد پنل شو 👇"),
+                    "برای روشن ماندنش یک بار وارد پنل شو 👇" + link_line),
                 1: ("⚠️ یادآوری Wispbyte\n"
                     "یک روز تا خوابیدن سرور اصلی مانده است.\n"
-                    "امروز یا فردا حتماً وارد پنل شو 👇"),
+                    "امروز یا فردا حتماً وارد پنل شو 👇" + link_line),
                 0: ("🚨 یادآوری Wispbyte\n"
                     "امروز آخرین روز است؛ اگر وارد پنل نشوی سرور اصلی "
                     "می‌خوابد و ربات روی پشتیبان می‌رود.\n"
-                    "همین حالا وارد پنل شو 👇"),
+                    "همین حالا وارد پنل شو 👇" + link_line),
             }
             keyboard = [
                 [{"text": "🌐 ورود به پنل Wispbyte",
                   "url": WISPBYTE_PANEL_URL}],
                 [{"text": "✅ وارد پنل شدم", "callback_data": CB_WISP_OK}],
             ]
-            self.tg.send(self.cfg.owner_id, texts[days_left], keyboard)
+            try:
+                self.tg.send_rich(self.cfg.owner_id,
+                                  plain_text_to_rich(texts[days_left]),
+                                  keyboard)
+            except Exception:
+                self.tg.send(self.cfg.owner_id, texts[days_left], keyboard)
             self.set_bot_state("wispbyte_last_reminder", today)
         except Exception as e:
             print("wispbyte reminder failed: %s" % e)
@@ -2654,7 +2660,7 @@ class Bot:
                                           "content": "فقط بگو: سلام"}],
                         }).encode("utf-8"),
                         headers={"Content-Type": "application/json",
-                                 "User-Agent": "crystalsa-email-telegram-bot/1.0",
+                                 "User-Agent": "email-telegram-bot/1.0",
                                  "Authorization": "Bearer " + str(m["api_key"])},
                         method="POST")
                     with urllib.request.urlopen(req, timeout=60) as resp:
