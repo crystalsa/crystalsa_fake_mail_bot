@@ -165,6 +165,7 @@ wrangler deploy
    | `DOMAINS_JSON` | `{"example.com":"ZONE_ID_1","mail.example.com":"ZONE_ID_2"}` |
    | `WORKER_NAME` | `mail-bridge` |
    | `POLL_SECONDS` | `30` (اختیاری؛ فاصله بررسی صندوق ورودی) |
+   | `VIEW_BASE_URL` | آدرس Worker پشتیبان خودت، مثل `https://mail-bot-backup.<subdomain>.workers.dev` (برای دکمه «مشاهده در مرورگر» لازم است؛ بدون آن این دکمه روی سرور اصلی کار نمی‌کند) |
 
 5. سرور را **Start** کن و لاگ را ببین؛ باید بنویسد `bot starting; domains=[...]`.
 6. در تلگرام به رباتت `/start` بفرست.
